@@ -2,8 +2,10 @@ import type { FacilitatorClient, RouteConfig } from '@x402/core/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
 import type { AssetAmount } from '@x402/core/types'
 import { ExactEvmScheme } from '@x402/evm/exact/server'
-import { paymentMiddlewareFromHTTPServer } from '@x402/express'
+import { UptoEvmScheme } from '@x402/evm/upto/server'
+import { paymentMiddlewareFromHTTPServer, setSettlementOverrides } from '@x402/express'
 import { declareEip2612GasSponsoringExtension } from '@x402/extensions'
+import type { Response } from 'express'
 import { getAddress, isAddress, zeroAddress } from 'viem'
 
 import type { EvmTokenDeployment } from '../registry/index.js'
@@ -33,9 +35,9 @@ export {
 
 /**
  * An x402 price for `pence` of tGBP, as an explicit token amount. tGBP has
- * EIP-2612 `permit` but not EIP-3009, so the price selects the exact
- * scheme's Permit2 transfer method, and carries the EIP-712 domain the payer
- * signs the permit under.
+ * EIP-2612 `permit` but not EIP-3009, so the price selects the Permit2
+ * transfer method, and carries the EIP-712 domain the payer signs the permit
+ * under. Under the upto scheme the price is the most a request can cost.
  */
 export function tgbpPrice(pence: number | bigint, token = TGBP_BASE_SEPOLIA): AssetAmount {
   return {
@@ -46,8 +48,14 @@ export function tgbpPrice(pence: number | bigint, token = TGBP_BASE_SEPOLIA): As
 }
 
 export interface TgbpRoutePrice {
-  /** Whole pence of tGBP per request. */
+  /** Whole pence of tGBP per request; under `upto`, the most a request can cost. */
   pence: number | bigint
+  /**
+   * `exact` (the default) charges `pence` for every request. `upto` has the
+   * buyer sign for at most `pence`, and charges what the handler reports with
+   * `setTgbpUsage`; a handler that reports nothing charges the full `pence`.
+   */
+  scheme?: 'exact' | 'upto'
   /** The address that receives the payment. */
   payTo: string
   description?: string
@@ -103,9 +111,13 @@ export function tgbpPaymentMiddleware({
   }
   const network = x402Network(token)
   const config: Record<string, RouteConfig> = {}
-  for (const [route, { pence, payTo, description, mimeType, maxTimeoutSeconds }] of Object.entries(
-    routes,
-  )) {
+  for (const [
+    route,
+    { pence, payTo, scheme = 'exact', description, mimeType, maxTimeoutSeconds },
+  ] of Object.entries(routes)) {
+    if (scheme !== 'exact' && scheme !== 'upto') {
+      throw new TypeError(`${route}: scheme must be exact or upto, got "${String(scheme)}"`)
+    }
     if (!isAddress(payTo) || getAddress(payTo) === zeroAddress) {
       throw new TypeError(`${route}: payTo "${payTo}" is not a usable EVM address`)
     }
@@ -117,7 +129,7 @@ export function tgbpPaymentMiddleware({
     }
     config[route] = {
       accepts: {
-        scheme: 'exact',
+        scheme,
         network,
         payTo: getAddress(payTo),
         price: tgbpPrice(pence, token),
@@ -130,11 +142,28 @@ export function tgbpPaymentMiddleware({
   }
   const server = new x402ResourceServer(
     settleOnce(facilitator ?? new HTTPFacilitatorClient({ url: X402_ORG_FACILITATOR_URL })),
-  ).register(network, new ExactEvmScheme())
+  )
+    .register(network, new ExactEvmScheme())
+    .register(network, new UptoEvmScheme())
   return paymentMiddlewareFromHTTPServer(
     new TgbpHTTPResourceServer(server, config),
     undefined,
     undefined,
     syncFacilitatorOnStart,
   )
+}
+
+/**
+ * Reports what an `upto` request used, in whole pence, from the route
+ * handler, before it sends the response. The facilitator charges this rather
+ * than the signed maximum; zero charges nothing. Usage above the maximum is
+ * charged at the maximum, and the seller's log records it.
+ */
+export function setTgbpUsage(
+  res: Response,
+  pence: number | bigint,
+  token = TGBP_BASE_SEPOLIA,
+): void {
+  const amount = pence === 0 || pence === 0n ? 0n : penceToBaseUnits(pence, token)
+  setSettlementOverrides(res, { amount: amount.toString() })
 }

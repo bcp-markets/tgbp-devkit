@@ -9,10 +9,14 @@
  *   pnpm x402:demo --pay-to <address> --mcp  # pay through the MCP server's tgbp_x402_pay
  *   pnpm x402:demo --pay-to <address> --mpp  # pay over MPP with the custom `tgbp` method
  *   pnpm x402:demo --pay-to <address> --faucet  # the test tGBP faucet funds the payer
+ *   pnpm x402:demo --pay-to <address> --faucet --scheme upto  # pay for usage, up to 5p
  *
  * The payer is a fresh key made in memory for this run and never written down.
  * With `--fund-from`, `cast` sends it the price from that keystore (it asks for
  * the keystore password) and the payment goes back to the same address.
+ *
+ * With `--scheme upto` the agent signs for at most 5p and buys 3 data rows at
+ * 1p each from the seller's metered route, so 3p settles.
  *
  * On Base mainnet, with real tGBP, it pays through the facilitator you name;
  * set BASE_RPC_URL, and X402_FACILITATOR_TOKEN if the facilitator needs one:
@@ -63,6 +67,8 @@ const { values } = parseArgs({
     chain: { type: 'string', default: 'base-sepolia' },
     pence: { type: 'string', default: String(QUOTE_PENCE) },
     facilitator: { type: 'string' },
+    scheme: { type: 'string', default: 'exact' },
+    rows: { type: 'string', default: '3' },
   },
 })
 
@@ -77,9 +83,25 @@ if (mainnet && values.faucet) throw new Error('--faucet runs on Base Sepolia onl
 if (values.faucet && values['fund-from'] !== undefined) {
   throw new Error('pass --faucet or --fund-from, not both')
 }
+if (values.scheme !== 'exact' && values.scheme !== 'upto') {
+  throw new Error('--scheme must be exact or upto')
+}
+const upto = values.scheme === 'upto'
+if (upto && values.mcp) throw new Error('--mcp pays the exact scheme only')
+if (upto && values.mpp) throw new Error('--mpp pays the exact scheme only')
 const PENCE = Number(values.pence)
 const token = getEvmToken(values.chain)
+/** What the payer signs for: the price, or under upto the most the call can cost. */
 const price = penceToBaseUnits(PENCE, token)
+/** Under upto, the seller charges 1p a row, at most PENCE rows. */
+const ROWS = Number(values.rows)
+if (upto && !(Number.isSafeInteger(ROWS) && ROWS > 0 && ROWS <= PENCE)) {
+  throw new Error(`--rows must be a whole number from 1 to --pence (${PENCE})`)
+}
+/** What the payer is charged. */
+const charge = upto ? penceToBaseUnits(ROWS, token) : price
+const CHARGE_PENCE = upto ? ROWS : PENCE
+const path = upto ? `/metered?rows=${ROWS}` : '/quote'
 const tgbp = mainnet ? 'tGBP' : 'test tGBP'
 const chainName = mainnet ? 'Base' : 'Base Sepolia'
 const rpcUrl = mainnet
@@ -189,6 +211,8 @@ interface Paid {
   status: number
   body: string
   hash: string | undefined
+  /** The amount the client reports it paid, in base units, when it reports one. */
+  amount?: bigint
 }
 
 /** The demo stands in for the owner, who must approve the first payment to a service. */
@@ -202,7 +226,7 @@ async function approveFirstPayment(): Promise<boolean> {
  * or with `--mpp` over MPP: the mppx client answers the seller's `tgbp` challenge.
  */
 async function payFor(url: string, policy: SpendPolicy, ledgerPath: string): Promise<Paid> {
-  const reason = 'a sterling quote'
+  const reason = upto ? `${ROWS} data rows` : 'a sterling quote'
   if (values.mpp) {
     const { fetch: mppFetch } = Mppx.create({
       methods: [tgbpMppClientMethod({ publicClient, walletClient, token, maxAmount: price })],
@@ -225,8 +249,13 @@ async function payFor(url: string, policy: SpendPolicy, ledgerPath: string): Pro
       maxPencePerRequest: PENCE,
       guard: createSpendGuard({ policy, ledgerPath, approver: approveFirstPayment }),
     })
-    const { response, settlement } = await pay(url, undefined, { reason })
-    return { status: response.status, body: await response.text(), hash: settlement?.transaction }
+    const { response, settlement, amount } = await pay(url, undefined, { reason })
+    return {
+      status: response.status,
+      body: await response.text(),
+      hash: settlement?.transaction,
+      amount,
+    }
   }
   const server = createTgbpMcpServer({
     policy,
@@ -298,7 +327,7 @@ async function main(): Promise<void> {
     dailyCap: formatAmount(price, token.decimals),
     redemptionApprovalAbove: '0',
     x402: {
-      services: [{ match: `http://127.0.0.1:${port}/quote`, category: 'quotes' }],
+      services: [{ match: `http://127.0.0.1:${port}${path.split('?')[0]}`, category: 'quotes' }],
       categoryBudgets: { quotes: formatAmount(price, token.decimals) },
       paymentsPerMinute: 1,
     },
@@ -306,8 +335,8 @@ async function main(): Promise<void> {
   const ledgerPath = join(ledgerDir, 'ledger.jsonl')
 
   try {
-    const { status, body, hash } = await payFor(
-      `http://127.0.0.1:${port}/quote`,
+    const { status, body, hash, amount } = await payFor(
+      `http://127.0.0.1:${port}${path}`,
       policy,
       ledgerPath,
     )
@@ -328,14 +357,17 @@ async function main(): Promise<void> {
           getAddress(log.address) === getAddress(token.address) &&
           log.args.from === account.address &&
           log.args.to === payTo &&
-          log.args.value === price,
+          log.args.value === charge,
       ),
-      `the settlement moved exactly ${PENCE}p of tGBP from the payer to ${payTo}`,
+      `the settlement moved exactly ${CHARGE_PENCE}p of tGBP from the payer to ${payTo}`,
     )
     check(
-      payerBefore - (await tgbpBalance(account.address)) === price,
-      `the payer paid ${PENCE}p, once`,
+      payerBefore - (await tgbpBalance(account.address)) === charge,
+      upto
+        ? `the payer paid ${CHARGE_PENCE}p for ${ROWS} rows, once, of the ${PENCE}p it signed for`
+        : `the payer paid ${PENCE}p, once`,
     )
+    if (upto) check(amount === charge, `the client reports paying ${CHARGE_PENCE}p`)
     check(
       (await publicClient.getBalance({ address: account.address })) === 0n,
       'the payer still holds 0 ETH: the facilitator paid the gas',
@@ -344,7 +376,9 @@ async function main(): Promise<void> {
     if (!values.mpp) {
       check(
         (await createSpendGuard({ policy, ledgerPath }).budget()).remaining === '0',
-        'the spend ledger counted the payment against the daily cap',
+        upto
+          ? `the spend ledger counted the ${PENCE}p maximum against the daily cap`
+          : 'the spend ledger counted the payment against the daily cap',
       )
     }
   } finally {

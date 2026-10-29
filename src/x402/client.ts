@@ -7,6 +7,7 @@ import type {
 } from '@x402/core/types'
 import { type ClientEvmSigner, PERMIT2_ADDRESS } from '@x402/evm'
 import { ExactEvmScheme } from '@x402/evm/exact/client'
+import { UptoEvmScheme } from '@x402/evm/upto/client'
 import {
   type Address,
   getAddress,
@@ -93,8 +94,18 @@ export interface TgbpPaidResponse {
    * was free.
    */
   settlement?: SettleResponse
-  /** The price paid, in tGBP base units. Undefined when the route was free. */
+  /**
+   * The price paid, in tGBP base units. Under the upto scheme, the amount the
+   * settlement reports, or the signed maximum when it reports none. Undefined
+   * when the route was free.
+   */
   amount?: bigint
+  /**
+   * The most the payment could charge, in tGBP base units: the price under
+   * the exact scheme, the signed maximum under upto. Undefined when the route
+   * was free.
+   */
+  maximum?: bigint
   /** Who was paid. Undefined when the route was free. */
   payTo?: Address
   /** The payment's signed receipt, when the fetch has a receipt ledger and the client paid. */
@@ -116,7 +127,10 @@ export interface TgbpPaymentReceipt {
 /**
  * Returns a `fetch` that pays x402 routes in tGBP. On a 402 it picks the
  * server's tGBP offer, checks it, signs a Permit2 transfer, and sends the
- * request again with the payment. When the server offers
+ * request again with the payment. It takes the exact scheme, which charges
+ * the price, and the upto scheme, which signs for a maximum and charges the
+ * usage the server reports; the checks, limits and spend guard below all
+ * treat an upto maximum as the price. When the server offers
  * `eip2612GasSponsoring`, it also signs an EIP-2612 permit for Permit2, and
  * the facilitator pays the gas, so the payer needs no ETH.
  *
@@ -200,9 +214,12 @@ export function createTgbpPaymentFetch({
   }
   // The explicit limit check below runs first and throws a TgbpKitError; the
   // library's own cap is a second guard on the same limit.
-  const client = new x402Client().register(network, new ExactEvmScheme(signer)).setSpendControls({
-    allowedAssets: [{ network, asset: token.address, maxAmountPerPayment: limit.toString() }],
-  })
+  const client = new x402Client()
+    .register(network, new ExactEvmScheme(signer))
+    .register(network, new UptoEvmScheme(signer))
+    .setSpendControls({
+      allowedAssets: [{ network, asset: token.address, maxAmountPerPayment: limit.toString() }],
+    })
   const http = new x402HTTPClient(client)
 
   async function pay(
@@ -354,6 +371,15 @@ export function createTgbpPaymentFetch({
         receipt: receipt.id,
         outcome: 'settled',
         ...(paid.settlement ? { transaction_id: paid.settlement.transaction } : {}),
+        // Under upto the receipt holds the signed maximum; this is what was charged.
+        ...(offer.scheme === 'upto' && paid.amount !== undefined
+          ? {
+              settled_amount: {
+                amount: formatAmount(paid.amount, token.decimals - 2),
+                currency: 'GBP' as const,
+              },
+            }
+          : {}),
       })
       return { ...paid, receipt: { id: receipt.id, sig: receipt.sig, outcomeSig: outcome.sig } }
     } catch (cause) {
@@ -524,7 +550,25 @@ export function createTgbpPaymentFetch({
         undefined,
       )
     }
-    return { response, settlement, amount, payTo }
+    let charged = amount
+    if (offer.scheme === 'upto' && settlement.amount !== undefined) {
+      if (typeof settlement.amount !== 'string' || !/^\d+$/.test(settlement.amount)) {
+        throw unconfirmed(
+          `${url} reported a settlement amount the client cannot read`,
+          { ...signed, response, settlement },
+          undefined,
+        )
+      }
+      charged = BigInt(settlement.amount)
+      if (charged > amount) {
+        throw unconfirmed(
+          `${url} reported charging ${charged}, above the signed maximum of ${amount}`,
+          { ...signed, response, settlement },
+          undefined,
+        )
+      }
+    }
+    return { response, settlement, amount: charged, maximum: amount, payTo }
   }
 
   let queue: Promise<unknown> = Promise.resolve()
@@ -553,7 +597,9 @@ export type TgbpPaymentQuote =
       free: false
       /** The URL that asked for payment. */
       url: string
-      /** The price, in tGBP base units. */
+      /** `exact` charges `amount`; `upto` charges what was used, at most `amount`. */
+      scheme: 'exact' | 'upto'
+      /** The price, or under upto the most a request can cost, in tGBP base units. */
       amount: bigint
       payTo: Address
       network: string
@@ -586,7 +632,14 @@ export async function quoteTgbpPayment(
     token,
     network,
   )
-  return { free: false, url, amount: BigInt(offer.amount), payTo: getAddress(offer.payTo), network }
+  return {
+    free: false,
+    url,
+    scheme: offer.scheme as 'exact' | 'upto',
+    amount: BigInt(offer.amount),
+    payTo: getAddress(offer.payTo),
+    network,
+  }
 }
 
 /** The statuses a fetch follows as redirects; it returns any other 3xx as it is. */
@@ -765,7 +818,7 @@ function pickTgbpOffer(
   // depends on is checked by type, with no coercion.
   const offer = paymentRequired.accepts.find(
     (option) =>
-      option.scheme === 'exact' &&
+      (option.scheme === 'exact' || (option.scheme === 'upto' && bindsFacilitator(option))) &&
       option.network === network &&
       typeof option.asset === 'string' &&
       isAddress(option.asset) &&
@@ -785,7 +838,7 @@ function pickTgbpOffer(
   if (!offer) {
     throw new TgbpKitError(
       'PAYMENT_NOT_OFFERED',
-      `${url} offers no tGBP payment on ${token.chain} the client accepts: the exact scheme's Permit2 method, the tGBP EIP-712 domain, a payee, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
+      `${url} offers no tGBP payment on ${token.chain} the client accepts: the exact or upto scheme's Permit2 method, the tGBP EIP-712 domain, a payee, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
       { details: { url, chain: token.chain, offers: paymentRequired.accepts.length } },
     )
   }
@@ -865,6 +918,16 @@ function receiptsDenied(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** An upto payment's signature names the facilitator that may settle it, so the offer must. */
+function bindsFacilitator(option: PaymentRequirements): boolean {
+  const facilitator = option.extra?.facilitatorAddress
+  return (
+    typeof facilitator === 'string' &&
+    isAddress(facilitator) &&
+    getAddress(facilitator) !== zeroAddress
+  )
 }
 
 /** The URL as the ledger records it: credentials, query and fragment may carry secrets. */

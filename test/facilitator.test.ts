@@ -16,6 +16,7 @@ import {
   EIP2612_GAS_SPONSORING,
   type Facilitator,
   type FacilitatorStorage,
+  facilitatorSigner,
   type HandleDeps,
   handle,
   NotConfigured,
@@ -128,6 +129,17 @@ describe('createTgbpFacilitator', () => {
     ])
     expect(supported.extensions).toContain('eip2612GasSponsoring')
     expect(Object.values(supported.signers).flat()).toEqual([GAS_KEY])
+  })
+})
+
+describe('facilitatorSigner', () => {
+  it('sends its reads from the gas key, the only caller the upto proxy lets settle', async () => {
+    const readContract = vi.fn(async () => 0n)
+    const signer = facilitatorSigner(GAS_KEY, { readContract } as never, {} as never)
+    const call = { address: GAS_KEY, abi: [], functionName: 'settleWithPermit', args: [] }
+    await signer.readContract(call)
+    expect(readContract).toHaveBeenCalledWith({ ...call, account: GAS_KEY })
+    expect(signer.getAddresses()).toEqual([GAS_KEY])
   })
 })
 

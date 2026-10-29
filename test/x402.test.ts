@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
 import { SettleError } from '@x402/core/types'
+import { uptoPermit2WitnessTypes, x402UptoPermit2ProxyAddress } from '@x402/evm'
 import express from 'express'
 import {
   type Address,
@@ -35,11 +36,16 @@ import {
 import { isTgbpKitError } from '../src/errors.js'
 import type { EvmTokenDeployment } from '../src/evm/index.js'
 import { createTgbpPaymentFetch, quoteTgbpPayment } from '../src/x402/client.js'
-import { TGBP_BASE_SEPOLIA, tgbpPaymentMiddleware, tgbpPrice } from '../src/x402/server.js'
+import {
+  setTgbpUsage,
+  TGBP_BASE_SEPOLIA,
+  tgbpPaymentMiddleware,
+  tgbpPrice,
+} from '../src/x402/server.js'
 import { paymentKey, settleOnce } from '../src/x402/settlement.js'
 import { startAnvil } from './anvil.js'
 import { mockTgbpAbi, mockTgbpBytecode } from './fixtures/mock-tgbp.js'
-import { fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
+import { FACILITATOR_ADDRESS, fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
 
 const FIVE_PENCE = 5n * 10n ** 16n
 const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
@@ -89,6 +95,10 @@ async function serveTerms(paymentRequired: Record<string, unknown>) {
     res.status(402).set('PAYMENT-REQUIRED', header).json({})
   })
   return serve(app)
+}
+
+function encodeHeader(value: unknown): string {
+  return Buffer.from(JSON.stringify(value)).toString('base64')
 }
 
 function decodeHeader(value: string | null): Record<string, unknown> {
@@ -370,6 +380,114 @@ describe('tgbpPaymentMiddleware settlement', () => {
   })
 })
 
+describe('tgbpPaymentMiddleware upto', () => {
+  const THREE_PENCE = 3n * 10n ** 16n
+  let fake: ReturnType<typeof fakeFacilitator>
+  let server: Awaited<ReturnType<typeof serve>>
+  /** The usage, in pence, the next request reports; undefined reports none. */
+  let usage: number | undefined
+
+  beforeEach(async () => {
+    fake = fakeFacilitator('eip155:84532')
+    usage = 3
+    const app = express()
+    app.use(
+      tgbpPaymentMiddleware({
+        routes: { 'GET /metered': { pence: 5, payTo: PAY_TO, scheme: 'upto' } },
+        facilitator: fake.facilitator,
+      }),
+    )
+    app.get('/metered', (_req, res) => {
+      if (usage !== undefined) setTgbpUsage(res, usage)
+      res.json({ rows: 3 })
+    })
+    server = await serve(app)
+  })
+
+  afterEach(() => server.close())
+
+  const send = (payment: string) =>
+    fetch(`${server.url}/metered`, { headers: { 'PAYMENT-SIGNATURE': payment } })
+
+  it('offers the upto scheme with the maximum in base units and the facilitator to bind', async () => {
+    const response = await fetch(`${server.url}/metered`)
+    expect(response.status).toBe(402)
+    expect(decodeHeader(response.headers.get('PAYMENT-REQUIRED'))).toMatchObject({
+      accepts: [
+        {
+          scheme: 'upto',
+          network: 'eip155:84532',
+          asset: TGBP_BASE_SEPOLIA.address,
+          amount: FIVE_PENCE.toString(),
+          payTo: PAY_TO,
+          extra: {
+            name: 'tGBP',
+            version: '1',
+            assetTransferMethod: 'permit2',
+            facilitatorAddress: FACILITATOR_ADDRESS,
+          },
+        },
+      ],
+      extensions: { eip2612GasSponsoring: expect.any(Object) },
+    })
+  })
+
+  it('settles the usage the handler reports, below the signed maximum', async () => {
+    const response = await send(await paymentFor(`${server.url}/metered`))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ rows: 3 })
+    expect(fake.calls.settled.map((r) => r.amount)).toEqual([THREE_PENCE.toString()])
+    expect(fake.calls.settle[0]?.accepted.amount).toBe(FIVE_PENCE.toString())
+    expect(decodeHeader(response.headers.get('PAYMENT-RESPONSE'))).toMatchObject({
+      success: true,
+      amount: THREE_PENCE.toString(),
+    })
+  })
+
+  it('charges the signed maximum when the handler reports no usage', async () => {
+    usage = undefined
+    expect((await send(await paymentFor(`${server.url}/metered`))).status).toBe(200)
+    expect(fake.calls.settled.map((r) => r.amount)).toEqual([FIVE_PENCE.toString()])
+  })
+
+  it('settles zero usage as zero', async () => {
+    usage = 0
+    expect((await send(await paymentFor(`${server.url}/metered`))).status).toBe(200)
+    expect(fake.calls.settled.map((r) => r.amount)).toEqual(['0'])
+  })
+
+  it('charges no more than the signed maximum when the handler reports more', async () => {
+    usage = 9
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect((await send(await paymentFor(`${server.url}/metered`))).status).toBe(200)
+      expect(fake.calls.settled.map((r) => r.amount)).toEqual([FIVE_PENCE.toString()])
+      expect(logged).toHaveBeenCalled()
+    } finally {
+      logged.mockRestore()
+    }
+  })
+
+  it('settles a retry of a pending payment at the first usage, whatever the retry reports', async () => {
+    const payment = await paymentFor(`${server.url}/metered`)
+    fake.pend()
+    expect((await send(payment)).status).toBe(503)
+
+    fake.pend(false)
+    usage = 4
+    expect((await send(payment)).status).toBe(200)
+    expect(new Set(fake.calls.settled.map((r) => r.amount))).toEqual(
+      new Set([THREE_PENCE.toString()]),
+    )
+  })
+
+  it('refuses usage that is not a whole number of pence', () => {
+    const res = { setHeader: () => {} } as unknown as express.Response
+    expect(() => setTgbpUsage(res, 1.5)).toThrow(RangeError)
+    expect(() => setTgbpUsage(res, -1)).toThrow(RangeError)
+  })
+})
+
 describe('settleOnce', () => {
   const payment = (nonce: string, deadline: number) =>
     ({
@@ -474,12 +592,17 @@ describe('createTgbpPaymentFetch', () => {
           'POST /echo': { pence: 5, payTo: PAY_TO },
           'GET /broken': { pence: 5, payTo: PAY_TO },
           'GET /short': { pence: 5, payTo: PAY_TO, maxTimeoutSeconds: 4 },
+          'GET /metered': { pence: 5, payTo: PAY_TO, scheme: 'upto' },
         },
         token,
         facilitator: fake.facilitator,
       }),
     )
     app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
+    app.get('/metered', (_req, res) => {
+      setTgbpUsage(res, 3, token)
+      res.json({ rows: 3 })
+    })
     app.post('/echo', express.text(), (req, res) => res.json({ echo: req.body }))
     app.get('/broken', (_req, res) => res.status(500).json({ error: 'handler failed' }))
     app.get('/short', (_req, res) => res.json({ quote: 'paid' }))
@@ -664,6 +787,21 @@ describe('createTgbpPaymentFetch', () => {
       })
     })
 
+    it('records the upto maximum on the receipt and the usage charged on its outcome', async () => {
+      await payWithReceipts()(`${server.url}/metered`)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({
+        payment_amount: { amount: '5', currency: 'GBP' },
+        url: `${server.url}/metered`,
+        outcome: 'settled',
+        settled_amount: { amount: '3', currency: 'GBP' },
+      })
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+        records: 2,
+      })
+    })
+
     it('writes a refused receipt naming the rule, and puts its id and signature in the error', async () => {
       const elsewhere = createSpendGuard({
         policy: { ...policy(), destinations: ['0x9999999999999999999999999999999999999999'] },
@@ -781,6 +919,124 @@ describe('createTgbpPaymentFetch', () => {
     })
   })
 
+  it('signs an upto payment for the maximum in pence, bound to the facilitator, and returns the usage charged', async () => {
+    const THREE_PENCE = 3n * 10n ** 16n
+    const { response, settlement, amount, maximum } = await pay()(`${server.url}/metered`)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ rows: 3 })
+    expect(settlement).toMatchObject({ success: true, amount: THREE_PENCE.toString() })
+    expect(amount).toBe(THREE_PENCE)
+    expect(maximum).toBe(FIVE_PENCE)
+    expect(fake.calls.settled.map((r) => r.amount)).toEqual([THREE_PENCE.toString()])
+
+    const [payload] = fake.calls.settle
+    if (!payload) throw new Error('the facilitator settled nothing')
+    expect(payload.accepted).toMatchObject({ scheme: 'upto', amount: FIVE_PENCE.toString() })
+    const { signature, permit2Authorization: auth } = payload.payload as {
+      signature: `0x${string}`
+      permit2Authorization: {
+        permitted: { token: Address; amount: string }
+        spender: Address
+        nonce: string
+        deadline: string
+        witness: { to: Address; facilitator: Address; validAfter: string }
+      }
+    }
+    expect(auth.permitted).toEqual({ token: token.address, amount: FIVE_PENCE.toString() })
+    expect(auth.spender).toBe(x402UptoPermit2ProxyAddress)
+    expect(auth.witness).toMatchObject({ to: PAY_TO, facilitator: FACILITATOR_ADDRESS })
+    const valid = await verifyTypedData({
+      address: payer,
+      domain: { name: 'Permit2', chainId: foundry.id, verifyingContract: PERMIT2 },
+      types: uptoPermit2WitnessTypes,
+      primaryType: 'PermitWitnessTransferFrom',
+      message: {
+        permitted: { token: auth.permitted.token, amount: FIVE_PENCE },
+        spender: auth.spender,
+        nonce: BigInt(auth.nonce),
+        deadline: BigInt(auth.deadline),
+        witness: {
+          to: auth.witness.to,
+          facilitator: auth.witness.facilitator,
+          validAfter: BigInt(auth.witness.validAfter),
+        },
+      },
+      signature,
+    })
+    expect(valid).toBe(true)
+    const sponsoring = payload.extensions?.eip2612GasSponsoring as { info: Record<string, string> }
+    expect(sponsoring.info).toMatchObject({ spender: PERMIT2, amount: FIVE_PENCE.toString() })
+  })
+
+  it('quotes an upto route at its maximum', async () => {
+    expect(await quoteTgbpPayment(`${server.url}/metered`, undefined, { token })).toMatchObject({
+      free: false,
+      scheme: 'upto',
+      amount: FIVE_PENCE,
+    })
+  })
+
+  it('throws PAYMENT_OVER_LIMIT when an upto maximum is above the limit', async () => {
+    const error = await pay(4)(`${server.url}/metered`).catch((e: unknown) => e)
+    expect(isTgbpKitError(error) && error.code).toBe('PAYMENT_OVER_LIMIT')
+    expect(fake.calls.settle).toHaveLength(0)
+  })
+
+  it('throws PAYMENT_NOT_OFFERED for an upto offer that names no facilitator', async () => {
+    const terms402 = await serveTerms(terms({ scheme: 'upto' }))
+    try {
+      const error = await pay()(`${terms402.url}/quote`).catch((e: unknown) => e)
+      expect(isTgbpKitError(error) && error.code).toBe('PAYMENT_NOT_OFFERED')
+    } finally {
+      await terms402.close()
+    }
+  })
+
+  it('throws PAYMENT_UNCONFIRMED when an upto settlement reports more than the signed maximum', async () => {
+    const offer = terms({
+      scheme: 'upto',
+      extra: {
+        name: 'tGBP',
+        version: '1',
+        assetTransferMethod: 'permit2',
+        facilitatorAddress: FACILITATOR_ADDRESS,
+      },
+    })
+    const app = express()
+    app.use((req, res) => {
+      if (req.get('PAYMENT-SIGNATURE') === undefined) {
+        res.status(402).set('PAYMENT-REQUIRED', encodeHeader(offer)).json({})
+        return
+      }
+      const settled = {
+        success: true,
+        transaction: SETTLE_HASH,
+        network: `eip155:${foundry.id}`,
+        amount: (FIVE_PENCE + 1n).toString(),
+      }
+      res.set('PAYMENT-RESPONSE', encodeHeader(settled)).json({ rows: 3 })
+    })
+    const greedy = await serve(app)
+    const greedyGuard = createSpendGuard({
+      policy: {
+        ...policy(),
+        x402: {
+          services: [{ match: greedy.url, category: 'quotes' }],
+          categoryBudgets: { quotes: '0.15' },
+          paymentsPerMinute: 10,
+        },
+      },
+      ledgerPath,
+      approver: async () => true,
+    })
+    try {
+      const error = await pay(10, greedyGuard)(`${greedy.url}/quote`).catch((e: unknown) => e)
+      expect(isTgbpKitError(error) && error.code).toBe('PAYMENT_UNCONFIRMED')
+    } finally {
+      await greedy.close()
+    }
+  })
+
   it('passes a free route through without paying', async () => {
     const { response, settlement } = await pay()(`${server.url}/free`)
     expect(response.status).toBe(200)
@@ -851,6 +1107,7 @@ describe('createTgbpPaymentFetch', () => {
     expect(quote).toEqual({
       free: false,
       url: `${server.url}/quote`,
+      scheme: 'exact',
       amount: FIVE_PENCE,
       payTo: getAddress(PAY_TO),
       network: `eip155:${foundry.id}`,

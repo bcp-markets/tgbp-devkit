@@ -10,10 +10,18 @@ import {
   x402Facilitator,
 } from '@x402/core/facilitator'
 import type { PaymentPayload, PaymentRequirements, SettleResponse } from '@x402/core/types'
-import type { FacilitatorEvmSigner } from '@x402/evm'
+import { type FacilitatorEvmSigner, toFacilitatorEvmSigner } from '@x402/evm'
 import { ExactEvmScheme } from '@x402/evm/exact/facilitator'
 import { UptoEvmScheme } from '@x402/evm/upto/facilitator'
-import { type Address, bytesToHex, formatEther, getAddress, isAddress } from 'viem'
+import {
+  type Address,
+  bytesToHex,
+  formatEther,
+  getAddress,
+  isAddress,
+  type PublicClient,
+  type WalletClient,
+} from 'viem'
 
 import type { EvmTokenDeployment } from '../../src/registry/index.js'
 import { x402Network } from '../../src/x402/token.js'
@@ -94,6 +102,27 @@ export function createTgbpFacilitator(
     .register(network, new UptoEvmScheme(signer, { pendingSettlementStore }))
     .register(network, batch)
     .registerExtension(EIP2612_GAS_SPONSORING)
+}
+
+/**
+ * The x402 signer for the gas key. Its reads are sent from the gas key: the
+ * library simulates each settlement with a read, and the upto proxy lets only
+ * the facilitator a payment names settle it, so a read from no address fails.
+ */
+export function facilitatorSigner(
+  address: Address,
+  publicClient: PublicClient,
+  walletClient: WalletClient,
+): FacilitatorEvmSigner {
+  return toFacilitatorEvmSigner({
+    address,
+    readContract: (args) => publicClient.readContract({ ...args, account: address } as never),
+    verifyTypedData: (args) => publicClient.verifyTypedData(args as never),
+    writeContract: (args) => walletClient.writeContract(args as never),
+    sendTransaction: (args) => walletClient.sendTransaction(args as never),
+    waitForTransactionReceipt: (args) => publicClient.waitForTransactionReceipt(args),
+    getCode: (args) => publicClient.getCode(args),
+  })
 }
 
 export interface HandleDeps {

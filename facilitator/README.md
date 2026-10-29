@@ -28,6 +28,9 @@ transaction; see [Batch settlement](#batch-settlement).
   so the key's nonces never race. It keeps x402's pending-settlement store in Durable Object
   storage. A settlement whose receipt timed out is found again by its tx hash after a restart,
   so a retry cannot broadcast it twice.
+- **Reads from the gas key.** The upto proxy lets only the facilitator a payment names settle it,
+  and the library simulates each settlement with a read before it sends it. `facilitatorSigner`
+  sends those reads from the gas key; a read from no address fails as `UnauthorizedFacilitator`.
 - **Low-gas alert.** Every 15 minutes a cron trigger reads the key's ETH balance. Below
   `MIN_GAS_ETH` (0.001 ETH) it posts `{"text": "…"}` to `ALERT_WEBHOOK_URL` and logs an error.
   It repeats at most every 6 hours while the balance stays low; a top-up re-arms it.

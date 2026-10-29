@@ -40,6 +40,20 @@ With `--fund-from`, the keystore needs a little Base Sepolia ETH for that one tr
 payment goes back to the keystore's address. Set `BASE_SEPOLIA_RPC_URL` to use your own RPC
 endpoint instead of `https://sepolia.base.org`.
 
+## Usage-based pricing (upto)
+
+With `--scheme upto` the agent signs for at most 5p and calls the seller's metered route for 3
+rows at 1p each, so 3p settles. `--rows` sets the row count, at most `--pence`. The x402.org
+facilitator settles the upto scheme on Base Sepolia and pays the gas, as it does for the exact
+scheme.
+
+```sh
+pnpm x402:demo --pay-to <address> --faucet --scheme upto
+```
+
+The checks are the same, with the settled amount in place of the price: 3p moved on chain, the
+payer paid 3p once, the client reports 3p, and the spend ledger counted the 5p maximum.
+
 ## On Base mainnet
 
 With `--chain base` the demo pays real tGBP through the facilitator you name, since x402.org

@@ -6,9 +6,17 @@ import type express from 'express'
 
 export const SETTLE_HASH = `0x${'ab'.repeat(32)}` as const
 
+/** The gas key the fake facilitator names; an upto payment's witness binds it. */
+export const FACILITATOR_ADDRESS = '0x4444444444444444444444444444444444444444'
+
 /** Records what the middleware sends it; answers verify and settle as told. */
 export function fakeFacilitator(network: string) {
-  const calls: { verify: PaymentPayload[]; settle: PaymentPayload[] } = { verify: [], settle: [] }
+  const calls: {
+    verify: PaymentPayload[]
+    settle: PaymentPayload[]
+    /** The requirements each settle call carried; for upto, `amount` is what was charged. */
+    settled: PaymentRequirements[]
+  } = { verify: [], settle: [], settled: [] }
   let refuse: string | undefined
   let failSettle: string | undefined
   let failSettleTransaction = ''
@@ -17,7 +25,15 @@ export function fakeFacilitator(network: string) {
   let throwOnSettle: Error | undefined
   const facilitator: FacilitatorClient = {
     getSupported: async () => ({
-      kinds: [{ x402Version: 2, scheme: 'exact', network: network as `${string}:${string}` }],
+      kinds: [
+        { x402Version: 2, scheme: 'exact', network: network as `${string}:${string}` },
+        {
+          x402Version: 2,
+          scheme: 'upto',
+          network: network as `${string}:${string}`,
+          extra: { facilitatorAddress: FACILITATOR_ADDRESS },
+        },
+      ],
       extensions: ['eip2612GasSponsoring'],
       signers: {},
     }),
@@ -29,6 +45,7 @@ export function fakeFacilitator(network: string) {
     },
     settle: async (payload: PaymentPayload, requirements: PaymentRequirements) => {
       calls.settle.push(payload)
+      calls.settled.push(requirements)
       if (throwOnSettle) throw throwOnSettle
       if (pendSettle || pendLeft > 0) {
         if (pendLeft > 0) pendLeft -= 1
@@ -40,7 +57,13 @@ export function fakeFacilitator(network: string) {
         }
       }
       return failSettle === undefined
-        ? { success: true, transaction: SETTLE_HASH, network: requirements.network }
+        ? {
+            success: true,
+            transaction: SETTLE_HASH,
+            network: requirements.network,
+            // Like the reference facilitator, upto reports what it charged.
+            ...(requirements.scheme === 'upto' ? { amount: requirements.amount } : {}),
+          }
         : {
             success: false,
             errorReason: failSettle,

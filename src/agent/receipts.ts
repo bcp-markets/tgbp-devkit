@@ -98,6 +98,11 @@ export interface OutcomeRecord {
   outcome: 'settled' | 'failed' | 'unconfirmed'
   /** Settled only: the transaction hash, as the server reported it. */
   transaction_id?: string
+  /**
+   * Settled under the upto scheme only: the amount the server reported charging, at most the
+   * receipt's `payment_amount`, which is the signed maximum.
+   */
+  settled_amount?: { amount: string; currency: 'GBP' }
   /** Failed or unconfirmed: the error code, or `CANCELLED` when the caller gave up before sending. */
   error?: string
   /** Failed or unconfirmed, once signed: when the signed payment stops being valid, in seconds since the epoch. */
@@ -114,6 +119,7 @@ export interface Receipt extends Omit<ReceiptRecord, 'outcome'> {
   /** `authorized` when the payment was allowed and no outcome was recorded. */
   outcome: ReceiptOutcome | 'authorized'
   transaction_id?: string
+  settled_amount?: { amount: string; currency: 'GBP' }
   error?: string
   /** A failed or unconfirmed payment may still settle until then. */
   deadline?: number
@@ -233,6 +239,9 @@ export class ReceiptLedger {
           ...(outcome.transaction_id === undefined
             ? {}
             : { transaction_id: outcome.transaction_id }),
+          ...(outcome.settled_amount === undefined
+            ? {}
+            : { settled_amount: outcome.settled_amount }),
           ...(outcome.error === undefined ? {} : { error: outcome.error }),
           ...(outcome.deadline === undefined ? {} : { deadline: outcome.deadline }),
           outcome_sig: outcome.sig,

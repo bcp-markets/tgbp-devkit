@@ -163,6 +163,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>reason</code></td><td>Why the agent said it was paying.</td><td>None. The closest is <code>prompt_summary</code>.</td></tr>
         <tr><td><code>outcome</code></td><td><code>refused</code> or <code>authorized</code> on the receipt, and <code>settled</code>, <code>failed</code> or <code>unconfirmed</code> on its outcome record.</td><td>None.</td></tr>
         <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash, as the server reported it.</td><td><code>transaction_id</code>.</td></tr>
+        <tr><td><code>settled_amount</code></td><td>On a settled outcome of an upto payment, the amount the server reported charging, in pence, at most the receipt's <code>payment_amount</code>. Under upto, <code>payment_amount</code> is the signed maximum.</td><td><code>payment_amount</code>, in the same form.</td></tr>
         <tr><td><code>error</code></td><td>On a failed or unconfirmed outcome, the error code, or <code>CANCELLED</code>.</td><td>None.</td></tr>
         <tr><td><code>deadline</code></td><td>On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch.</td><td>None. The closest is <code>exp</code>.</td></tr>
         <tr><td><code>receipt</code></td><td>On an outcome record, the id of the receipt it closes.</td><td>None.</td></tr>

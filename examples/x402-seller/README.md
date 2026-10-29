@@ -1,9 +1,11 @@
 # x402 seller example: charge 5p of tGBP per API call
 
 `seller.ts` is a paid API on Base Sepolia. `GET /quote` costs 5p of test tGBP and `GET /health` is
-free. Buyers pay over x402 or over MPP (the [Machine Payments Protocol](https://mpp.dev)). It uses
-`tgbpPaymentMiddleware` from `@bcptechnologies/tgbp-kit/x402/server` and the x402.org facilitator,
-which settles each payment and pays the gas. The seller holds no key.
+free. Buyers pay over x402 or over MPP (the [Machine Payments Protocol](https://mpp.dev)).
+`GET /metered?rows=N` uses the x402 upto scheme: the buyer signs for at most 5p, and the route
+reports 1p per row it returns, at most 5 rows, with `setTgbpUsage`. Only that amount settles. It
+uses `tgbpPaymentMiddleware` from `@bcptechnologies/tgbp-kit/x402/server` and the x402.org
+facilitator, which settles each payment and pays the gas. The seller holds no key.
 
 ## Run it
 

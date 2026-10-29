@@ -512,7 +512,8 @@ payment settles. The client also refuses to sign, with `PAYMENT_OVER_LIMIT` or
 `PAYMENT_NOT_OFFERED`, when:
 
 - the price is above `maxPencePerRequest`, or above the call's own `maxPence` when it passes one
-- the offer is not the exact scheme's Permit2 method under tGBP's EIP-712 domain
+- the offer is not the exact or upto scheme's Permit2 method under tGBP's EIP-712 domain, or an
+  upto offer names no facilitator
 - the payment would stay valid for longer than 600 seconds
 - the 402 came from a different origin after a redirect
 
@@ -524,8 +525,43 @@ One payment fetch pays one request at a time, because payments signed at once wo
 permit nonce.
 
 `quoteTgbpPayment(url)` reads a route's price without paying: it sends the request once and
-returns the tGBP offer's `amount` in base units, `payTo` and `network`, or `free: true` when the
-route does not answer 402. It signs nothing and does not ask the spend guard.
+returns the tGBP offer's `scheme`, its `amount` in base units, `payTo` and `network`, or
+`free: true` when the route does not answer 402. It signs nothing and does not ask the spend
+guard.
+
+### Usage-based pricing (upto)
+
+A metered route, such as one that charges per LLM token or per data row, uses the x402 upto
+scheme. The buyer signs for a maximum. The route reports what the request used, and only that
+settles:
+
+```ts
+import { setTgbpUsage, tgbpPaymentMiddleware } from '@bcptechnologies/tgbp-kit/x402/server'
+
+app.use(
+  tgbpPaymentMiddleware({
+    routes: { 'GET /rows': { pence: 5, payTo: '0xYourAddress', scheme: 'upto' } }, // at most 5p
+  }),
+)
+app.get('/rows', (req, res) => {
+  const rows = lookUpRows(req) // at most 5
+  setTgbpUsage(res, rows.length) // 1p a row; call it before you send the response
+  res.json({ rows })
+})
+```
+
+- `setTgbpUsage(res, pence)` takes whole pence. Zero charges nothing. A route that reports no
+  usage charges the full maximum.
+- Usage above the maximum is charged at the maximum, and the seller's log records it.
+- A retry of a pending payment settles the usage of the first attempt, whatever the retry reports.
+- The payer's signature names the facilitator that may settle it, which the facilitator's
+  `/supported` answer supplies. x402.org and [`facilitator/`](facilitator/README.md) both support
+  upto on Base Sepolia.
+
+The client pays upto routes with no extra setup. It treats the maximum as the price for
+`maxPencePerRequest`, the balance check and the spend policy, so the spend ledger records the
+maximum, and can overstate the day's spend but never understate it. The `amount` it returns is
+what the settlement reports it charged, and `maximum` is what the payer signed for.
 
 A seller whose settlement is still pending answers 503 with `Retry-After`. The client waits as
 told and resends the same signed payment, never a new one, until it settles or reaches the
@@ -543,9 +579,11 @@ settle until `error.details.deadline` (Unix seconds). Check the payer's balance,
 deadline, before you retry. A retry before then may pay twice. The `settlement` the client returns
 is what the facilitator reported, so read its transaction receipt before you treat it as final.
 
-[`examples/x402-seller`](examples/x402-seller) is a paid API that charges 5p per call.
+[`examples/x402-seller`](examples/x402-seller) is a paid API that charges 5p per call, with a
+metered route that charges 1p per row up to 5p.
 [`examples/x402-demo`](examples/x402-demo) runs the whole flow on Base Sepolia: an agent pays that
-seller 5p for an API call from a wallet that holds no ETH.
+seller 5p for an API call from a wallet that holds no ETH, or with `--scheme upto` signs for 5p
+and pays 3p for 3 rows.
 [`examples/agent-showcase`](examples/agent-showcase) runs a fuller flow: an agent tops up its
 wallet, then books two deposits under its spend rules, one over x402 and one with a single-use
 card bought in tGBP for a merchant that takes only cards.

@@ -137,13 +137,17 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
     }
   }
 
+  // An upto retry runs the handler again and may report other usage; the
+  // settlement in flight carries the first, so the amount is not compared.
   const isSame = (
     record: PaymentRecord,
     payment: PaymentPayload,
     requirements: PaymentRequirements,
   ) =>
     isDeepStrictEqual(record.payment, payment) &&
-    isDeepStrictEqual(record.requirements, requirements)
+    (requirements.scheme === 'upto'
+      ? isDeepStrictEqual({ ...record.requirements, amount: '' }, { ...requirements, amount: '' })
+      : isDeepStrictEqual(record.requirements, requirements))
 
   const alreadySettled = (
     requirements: PaymentRequirements,
@@ -235,8 +239,9 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       return facilitator.verify(payment, requirements)
     },
 
-    async settle(payment, requirements): Promise<SettleResponse> {
+    async settle(payment, offered): Promise<SettleResponse> {
       sweep()
+      const requirements = cappedAtSigned(payment, offered)
       const key = paymentKey(payment)
       const existing = records.get(key)
       if (existing?.settled) return alreadySettled(requirements, existing)
@@ -268,6 +273,33 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
   }
   wrapped.add(once)
   return once
+}
+
+/**
+ * The requirements to settle, with an upto charge above the signed maximum cut
+ * to the maximum: the facilitator would refuse it, and the buyer already has
+ * the response. The payment's `accepted` terms matched the route's, so its
+ * amount is the route's maximum.
+ */
+function cappedAtSigned(
+  payment: PaymentPayload,
+  requirements: PaymentRequirements,
+): PaymentRequirements {
+  const maximum = payment.accepted?.amount
+  if (
+    requirements.scheme !== 'upto' ||
+    !/^\d+$/.test(requirements.amount) ||
+    typeof maximum !== 'string' ||
+    !/^\d+$/.test(maximum) ||
+    BigInt(requirements.amount) <= BigInt(maximum)
+  ) {
+    return requirements
+  }
+  console.error('tGBP x402: reported usage is above the signed maximum; charging the maximum', {
+    usage: requirements.amount,
+    maximum,
+  })
+  return { ...requirements, amount: maximum }
 }
 
 /**

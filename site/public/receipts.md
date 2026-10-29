@@ -69,6 +69,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `reason` | Why the agent said it was paying. | None. The closest is `prompt_summary`. |
 | `outcome` | `refused` or `authorized` on the receipt, and `settled`, `failed` or `unconfirmed` on its outcome record. | None. |
 | `transaction_id` | On a settled outcome, the transaction hash, as the server reported it. | `transaction_id`. |
+| `settled_amount` | On a settled outcome of an upto payment, the amount the server reported charging, in pence, at most the receipt's `payment_amount`. Under upto, `payment_amount` is the signed maximum. | `payment_amount`, in the same form. |
 | `error` | On a failed or unconfirmed outcome, the error code, or `CANCELLED`. | None. |
 | `deadline` | On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch. | None. The closest is `exp`. |
 | `receipt` | On an outcome record, the id of the receipt it closes. | None. |

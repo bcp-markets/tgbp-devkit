@@ -10,7 +10,6 @@
  * the gas key's ETH balance (`checkGas`); a Durable Object alarm claims
  * batch-settlement vouchers when a seller's limits are reached.
  */
-import { toFacilitatorEvmSigner } from '@x402/evm'
 import {
   createPublicClient,
   createWalletClient,
@@ -19,6 +18,7 @@ import {
   http,
   type PublicClient,
   parseEther,
+  type WalletClient,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { base } from 'viem/chains'
@@ -34,6 +34,7 @@ import {
   describeError,
   type Facilitator,
   type FacilitatorStorage,
+  facilitatorSigner,
   handle,
   NotConfigured,
   StoragePendingSettlements,
@@ -321,15 +322,11 @@ export class TgbpFacilitator {
       throw new NotConfigured(`FACILITATOR_RPC_URL: ${describeError(error)}`)
     }
 
-    const signer = toFacilitatorEvmSigner({
-      address: account.address,
-      readContract: (args) => publicClient.readContract(args as never),
-      verifyTypedData: (args) => publicClient.verifyTypedData(args as never),
-      writeContract: (args) => walletClient.writeContract(args as never),
-      sendTransaction: (args) => walletClient.sendTransaction(args),
-      waitForTransactionReceipt: (args) => publicClient.waitForTransactionReceipt(args),
-      getCode: (args) => publicClient.getCode(args),
-    })
+    const signer = facilitatorSigner(
+      account.address,
+      publicClient as PublicClient,
+      walletClient as WalletClient,
+    )
     const pending = new StoragePendingSettlements(this.state.storage)
     const batch = new TgbpBatchSettlementScheme(
       signer,
