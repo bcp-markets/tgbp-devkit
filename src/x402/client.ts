@@ -40,7 +40,10 @@ import type {
 import { isSolanaAddress } from './address.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
+  PAYMENT_ALREADY_SETTLED,
   penceToBaseUnits,
+  SETTLEMENT_PENDING,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
   TGBP_BASE_SEPOLIA,
   TGBP_EIP712_DOMAIN,
   TGBP_SOLANA_DEVNET,
@@ -154,8 +157,23 @@ export type TgbpPaymentFetch<Payee extends string = Address> = (
  * A cancel before the paid request is sent throws the signal's reason, and
  * nothing leaves the process. The guard gets the signal too: a cancel while it
  * waits for the owner's approval stops the wait, records nothing, and frees
- * the queue below for the next call. Once it is sent, any outcome other than a
- * reported settlement throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`.
+ * the queue below for the next call.
+ *
+ * A server whose settlement is still pending answers 503 with `Retry-After`
+ * and `settlement_pending`. The client waits as told and resends the same
+ * signed payment, never a new one, until the payment settles or reaches its
+ * deadline. The last resend goes out at the deadline. A payment still pending
+ * then throws `PAYMENT_UNCONFIRMED` with `details.transaction`, the hash the
+ * server reported: check it on chain before paying again. Later calls on the
+ * same function wait while it retries. A server that answers 402
+ * `payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the server
+ * reports that the payment went through, but this call got no response for
+ * it. Check the payer's balance, and do not pay for it again while it shows
+ * the payment. A 402 for a payment that was pending, or that names its
+ * transaction, throws `PAYMENT_UNCONFIRMED`, not `PAYMENT_REFUSED`.
+ *
+ * Once the paid request is sent, any outcome other than a reported settlement
+ * throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`, a cancel included.
  * Neither proves the payment did not happen: the signature stays valid until
  * `details.deadline`. Retrying before then may pay twice, so check the payer's
  * balance or wait for the deadline first.
@@ -226,8 +244,15 @@ export function createTgbpPaymentFetch({
         // The window is the most the signature can live, so it bounds an unreadable deadline.
         const deadline =
           signedDeadline(payload) ?? Math.floor(Date.now() / 1000) + offer.maxTimeoutSeconds
-        return { payload, expiry: { deadline }, until: 'its deadline' }
+        return {
+          payload,
+          expiry: { deadline },
+          until: 'its deadline',
+          // Permit2 refuses the transfer after the deadline.
+          secondsLeft: async () => deadline - Date.now() / 1000,
+        }
       },
+      transactionId: evmTransactionHash,
       isPayer: (reported) => isAddress(reported) && getAddress(reported) === payer,
     },
     guard,
@@ -237,7 +262,7 @@ export function createTgbpPaymentFetch({
 }
 
 export interface TgbpSolanaPaymentFetchOptions {
-  /** Reads the payer's and the payee's tGBP token accounts and the latest blockhash. */
+  /** Reads the payer's and the payee's tGBP token accounts, the latest blockhash and the block height. */
   rpc: Rpc<SolanaRpcApi>
   /** Signs the tGBP transfer. It pays no fee: the facilitator does. */
   signer: TransactionSigner
@@ -283,7 +308,9 @@ export interface TgbpSolanaPaymentFetchOptions {
  * can land in. Check the payer's balance, or wait until the block height at
  * `confirmed` commitment passes that height, before retrying a
  * `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment. An offer's
- * `maxTimeoutSeconds` cannot outlast the blockhash.
+ * `maxTimeoutSeconds` cannot outlast the blockhash. A settlement the server
+ * reports pending is resent, as on Base, until the blockhash expires; `rpc`
+ * reads the block height at `confirmed` commitment to tell when.
  *
  * It needs the `@solana/kit` and `@solana-program/token` packages, and loads
  * them on the first payment.
@@ -348,8 +375,14 @@ export function createTgbpSolanaPaymentFetch({
           payload,
           expiry: { lastValidBlockHeight: height },
           until: `its blockhash expires after block height ${height}`,
+          // The chain refuses the transaction once the confirmed block height passes `height`.
+          secondsLeft: async () => {
+            const current = await rpc.getBlockHeight({ commitment: 'confirmed' }).send()
+            return Number(height - current) * SOLANA_SECONDS_PER_BLOCK
+          },
         }
       },
+      transactionId: solanaSignature,
       isPayer: (reported) => reported === payer,
     },
     guard,
@@ -409,11 +442,23 @@ interface PaymentRail<Payee extends string> {
   /**
    * Signs the payment. `expiry` goes into the details of a refused or
    * unconfirmed payment, and `until` says in words how long it can still land.
+   * `secondsLeft` estimates how long the signed payment can still land, and
+   * bounds the resends of a pending settlement.
    */
   sign: (
     paymentRequired: PaymentRequired,
     offer: PaymentRequirements,
-  ) => Promise<{ payload: PaymentPayload; expiry: Record<string, unknown>; until: string }>
+  ) => Promise<{
+    payload: PaymentPayload
+    expiry: Record<string, unknown>
+    until: string
+    secondsLeft: () => Promise<number>
+  }>
+  /**
+   * `value` when it has the shape of a transaction id on this chain, else ''.
+   * The server's settlement is unvalidated JSON that reaches an agent's context.
+   */
+  transactionId: (value: unknown) => string
   /** True when a settlement's reported payer is this client's payer. */
   isPayer: (reported: string) => boolean
 }
@@ -586,29 +631,82 @@ function paymentFetch<Payee extends string>(
     // may overstate, never understate.
     request.signal.throwIfAborted()
 
-    const { payload, expiry, until } = await rail.sign(paymentRequired, offer)
+    const { payload, expiry, until, secondsLeft } = await rail.sign(paymentRequired, offer)
     const signed = { url, payer, payTo, amount, network, ...expiry }
 
-    // The request the server priced: a redirect may have changed its method, body and headers.
-    const paid = new Request(url, {
-      method: first.method,
-      headers: first.headers,
-      body: first.body,
-      // A redirect would carry the signed payment to wherever it points.
-      redirect: 'error',
-      // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED below.
-      signal: request.signal,
-    })
-    for (const [name, value] of Object.entries(http.encodePaymentSignatureHeader(payload))) {
-      paid.headers.set(name, value)
+    // Encoded once: every retry of a pending settlement resends these exact headers, never a new signature.
+    const paymentHeaders = http.encodePaymentSignatureHeader(payload)
+    // The last settlement transaction the server named while the payment was pending, or ''.
+    let transaction = ''
+    const sendPaid = async (): Promise<Response> => {
+      // The request the server priced: a redirect may have changed its method, body and headers.
+      const paid = new Request(url, {
+        method: first.method,
+        headers: first.headers,
+        body: first.body,
+        // A redirect would carry the signed payment to wherever it points.
+        redirect: 'error',
+        // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED.
+        signal: request.signal,
+      })
+      for (const [name, value] of Object.entries(paymentHeaders)) paid.headers.set(name, value)
+      try {
+        return await fetchFn(paid)
+      } catch (cause) {
+        throw unconfirmed(
+          `the paid request to ${url} failed`,
+          until,
+          withTransaction(signed, transaction),
+          cause,
+        )
+      }
     }
+
     // A signature that never leaves the process pays nothing, even through a fetch that ignores the signal.
     request.signal.throwIfAborted()
-    let response: Response
-    try {
-      response = await fetchFn(paid)
-    } catch (cause) {
-      throw unconfirmed(`the paid request to ${url} failed`, until, signed, cause)
+    let response = await sendPaid()
+    // Set once the server reports this payment pending: from then on it may land, whatever comes next.
+    let pending = false
+    // While the server reports the settlement pending, wait as told and send the same payment again.
+    for (;;) {
+      const pendingAnswer = readPending(response, http, rail.transactionId)
+      if (pendingAnswer === undefined) break
+      pending = true
+      transaction = pendingAnswer.transaction || transaction
+      let left: number
+      try {
+        left = await secondsLeft()
+      } catch (cause) {
+        throw unconfirmed(
+          `${url} reports the payment settling, and the time it can still land could not be read`,
+          until,
+          { ...withTransaction(signed, transaction), reason: SETTLEMENT_PENDING, response },
+          cause,
+        )
+      }
+      // The signed payment cannot land once it expires, so the last resend goes out then. NaN stops too.
+      if (!(left >= 1)) {
+        throw unconfirmed(
+          `${url} still reports the payment settling as it expires`,
+          until,
+          { ...withTransaction(signed, transaction), reason: SETTLEMENT_PENDING, response },
+          undefined,
+        )
+      }
+      const wait = Math.min(retryAfterSeconds(response.headers.get('Retry-After')), left)
+      // The response carries nothing the client uses, so a failure to cancel it changes nothing.
+      await response.body?.cancel().catch(() => undefined)
+      try {
+        await sleep(wait * 1000, request.signal)
+      } catch (cause) {
+        throw unconfirmed(
+          `the wait to resend a pending payment to ${url} was cancelled`,
+          until,
+          withTransaction(signed, transaction),
+          cause,
+        )
+      }
+      response = await sendPaid()
     }
 
     if (response.status === 402) {
@@ -623,35 +721,44 @@ function paymentFetch<Payee extends string>(
         cause = error
       }
       // A settlement the facilitator rejected comes back as a 402 carrying a failed PAYMENT-RESPONSE.
-      let settlement: SettleResponse | undefined
-      if (typeof reason !== 'string') {
-        try {
-          settlement = http.getPaymentSettleResponse((name) => response.headers.get(name))
-          reason = settlement.errorReason
-        } catch (error) {
-          cause ??= error
-        }
+      let refusal: SettleResponse | undefined
+      try {
+        refusal = http.getPaymentSettleResponse((name) => response.headers.get(name))
+      } catch (error) {
+        // No settlement header; it explains the refusal only when the terms gave no reason.
+        if (typeof reason !== 'string') cause ??= error
       }
-      if (settlement !== undefined && settlement.transaction !== '') {
-        // It names a transaction, so something reached the chain.
+      if (typeof reason !== 'string') reason = refusal?.errorReason
+      transaction = rail.transactionId(refusal?.transaction) || transaction
+      if (reason === PAYMENT_ALREADY_SETTLED) {
+        throw new TgbpKitError(
+          'PAYMENT_ALREADY_SETTLED',
+          `${url} reports this payment already settled and bought a response this call did not receive; check the payer's balance, and do not pay for it again while it shows the payment`,
+          { cause, details: { ...withTransaction(signed, transaction), reason, response } },
+        )
+      }
+      // A refusal of a payment that was pending, or one that names its transaction, does not prove nothing moved.
+      if (pending || reason === SETTLEMENT_PENDING || transaction !== '') {
         throw unconfirmed(
-          `${url} could not settle the tGBP payment: ${clip(reason) ?? 'no reason given'}`,
+          `${url} answered 402 (${clip(reason) ?? 'no reason given'}) for a payment that may still land`,
           until,
-          { ...signed, reason: clip(reason), settlement, response },
+          { ...withTransaction(signed, transaction), reason: clip(reason), response },
           cause,
         )
       }
       throw new TgbpKitError(
         'PAYMENT_REFUSED',
         `${url} refused the tGBP payment: ${clip(reason) ?? 'no reason given'}`,
-        { cause, details: { ...signed, reason: clip(reason), settlement, response } },
+        { cause, details: { ...signed, reason: clip(reason), response } },
       )
     }
+    // Every outcome from here names the transaction the server reported while the payment was pending.
+    const sent = withTransaction(signed, transaction)
     if (!response.headers.has('PAYMENT-RESPONSE') && !response.headers.has('X-PAYMENT-RESPONSE')) {
       throw unconfirmed(
         `${url} answered ${response.status} with no settlement`,
         until,
-        { ...signed, response },
+        { ...sent, response },
         undefined,
       )
     }
@@ -662,7 +769,7 @@ function paymentFetch<Payee extends string>(
       throw unconfirmed(
         `${url} sent a settlement the client cannot read`,
         until,
-        { ...signed, response },
+        { ...sent, response },
         cause,
       )
     }
@@ -670,7 +777,7 @@ function paymentFetch<Payee extends string>(
       throw unconfirmed(
         `${url} has not settled the tGBP payment: ${clip(settlement.errorReason) ?? 'no reason given'}`,
         until,
-        { ...signed, response, settlement },
+        { ...sent, response, settlement },
         undefined,
       )
     }
@@ -684,7 +791,7 @@ function paymentFetch<Payee extends string>(
       throw unconfirmed(
         `${url} reported a settlement that does not match this payment`,
         until,
-        { ...signed, response, settlement },
+        { ...sent, response, settlement },
         undefined,
       )
     }
@@ -1041,9 +1148,11 @@ function annotate(error: unknown, extra: Record<string, unknown>): void {
 function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): OutcomeFields {
   let code = 'ERROR'
   let deadline: unknown
+  let lastValidBlockHeight: unknown
   if (isTgbpKitError(error)) {
     code = error.code
     deadline = error.details.deadline
+    lastValidBlockHeight = error.details.lastValidBlockHeight
   } else if (signal.aborted && error === signal.reason) {
     // The caller's own reason, whatever it is: a cancel names no error of the kit's.
     code = 'CANCELLED'
@@ -1053,9 +1162,16 @@ function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): Ou
   }
   return {
     receipt,
-    outcome: code === 'PAYMENT_UNCONFIRMED' ? 'unconfirmed' : 'failed',
+    // The seller reports an already settled payment as gone through, so "failed" would understate it.
+    outcome:
+      code === 'PAYMENT_UNCONFIRMED' || code === 'PAYMENT_ALREADY_SETTLED'
+        ? 'unconfirmed'
+        : 'failed',
     error: code,
     ...(typeof deadline === 'number' ? { deadline } : {}),
+    ...(typeof lastValidBlockHeight === 'bigint'
+      ? { last_valid_block_height: lastValidBlockHeight.toString() }
+      : {}),
   }
 }
 
@@ -1111,6 +1227,90 @@ function unconfirmed(
     `${message}; the signed payment may still settle until ${until}, so check the payer's balance before retrying`,
     { cause, details },
   )
+}
+
+/** `details` with the pending settlement's transaction id, once the server has named one. */
+function withTransaction(
+  details: Record<string, unknown>,
+  transaction: string,
+): Record<string, unknown> {
+  return transaction === '' ? details : { ...details, transaction }
+}
+
+/** `value` when it has the shape of an EVM transaction hash, else ''. */
+function evmTransactionHash(value: unknown): string {
+  return typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value) ? value : ''
+}
+
+/** `value` when it has the shape of a Solana transaction signature (64 bytes in base58), else ''. */
+function solanaSignature(value: unknown): string {
+  return typeof value === 'string' && /^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(value) ? value : ''
+}
+
+/**
+ * Solana's target time per block, in seconds. Skipped slots only make blocks
+ * slower, so a wait estimated from it never outlasts the blockhash.
+ */
+const SOLANA_SECONDS_PER_BLOCK = 0.4
+
+/**
+ * The settlement a 503 reports as still pending, or undefined for any other
+ * answer. Its transaction is the id the server reported, or ''.
+ */
+function readPending(
+  response: Response,
+  http: x402HTTPClient,
+  transactionId: (value: unknown) => string,
+): { transaction: string } | undefined {
+  if (response.status !== 503) return undefined
+  let settlement: SettleResponse
+  try {
+    settlement = http.getPaymentSettleResponse((name) => response.headers.get(name))
+  } catch {
+    // A 503 without a readable settlement is not a pending payment; the caller reports it.
+    return undefined
+  }
+  if (settlement?.success !== false || settlement.errorReason !== SETTLEMENT_PENDING) {
+    return undefined
+  }
+  return { transaction: transactionId(settlement.transaction) }
+}
+
+/**
+ * The wait a `Retry-After` header asks for, in seconds: delay-seconds or an
+ * HTTP date. A missing or unreadable header waits the seller default. The
+ * wait is at least a second, so a server cannot make the client resend in a
+ * tight loop.
+ */
+function retryAfterSeconds(header: string | null, now = Date.now()): number {
+  let seconds = SETTLEMENT_RETRY_AFTER_SECONDS
+  if (header !== null && /^\s*\d+\s*$/.test(header)) {
+    seconds = Number(header)
+  } else if (header !== null && /[A-Za-z]/.test(header)) {
+    // Only an HTTP date has letters; Date.parse would read a bare number such as "1.5" as a date.
+    const date = Date.parse(header)
+    if (Number.isFinite(date)) seconds = (date - now) / 1000
+  }
+  return Math.max(1, seconds)
+}
+
+/** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function minBigInt(a: bigint, b: bigint): bigint {
