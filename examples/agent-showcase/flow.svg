@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="title desc" font-family="Inter, 'Helvetica Neue', Arial, sans-serif">
+  <title id="title">An AI agent books a deposit with tGBP</title>
+  <desc id="desc">The owner tops up an agent wallet with pounds, which become tGBP. A spend guard checks every payment. The agent pays a merchant that takes x402 directly in tGBP. For a merchant that takes only cards, it buys a single-use card with tGBP and pays with that. Payments over the cap or to an unapproved site are refused before anything is signed.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1f2d4d"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b42318"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="680" fill="#ffffff"/>
+
+  <text x="40" y="52" font-size="28" font-weight="700" fill="#1f2d4d">An AI agent books a deposit with tGBP</text>
+  <text x="40" y="82" font-size="16" fill="#4a5672">One instruction from the owner. No human in the loop after it. Every payment passes the spend guard.</text>
+
+  <!-- Step labels -->
+  <g font-size="13" font-weight="700" fill="#0e7c86" letter-spacing="1">
+    <text x="40" y="128">1  FUND</text>
+    <text x="330" y="128">2  GUARD</text>
+    <text x="660" y="128">3  PAY</text>
+    <text x="660" y="398">4  CARD FALLBACK</text>
+  </g>
+
+  <!-- 1. Fund -->
+  <rect x="40" y="144" width="240" height="88" rx="12" fill="#f3f5fa" stroke="#c9d1e3"/>
+  <text x="60" y="178" font-size="17" font-weight="700" fill="#1f2d4d">Owner's bank account</text>
+  <text x="60" y="204" font-size="14" fill="#4a5672">Pounds sent by bank transfer</text>
+
+  <path d="M160 232 V 286" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text x="172" y="264" font-size="13" fill="#4a5672">tGBP minted, £1 for £1</text>
+
+  <rect x="40" y="292" width="240" height="112" rx="12" fill="#1f2d4d"/>
+  <text x="60" y="326" font-size="17" font-weight="700" fill="#ffffff">Agent wallet</text>
+  <text x="60" y="352" font-size="14" fill="#d6dcec">Holds tGBP on Base</text>
+  <text x="60" y="374" font-size="14" fill="#d6dcec">Balance cap: tops up to £10</text>
+  <text x="60" y="394" font-size="14" fill="#d6dcec">No ETH needed for gas</text>
+
+  <!-- 2. Guard -->
+  <path d="M280 348 H 324" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="330" y="144" width="280" height="300" rx="12" fill="#e7f5f6" stroke="#0e7c86" stroke-width="2"/>
+  <text x="350" y="178" font-size="17" font-weight="700" fill="#1f2d4d">Spend guard</text>
+  <text x="350" y="200" font-size="13" fill="#4a5672">Checks each payment before it is signed</text>
+  <g font-size="14" fill="#1f2d4d">
+    <text x="350" y="236">✓  Approved sites only</text>
+    <text x="350" y="264">✓  Approved payees only</text>
+    <text x="350" y="292">✓  £5 a payment, £10 a day</text>
+    <text x="350" y="320">✓  Budget per service:</text>
+    <text x="376" y="342" fill="#4a5672">dining £5, cards £5</text>
+    <text x="350" y="370">✓  Owner approves the first</text>
+    <text x="376" y="392" fill="#4a5672">payment to each service</text>
+    <text x="350" y="420">✓  Every payment in a ledger</text>
+  </g>
+
+  <!-- Refusals -->
+  <path d="M470 444 V 506" stroke="#b42318" stroke-width="2" stroke-dasharray="6 5" fill="none" marker-end="url(#arrow-red)"/>
+  <rect x="330" y="512" width="280" height="120" rx="12" fill="#fdf0ef" stroke="#b42318"/>
+  <text x="350" y="544" font-size="17" font-weight="700" fill="#b42318">Refused, nothing signed</text>
+  <text x="350" y="572" font-size="14" fill="#1f2d4d">Table for 3 at £6: over the</text>
+  <text x="350" y="592" font-size="14" fill="#1f2d4d">£5 a payment cap</text>
+  <text x="350" y="618" font-size="14" fill="#1f2d4d">A booking site never approved</text>
+
+  <!-- 3. Pay over x402 -->
+  <path d="M610 228 H 654" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="660" y="144" width="230" height="168" rx="12" fill="#f3f5fa" stroke="#c9d1e3"/>
+  <text x="680" y="178" font-size="17" font-weight="700" fill="#1f2d4d">Merchant takes x402</text>
+  <text x="680" y="206" font-size="14" fill="#4a5672">Pays the deposit in tGBP</text>
+  <text x="680" y="226" font-size="14" fill="#4a5672">over HTTP, no card needed.</text>
+  <text x="680" y="256" font-size="14" fill="#4a5672">Settles on chain in</text>
+  <text x="680" y="276" font-size="14" fill="#4a5672">seconds; the facilitator</text>
+  <text x="680" y="296" font-size="14" fill="#4a5672">pays the gas.</text>
+
+  <path d="M890 228 H 934" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="940" y="164" width="220" height="128" rx="12" fill="#ecf8f0" stroke="#1a7f45" stroke-width="2"/>
+  <text x="960" y="198" font-size="17" font-weight="700" fill="#1a7f45">Restaurant: booked</text>
+  <text x="960" y="226" font-size="14" fill="#1f2d4d">Table for 2</text>
+  <text x="960" y="248" font-size="14" fill="#1f2d4d">£4 deposit, paid in tGBP</text>
+  <text x="960" y="270" font-size="14" fill="#4a5672">Reference returned</text>
+
+  <!-- 4. Card fallback -->
+  <path d="M610 480 H 654" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="660" y="414" width="230" height="168" rx="12" fill="#f3f5fa" stroke="#c9d1e3"/>
+  <text x="680" y="448" font-size="17" font-weight="700" fill="#1f2d4d">Merchant takes cards</text>
+  <text x="680" y="476" font-size="14" fill="#4a5672">Buys a single-</text>
+  <text x="680" y="496" font-size="14" fill="#4a5672">use virtual card in tGBP:</text>
+  <text x="680" y="526" font-size="14" fill="#4a5672">exact deposit loaded,</text>
+  <text x="680" y="546" font-size="14" fill="#4a5672">locked to that merchant,</text>
+  <text x="680" y="566" font-size="14" fill="#4a5672">one charge, 15 minutes.</text>
+
+  <path d="M890 498 H 934" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <rect x="940" y="434" width="220" height="128" rx="12" fill="#ecf8f0" stroke="#1a7f45" stroke-width="2"/>
+  <text x="960" y="468" font-size="17" font-weight="700" fill="#1a7f45">Venue: booked</text>
+  <text x="960" y="496" font-size="14" fill="#1f2d4d">1 ticket</text>
+  <text x="960" y="518" font-size="14" fill="#1f2d4d">£3 deposit, paid by card</text>
+  <text x="960" y="540" font-size="14" fill="#4a5672">The card cannot be reused</text>
+
+  <text x="40" y="660" font-size="12" fill="#7a849c">Testnet run: Base Sepolia, test tGBP, deposits scaled to a £10 wallet. The card program is a sandbox stand-in for a card issuing partner.</text>
+</svg>

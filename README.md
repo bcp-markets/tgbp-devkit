@@ -537,6 +537,9 @@ is what the facilitator reported, so read its transaction receipt before you tre
 [`examples/x402-seller`](examples/x402-seller) is a paid API that charges 5p per call.
 [`examples/x402-demo`](examples/x402-demo) runs the whole flow on Base Sepolia: an agent pays that
 seller 5p for an API call from a wallet that holds no ETH.
+[`examples/agent-showcase`](examples/agent-showcase) runs a fuller flow: an agent tops up its
+wallet, then books two deposits under its spend rules, one over x402 and one with a single-use
+card bought in tGBP for a merchant that takes only cards.
 
 ### MPP payments
 
