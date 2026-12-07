@@ -287,7 +287,8 @@ describe('bookDeposit', () => {
       method: 'HEAD',
       headers: { 'PAYMENT-SIGNATURE': 'junk' },
     })
-    expect(head.status).toBe(405)
+    // The middleware prices HEAD like the GET it shadows, so an unpaid HEAD is refused there.
+    expect(head.status).toBe(402)
     for (const path of ['/cards/3e2', '/cards/0300', '/cards/300.0', '/cards/0x12c']) {
       const response = await fetch(`${issuerServer.url}${path}?merchant=http://venue.test`, {
         method: 'POST',

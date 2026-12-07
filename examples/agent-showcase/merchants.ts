@@ -91,7 +91,8 @@ export function restaurantApp({
     app.get(`/deposit/${party}`, (req, res) => book(party, req, res))
 
   function book(party: number, req: express.Request, res: express.Response): void {
-    // Express answers HEAD from a GET handler, but the middleware prices only GET.
+    // Express answers HEAD from a GET handler. The middleware prices HEAD like GET, so a
+    // paid HEAD gets here: it books nothing, and the 4xx leaves the payment unsettled.
     if (req.method !== 'GET') {
       res.status(405).set('Allow', 'GET').json({ error: 'use GET' })
       return

@@ -115,13 +115,14 @@ describe('createTgbpFacilitator', () => {
     expect(EIP2612_GAS_SPONSORING).toEqual(LIBRARY_EIP2612_GAS_SPONSORING)
   })
 
-  it('supports exact and upto with EIP-2612 gas sponsoring on Base mainnet only', () => {
+  it('supports exact, upto and batch-settlement with EIP-2612 gas sponsoring on Base mainnet only', () => {
     const supported = createTgbpFacilitator(
       fakeSigner,
       BASE,
       new StoragePendingSettlements(memoryStorage()),
     ).getSupported()
     expect(supported.kinds.map(({ scheme, network }) => `${scheme} ${network}`).sort()).toEqual([
+      'batch-settlement eip155:8453',
       'exact eip155:8453',
       'upto eip155:8453',
     ])
@@ -182,7 +183,7 @@ describe('handle', () => {
     ['another chain', { network: 'eip155:84532' as const }, 'invalid_network'],
     ['another asset', { asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' }, 'unsupported_asset'],
     ['no asset', { asset: undefined as unknown as string }, 'unsupported_asset'],
-    ['another scheme', { scheme: 'batch-settlement' }, 'unsupported_scheme'],
+    ['another scheme', { scheme: 'deferred' }, 'unsupported_scheme'],
     ['a payTo that is not an address', { payTo: 'nope' }, 'invalid_pay_to'],
   ])('refuses %s without asking the facilitator', async (_, overrides, reason) => {
     const facilitator = fakeFacilitator()
