@@ -28,6 +28,7 @@ Each page is Markdown at its path plus `.md`; the links below point to those cop
 - [Fees](https://dev.tokenisedgbp.com/fees.md): network fees, x402 payments, and minting and redemption fees.
 - [Signed payment receipts](https://dev.tokenisedgbp.com/receipts.md): the signed receipt for every x402 payment an agent makes, how to verify a receipt ledger, and each field's Mastercard Verifiable Intent counterpart.
 - [Pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates.md): how an agent pays only within an AP2 v0.2 Checkout or Payment Mandate the person signed, what the kit checks, and what the receipt records.
+- [Signing modes](https://dev.tokenisedgbp.com/signing-modes.md): local key, custodial signer or on-chain session key, by who holds the key, who enforces the limits and what a stolen key can do; the ERC-7715/7710 session-key pilot on Base Sepolia.
 
 ## Code
 

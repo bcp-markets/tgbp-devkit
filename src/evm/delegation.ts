@@ -747,7 +747,11 @@ function ownerDelegation(permission: SessionPermission): Delegation {
   return chain[chain.length - 1] as Delegation
 }
 
-async function signDelegation(
+/**
+ * Signs a delegation under the Delegation Manager's EIP-712 domain. Low level: it checks nothing,
+ * so the chain is the only judge of what it allows.
+ */
+export async function signDelegation(
   walletClient: WalletClient,
   chainId: number,
   unsigned: Omit<Delegation, 'signature'>,

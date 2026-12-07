@@ -278,6 +278,7 @@ is worth £1 on every chain. A USDC swap amount counts as the same number of pou
 | `perTransferCap` | One transfer, mint, redemption, swap or x402 payment above this amount. |
 | `dailyCap` | An action that would take the UTC day's total above this amount. |
 | `redemptionApprovalAbove` | A redemption above this amount, unless a human approves it. |
+| `mode` | Optional, `local` when absent: who signs payments, `local`, `custodial` or `session-key`. Under `session-key`, an x402 payment not made through the [session permission](#paying-through-a-session-key-testnet-pilot) passed to the client. |
 | `x402.services` | An x402 payment to a URL no service matches. A host name (`api.example.com`) matches every https URL on that host's default port, and no other host, port or subdomain. An endpoint URL matches that scheme, host and port, at that path or below it. Where several match, an endpoint beats a host and the longest path wins. |
 | `x402.categoryBudgets` | An x402 payment that would take its service's category over its budget in any rolling 24 hours. Every service's category needs a budget. |
 | `x402.paymentsPerMinute` | An x402 payment after this many in any rolling minute, whatever the service. |
@@ -731,6 +732,56 @@ another, persists between runs: keep it, because a swap one run leaves open is s
 next.
 
 Swap time in a live run: not yet measured.
+
+### Paying through a session key (testnet pilot)
+
+A session key caps an agent on chain. The owner's smart account grants the agent's key a session
+permission: tGBP only, an amount per period, listed payees and an expiry. The chain then refuses
+any other payment, even one signed with a stolen agent key. It uses ERC-7715 and ERC-7710 on the
+MetaMask Delegation Framework v1.3.0. Both standards are Drafts, so use it on Base Sepolia only.
+[Signing modes](https://dev.tokenisedgbp.com/signing-modes) compares it with a local key and a
+custodial signer.
+
+```ts
+import {
+  grantSessionPermission,
+  sessionPermissionRequest,
+  upgradeToSmartAccount,
+} from '@bcptechnologies/tgbp-kit/evm'
+
+// The owner, once: point the account at the DeleGator by EIP-7702, then grant.
+await upgradeToSmartAccount({ publicClient, walletClient: ownerWallet })
+const permission = await grantSessionPermission({
+  publicClient,
+  walletClient: ownerWallet,
+  request: sessionPermissionRequest({
+    token: TGBP_BASE_SEPOLIA,
+    owner: ownerWallet.account.address,
+    agent: agentAddress,
+    periodAmount: parseUnits('1', 18), // per day
+    periodDuration: 86_400,
+    expiry: Math.floor(Date.now() / 1000) + 7 * 86_400,
+    payees: [sellerAddress],
+  }),
+})
+
+// The agent: a policy with "mode": "session-key", and its own key as the wallet.
+const fetchPaid = createTgbpPaymentFetch({
+  publicClient,
+  walletClient: agentWallet,
+  maxPencePerRequest: 10,
+  guard,
+  sessionPermission: permission,
+})
+```
+
+The permission is JSON, in ERC-7715's response shape, so the owner can hand it to the agent as a
+file. The client pays only offers with the `exact` scheme's `erc7710` method. Before it signs, it
+refuses with `SPEND_POLICY_DENIED` a payment the permission no longer covers. A seller offers the
+method with `sessionKeys: true` in `tgbpPaymentMiddleware`, and the kit's facilitator settles it.
+`revokeSessionPermission` ends the permission on chain, and `readSessionPermission` reads what is
+left this period. [`examples/session-keys`](examples/session-keys) runs the whole pilot on Base
+Sepolia with a run log.
 
 ### MPP payments
 
