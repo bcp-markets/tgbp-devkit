@@ -6,7 +6,14 @@
  */
 import { appendFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
-import { createPublicClient, createWalletClient, type Hex, http, isAddress } from 'viem'
+import {
+  createPublicClient,
+  createWalletClient,
+  type Hex,
+  http,
+  isAddress,
+  type PublicClient,
+} from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { baseSepolia } from 'viem/chains'
 
@@ -31,7 +38,8 @@ const log = (line: string) => {
   console.log(stamped)
   if (values.log) appendFileSync(values.log, `${stamped}\n`)
 }
-const publicClient = createPublicClient({ chain: baseSepolia, transport })
+// No chain formatters: the pilot reads blocks the same way on any EVM chain.
+const publicClient: PublicClient = createPublicClient({ transport })
 
 await runPilot({
   publicClient,
