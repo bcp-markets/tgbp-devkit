@@ -67,9 +67,9 @@
   <text x="680" y="178" font-size="17" font-weight="700" fill="#1f2d4d">Merchant takes x402</text>
   <text x="680" y="206" font-size="14" fill="#4a5672">Pays the deposit in tGBP</text>
   <text x="680" y="226" font-size="14" fill="#4a5672">over HTTP, no card needed.</text>
-  <text x="680" y="256" font-size="14" fill="#4a5672">Settles on chain in</text>
-  <text x="680" y="276" font-size="14" fill="#4a5672">seconds; the facilitator</text>
-  <text x="680" y="296" font-size="14" fill="#4a5672">pays the gas.</text>
+  <text x="680" y="256" font-size="14" fill="#4a5672">Settles on chain; the</text>
+  <text x="680" y="276" font-size="14" fill="#4a5672">facilitator pays the</text>
+  <text x="680" y="296" font-size="14" fill="#4a5672">gas, not the agent.</text>
 
   <path d="M890 228 H 934" stroke="#1f2d4d" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
   <rect x="940" y="164" width="220" height="128" rx="12" fill="#ecf8f0" stroke="#1a7f45" stroke-width="2"/>

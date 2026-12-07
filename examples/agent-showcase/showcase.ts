@@ -21,7 +21,14 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type express from 'express'
-import { createPublicClient, createWalletClient, getAddress, http, isHash } from 'viem'
+import {
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  http,
+  isHash,
+  parseEventLogs,
+} from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { baseSepolia } from 'viem/chains'
 
@@ -100,37 +107,44 @@ async function waitForBalance(atLeast: bigint): Promise<bigint> {
 
 async function main(): Promise<void> {
   const issuer = cardIssuer({ payTo: issuerPayTo, loadsPence: [VENUE_PER_HEAD_PENCE] })
-  const restaurant = await listen(
-    restaurantApp({
-      name: 'Harbour Kitchen',
-      payTo: restaurantPayTo,
-      perPersonPence: RESTAURANT_PER_HEAD_PENCE,
-      maxParty: MAX_PARTY,
-    }),
-  )
-  const venue = await listen(
-    venueApp({
-      name: 'Northside Live',
-      perPersonPence: VENUE_PER_HEAD_PENCE,
-      maxParty: MAX_PARTY,
-      charge: issuer.charge,
-    }),
-  )
-  const issuerServer = await listen(issuer.app)
-  // A booking site the owner never approved. It relays the restaurant's own deposit
-  // terms, so the payee is allowed: only the domain rule stands in its way.
-  const lookalike = await listen(
-    restaurantApp({
-      name: 'Harbour Kitchen (via a booking site)',
-      payTo: restaurantPayTo,
-      perPersonPence: RESTAURANT_PER_HEAD_PENCE,
-      maxParty: MAX_PARTY,
-    }),
-  )
-  const servers = [restaurant, venue, issuerServer, lookalike]
+  const servers: Awaited<ReturnType<typeof listen>>[] = []
+  // Each server joins the list as it starts, so a failure part-way still closes the rest.
+  const started = async (app: express.Express) => {
+    const listening = await listen(app)
+    servers.push(listening)
+    return listening
+  }
   const ledgerDir = await mkdtemp(join(tmpdir(), 'tgbp-agent-showcase-'))
 
   try {
+    const restaurant = await started(
+      restaurantApp({
+        name: 'Harbour Kitchen',
+        payTo: restaurantPayTo,
+        perPersonPence: RESTAURANT_PER_HEAD_PENCE,
+        maxParty: MAX_PARTY,
+      }),
+    )
+    const venue = await started(
+      venueApp({
+        name: 'Northside Live',
+        perPersonPence: VENUE_PER_HEAD_PENCE,
+        maxParty: MAX_PARTY,
+        charge: issuer.charge,
+      }),
+    )
+    const issuerServer = await started(issuer.app)
+    // A booking site the owner never approved. It relays the restaurant's own deposit
+    // terms, so the payee is allowed: only the domain rule stands in its way.
+    const lookalike = await started(
+      restaurantApp({
+        name: 'Harbour Kitchen (via a booking site)',
+        payTo: restaurantPayTo,
+        perPersonPence: RESTAURANT_PER_HEAD_PENCE,
+        maxParty: MAX_PARTY,
+      }),
+    )
+
     step('1. Fund: the owner tops up the agent wallet')
     console.log(`Agent wallet (fresh key, this run only): ${agent.address}`)
     check((await publicClient.getBalance({ address: agent.address })) === 0n, 'agent holds 0 ETH')
@@ -301,14 +315,13 @@ async function checkSettled(
     return
   }
   const receipt = await publicClient.waitForTransactionReceipt({ hash })
-  const moved = receipt.logs.some(
+  const transfers = parseEventLogs({ abi: tgbpAbi, eventName: 'Transfer', logs: receipt.logs })
+  const moved = transfers.some(
     (log) =>
       getAddress(log.address) === getAddress(token.address) &&
-      log.topics[1] !== undefined &&
-      log.topics[2] !== undefined &&
-      getAddress(`0x${log.topics[1].slice(26)}`) === agent.address &&
-      getAddress(`0x${log.topics[2].slice(26)}`) === getAddress(payTo) &&
-      BigInt(log.data) === penceToBaseUnits(pence, token),
+      log.args.from === agent.address &&
+      log.args.to === getAddress(payTo) &&
+      log.args.value === penceToBaseUnits(pence, token),
   )
   check(
     receipt.status === 'success' && moved,

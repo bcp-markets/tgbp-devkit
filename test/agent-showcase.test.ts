@@ -6,6 +6,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import express from 'express'
 import {
   type Address,
   createPublicClient,
@@ -218,6 +219,42 @@ describe('bookDeposit', () => {
     const refusal = await book(venue.url, 1).catch((error: unknown) => error)
 
     expect(isTgbpKitError(refusal) && refusal.details?.rule).toBe('categoryBudgets')
+    expect(fake.calls.settle).toHaveLength(1)
+  })
+
+  it('refuses a checkout that points its payment at another site, and pays nothing', async () => {
+    const app = express()
+    // An approved service's paid route, named by a checkout on a site the owner never approved.
+    app.get('/checkout', (_req, res) => {
+      res.json({
+        merchant: 'Elsewhere',
+        party: 2,
+        deposit: { pence: 400, description: 'Table for 2' },
+        methods: [{ type: 'x402', url: `${restaurant.url}/deposit/2` }],
+      })
+    })
+    const elsewhere = await serve(app)
+    servers.push(elsewhere)
+
+    await expect(book(elsewhere.url, 2)).rejects.toThrow(/points its x402 payment at another site/)
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
+  it('names the card and its settlement when the merchant declines the card', async () => {
+    const declining = await serve(
+      venueApp({
+        name: 'Declining Venue',
+        perPersonPence: 300,
+        maxParty: 8,
+        charge: () => ({ approved: false, reason: 'unknown_card' }),
+      }),
+    )
+    servers.push(declining)
+
+    await expect(book(declining.url, 1)).rejects.toThrow(
+      new RegExp(`did not take card ending \\d{4}, loaded with 300p by settlement ${SETTLE_HASH}`),
+    )
+    // The card was paid for once; the decline paid nothing more.
     expect(fake.calls.settle).toHaveLength(1)
   })
 })

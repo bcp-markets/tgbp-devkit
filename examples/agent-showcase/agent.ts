@@ -10,7 +10,7 @@
  */
 import type { createTgbpPaymentFetch } from '../../src/x402/client.js'
 import type { SandboxCard } from './card-issuer.js'
-import type { Booking, Checkout } from './merchants.js'
+import type { Booking, Checkout, PaymentMethod } from './merchants.js'
 
 export type PaymentFetch = ReturnType<typeof createTgbpPaymentFetch>
 
@@ -42,14 +42,29 @@ export async function bookDeposit({
 }: BookDepositOptions): Promise<BookedDeposit> {
   const url = new URL(checkoutUrl)
   url.searchParams.set('party', String(party))
-  const checkout = (await json(await fetch(url))) as Checkout
-  const { pence } = checkout.deposit
+  const merchant = url.origin
+  const checkout = (await json(await fetch(url, { redirect: 'error' }))) as Checkout
+  const pence = checkout.deposit?.pence
+  if (!Number.isSafeInteger(pence) || pence <= 0) {
+    throw new Error(`${merchant} names no deposit in whole pence`)
+  }
   const reason = `${checkout.merchant}: ${checkout.deposit.description}`
+  /** A payment URL on another origin than the checkout is refused: the agent pays only the site it was sent to. */
+  const onCheckoutOrigin = (method: PaymentMethod) => {
+    if (new URL(method.url).origin !== merchant) {
+      throw new Error(`${merchant}'s checkout points its ${method.type} payment at another site`)
+    }
+    return method.url
+  }
 
-  const x402 = checkout.methods.find((method) => method.type === 'x402')
+  const x402 = checkout.methods?.find((method) => method.type === 'x402')
   if (x402) {
-    // maxPence holds the merchant to the deposit its checkout named.
-    const { response, settlement } = await pay(x402.url, undefined, { reason, maxPence: pence })
+    // The merchant's checkout sets the price; maxPence holds the paid route to it, and the
+    // spend guard's caps bound it.
+    const { response, settlement } = await pay(onCheckoutOrigin(x402), undefined, {
+      reason,
+      maxPence: pence,
+    })
     return {
       booking: (await json(response)) as Booking,
       route: 'x402',
@@ -57,9 +72,9 @@ export async function bookDeposit({
     }
   }
 
-  const card = checkout.methods.find((method) => method.type === 'card')
-  if (!card) throw new Error(`${checkout.merchant} takes neither x402 nor cards`)
-  const merchant = new URL(card.url).origin
+  const card = checkout.methods?.find((method) => method.type === 'card')
+  if (!card) throw new Error(`${merchant} takes neither x402 nor cards`)
+  const chargeUrl = onCheckoutOrigin(card)
   const cardUrl = new URL(`/cards/${pence}`, cardIssuerUrl)
   cardUrl.searchParams.set('merchant', merchant)
   const bought = await pay(
@@ -67,18 +82,35 @@ export async function bookDeposit({
     { method: 'POST' },
     { reason: `single-use card for ${reason}`, maxPence: pence },
   )
+  const transaction = bought.settlement?.transaction
   const issued = (await json(bought.response)) as SandboxCard
+  if (issued.limitPence !== pence || issued.merchant !== merchant) {
+    throw new Error(
+      `the card issuer returned a card for ${issued.limitPence}p at ${issued.merchant}, ` +
+        `not ${pence}p at ${merchant}; settlement ${transaction}`,
+    )
+  }
   const { number, expiry, cvc } = issued
-  const charged = await fetch(card.url, {
+  const charged = await fetch(chargeUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ card: { number, expiry, cvc } }),
+    redirect: 'error',
   })
-  return {
-    booking: (await json(charged)) as Booking,
-    route: 'card',
-    transaction: bought.settlement?.transaction,
-    cardLast4: number.slice(-4),
+  try {
+    return {
+      booking: (await json(charged)) as Booking,
+      route: 'card',
+      transaction,
+      cardLast4: number.slice(-4),
+    }
+  } catch (error) {
+    // The card is paid for and still unused: name it, so the owner can reconcile the load.
+    throw new Error(
+      `${merchant} did not take card ending ${number.slice(-4)}, loaded with ${pence}p ` +
+        `by settlement ${transaction}`,
+      { cause: error },
+    )
   }
 }
 
