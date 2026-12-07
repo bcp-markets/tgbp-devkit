@@ -11,7 +11,7 @@ import {
 } from '../agent/policy.js'
 import type { ScreeningChain, TgbpClient } from '../api/client.js'
 import { TgbpKitError } from '../errors.js'
-import { type EvmTokenDeployment, TOKENS, type TokenDeployment } from '../registry/index.js'
+import { TOKENS, type TokenDeployment } from '../registry/index.js'
 
 /** The client the screen needs: any tGBP API client. */
 export type PayeeScreener = Pick<TgbpClient, 'screenAddress'>
@@ -33,21 +33,25 @@ const RISK = { low: 0, medium: 1, high: 2, ofac: 3 } as const
 
 /**
  * The tGBP API's screen of `payTo` on `token`'s chain. The chain and whether it
- * is a testnet come from the registry entry for `token.chainId`, never from the
- * token's own labels; a chain id the registry does not know counts as a
- * mainnet. A testnet payee is not screened. A screen that could not run, from a
+ * is a testnet come from the registry entry for the chain the payment lands
+ * on, `token.chainId` on EVM and `token.cluster` on Solana, never from the
+ * token's own labels; a chain the registry does not know counts as a mainnet.
+ * A testnet payee is not screened. A screen that could not run, from a
  * missing client to an error answer, is `unavailable`, never a clean verdict;
  * an answer the kit cannot read is `unavailable` and `unreadable`, unless its
  * verdict is `high` or `ofac`. It never throws.
  */
 export async function screenPayee(
   api: PayeeScreener | undefined,
-  token: EvmTokenDeployment,
+  token: TokenDeployment,
   payTo: string,
   rules: X402Rules | undefined,
 ): Promise<PayeeScreening> {
-  const known = (TOKENS as readonly TokenDeployment[]).find(
-    (t) => t.family === 'evm' && t.chainId === token.chainId,
+  // The chain id, or the Solana cluster, decides where the funds land, so it picks the entry.
+  const known = (TOKENS as readonly TokenDeployment[]).find((t) =>
+    token.family === 'evm'
+      ? t.family === 'evm' && t.chainId === token.chainId
+      : t.family === 'solana' && t.cluster === token.cluster,
   )
   if (known?.network === 'testnet') return { verdict: 'skipped', reason: 'testnet' }
   const allowed = rules?.allowUnscreenedPayee === true
@@ -58,7 +62,7 @@ export async function screenPayee(
   if (chain === undefined) {
     return {
       verdict: 'unavailable',
-      error: `the tGBP API does not screen chain id ${token.chainId}`,
+      error: `the tGBP API does not screen ${token.family === 'evm' ? `chain id ${token.chainId}` : `Solana ${token.cluster}`}`,
       allowed,
     }
   }
@@ -94,7 +98,7 @@ export async function screenPayee(
     typeof screenedAt !== 'string' ||
     typeof fromCache !== 'boolean'
       ? 'the tGBP API answered with a screen the kit cannot read'
-      : screen.chain !== chain || screen.address.toLowerCase() !== payTo.toLowerCase()
+      : screen.chain !== chain || !sameAddress(token, screen.address, payTo)
         ? 'the tGBP API answered with a screen of another address or chain'
         : undefined
   const level = typeof verdict === 'string' ? verdict.toLowerCase() : undefined
@@ -171,6 +175,11 @@ function riskThreshold(rules: X402Rules | undefined): PayeeRiskThreshold {
   return (PAYEE_RISK_THRESHOLDS as readonly unknown[]).includes(given)
     ? (given as PayeeRiskThreshold)
     : 'medium'
+}
+
+/** EVM addresses compare without case; base58 Solana addresses are case-sensitive. */
+function sameAddress(token: TokenDeployment, a: string, b: string): boolean {
+  return token.family === 'evm' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
 /** An API error lands in the ledgers and an agent's context, so it is capped. */

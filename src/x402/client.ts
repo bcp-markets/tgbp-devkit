@@ -381,6 +381,7 @@ export function createTgbpPaymentFetch({
     },
     guard,
     receipts,
+    api,
     fetchFn,
   )
 }
@@ -1060,6 +1061,13 @@ export interface TgbpSolanaPaymentFetchOptions {
   receipts?: ReceiptLedger
   /** Defaults to tGBP on Solana devnet. */
   token?: SolanaTokenDeployment
+  /**
+   * The tGBP API client that screens each mainnet payee before signing, as for
+   * `createTgbpPaymentFetch`. Without it a mainnet payee is unscreened, and the
+   * payment is refused unless the policy sets `x402.allowUnscreenedPayee`. A
+   * devnet payee is never screened.
+   */
+  api?: PayeeScreener
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch
 }
@@ -1067,7 +1075,9 @@ export interface TgbpSolanaPaymentFetchOptions {
 /**
  * Returns a `fetch` that pays x402 routes in tGBP on Solana, by the same rules
  * as `createTgbpPaymentFetch`: the same redirect checks, limits, spend guard,
- * ledger entry, cancel handling and errors.
+ * ledger entry, payee screening, cancel handling and errors. The payee
+ * screened is the offer's `payTo`, the wallet the tGBP goes to, on the
+ * API's `solana` chain; a devnet payee is recorded as `skipped`.
  *
  * On a 402 it picks the server's tGBP offer for the SPL mint and signs a
  * transaction of exactly three instructions: a compute unit limit, a compute
@@ -1101,6 +1111,7 @@ export function createTgbpSolanaPaymentFetch({
   token = TGBP_SOLANA_DEVNET,
   guard,
   receipts,
+  api,
   fetch: fetchFn = globalThis.fetch,
 }: TgbpSolanaPaymentFetchOptions): TgbpPaymentFetch<string> {
   if (!isSolanaAddress(signer?.address)) {
@@ -1173,6 +1184,7 @@ export function createTgbpSolanaPaymentFetch({
     },
     guard,
     receipts,
+    api,
     fetchFn,
   )
 }
@@ -1297,6 +1309,7 @@ function paymentFetch<Payee extends string>(
   rail: PaymentRail<Payee>,
   guard: SpendGuard,
   receipts: ReceiptLedger | undefined,
+  api: PayeeScreener | undefined,
   fetchFn: typeof fetch,
 ): TgbpPaymentFetch<Payee> {
   const { token, network, payer, limit, http } = rail

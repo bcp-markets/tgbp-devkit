@@ -532,8 +532,8 @@ unscreened payees.** An answer the kit cannot read, or one for another address o
 `unavailable` with `unreadable: true` and refused with `PAYEE_UNSCREENED` even when the policy
 allows unscreened payees; a `high` or `ofac` verdict refuses with `PAYEE_HIGH_RISK` however the
 rest of the answer reads. Whether the chain is a testnet, and which chain the API screens, come
-from the registry entry for the token's `chainId`, not its `chain` or `network` labels, and a
-chain id the registry does not know is screened as a mainnet. A refusal signs nothing and
+from the registry entry for the token's `chainId` (its `cluster` on Solana), not its `chain` or
+`network` labels, and a chain the registry does not know is screened as a mainnet. A refusal signs nothing and
 reserves nothing from the caps, and `error.details.screening` carries the screen. With no
 `receipts`, a payee refusal is recorded only in the thrown error. The spend ledger entry, the receipt (a refusal
 included) and the paid result's `screening` all record it: the verdict with the risk score, direct
@@ -744,7 +744,9 @@ console.log(settlement?.transaction) // the Solana devnet transaction signature
 ```
 
 The Solana client follows the same rules as the Base one: the spend policy, the limits, the
-ledger entry, the redirect checks and the errors. What differs:
+ledger entry, the redirect checks, [payee screening](#payee-screening) and the errors. On
+mainnet, pass `api` to screen the payee: the offer's `payTo` wallet, on the API's `solana`
+chain, its base58 compared exactly. A devnet payee is recorded as `skipped`. What differs:
 
 - **The payment is one token transfer.** The client signs a transaction of exactly three
   instructions: a compute unit limit, a compute unit price, and one tGBP `transferChecked`. It
