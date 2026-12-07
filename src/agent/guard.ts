@@ -12,6 +12,7 @@ import {
   type LedgerEntry,
   type LedgerRecord,
   malformedSwapField,
+  parseEntry,
   type ReserveResult,
   SpendLedger,
   sumDay,
@@ -31,7 +32,6 @@ import {
   matchService,
   POLICY_DECIMALS,
   parseSpendPolicy,
-  SPEND_ACTIONS,
   type SpendAction,
   type SpendPolicy,
   sameDestination,
@@ -74,7 +74,11 @@ export type SpendRequest =
       amount: string
       /** A swap that buys USDC for an x402 payment: its swap intent. */
       swapIntentId?: string
-      /** A swap that buys USDC for an x402 payment: the USDC it buys, as a decimal string. */
+      /**
+       * A swap that buys USDC for an x402 payment: the USDC it buys, as a decimal string. The caps
+       * still check the swap at its tGBP cost, but the daily cap leaves it out of the day's spend:
+       * the tGBP becomes USDC the agent still holds, and the payment that spends it counts.
+       */
       usdc?: string
       /** A swap that buys USDC for an x402 payment: its quote's effective rate. */
       rate?: string
@@ -97,9 +101,8 @@ export type SpendRequest =
        */
       mandate?: string | readonly string[]
       /**
-       * `USDC` for a payment in USDC. `amount` is then its pound value at `rate`. The daily cap
-       * still checks it, but leaves it out of the day's spend: the swap that buys the USDC
-       * counts those pounds.
+       * `USDC` for a payment in USDC. `amount` is then its pound value at `rate`, which the caps
+       * check and the daily cap counts, like any x402 payment.
        */
       asset?: 'USDC'
       /** A payment in USDC: the price, as a decimal string. */
@@ -183,13 +186,18 @@ export interface SpendGuard {
   /** Today's spend against the daily cap. Throws `SPEND_POLICY_DENIED` if the ledger cannot be read. */
   budget(): Promise<SpendBudget>
   /**
-   * Appends a record to the ledger and resolves with it: a swap that had not converted in time,
-   * one that converted, or a USDC payment that settled. Throws `SPEND_POLICY_DENIED` if the
-   * ledger cannot be written. The x402 client needs it to pay a seller in USDC.
+   * Appends a record to the ledger, dated by the guard's clock, and resolves with it: a swap's tGBP
+   * deposit, a swap that had not converted in time, one that converted or ended unconverted, or a
+   * USDC payment that settled. Throws `RangeError` for a record the ledger could not read back, and
+   * `SPEND_POLICY_DENIED` if the ledger cannot be written. The x402 client needs it to pay a seller
+   * in USDC.
    */
   record?(record: SpendRecord): Promise<LedgerEntry>
-  /** The ledger's records, oldest first. Throws `SPEND_POLICY_DENIED` if the ledger cannot be read. */
-  records?(): Promise<LedgerEntry[]>
+  /**
+   * Every ledger entry, spends and records, oldest first. Throws `SPEND_POLICY_DENIED` if the
+   * ledger cannot be read. The x402 client reads it to find a swap still open.
+   */
+  entries?(): Promise<LedgerEntry[]>
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60_000
@@ -366,6 +374,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     authority: MandateRef | undefined,
   ): Promise<LedgerEntry> {
     const swapFields = {
+      // Read off any request: a USDC asset on an action other than x402 is refused below.
       ...('asset' in request && request.asset !== undefined ? { asset: request.asset } : {}),
       ...('swapIntentId' in request && request.swapIntentId !== undefined
         ? { swapIntentId: request.swapIntentId }
@@ -374,7 +383,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       ...(request.rate !== undefined ? { rate: request.rate } : {}),
     }
     // Checked as the ledger reads them, so an entry written here always reads back.
-    const malformed = malformedSwapField(swapFields)
+    const malformed = malformedSwapField({ action: request.action, ...swapFields })
     if (malformed !== undefined) throw new RangeError(`malformed ${malformed}`)
     if (!policy.destinations.some((allowed) => sameDestination(allowed, destination))) {
       throw denied('destinations', `"${destination}" is not an allowed destination`, request)
@@ -569,14 +578,14 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
 
   async function record(fields: SpendRecord): Promise<LedgerEntry> {
     const at = now()
-    const entry: LedgerEntry = { at: at.toISOString(), day: utcDay(at), ...fields }
-    // Checked as the ledger reads them, so a record written here always reads back.
-    const malformed =
-      !(SPEND_ACTIONS as readonly string[]).includes(entry.action) || !isAmount(entry.amount)
-        ? 'action or amount'
-        : malformedSwapField(entry)
-    if (malformed !== undefined || entry.record === undefined) {
-      throw new RangeError(`malformed ${malformed ?? 'record'}`)
+    // The guard's clock dates every record: a caller's own `at` or `day` never reaches the ledger.
+    const entry: LedgerEntry = { ...fields, at: at.toISOString(), day: utcDay(at) }
+    if (entry.record === undefined) throw new RangeError('malformed record')
+    // Checked as the ledger reads it, so a record written here always reads back.
+    try {
+      parseEntry(JSON.stringify(entry), `the ${entry.record} record`)
+    } catch (error) {
+      throw new RangeError(errorMessage(error), { cause: error })
     }
     try {
       await ledger.append(entry)
@@ -586,25 +595,15 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     return entry
   }
 
-  async function records(): Promise<LedgerEntry[]> {
+  async function entries(): Promise<LedgerEntry[]> {
     try {
-      return (await ledger.entries()).filter((entry) => entry.record !== undefined)
+      return await ledger.entries()
     } catch (error) {
-      throw recordDenied(ledger.path, 'its records cannot be read', error)
+      throw recordDenied(ledger.path, 'its entries cannot be read', error)
     }
   }
 
-  return { policy, authorize, budget, record, records }
-}
-
-function isAmount(pounds: unknown): boolean {
-  if (typeof pounds !== 'string') return false
-  try {
-    toPolicyUnits(pounds)
-    return true
-  } catch {
-    return false
-  }
+  return { policy, authorize, budget, record, entries }
 }
 
 function recordDenied(path: string, consequence: string, cause: unknown): TgbpKitError {

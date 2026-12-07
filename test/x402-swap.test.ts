@@ -3,7 +3,7 @@
  * at payment time. USDC lives at a Base mainnet address, so the chain, the
  * seller and the swap API are all fakes here, and no anvil chain runs.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getAddress, type PublicClient, type WalletClient } from 'viem'
@@ -36,7 +36,14 @@ const decode = (value: string) => JSON.parse(Buffer.from(value, 'base64').toStri
 
 /** Base mainnet as the client sees it: tGBP and USDC balances, and the tGBP deposits sent. */
 function fakeChain() {
-  const state = { usdc: 0n, tgbpHeld: 10n ** 20n, deposits: [] as { to: string; amount: bigint }[] }
+  const state = {
+    usdc: 0n,
+    tgbpHeld: 10n ** 20n,
+    deposits: [] as { to: string; amount: bigint }[],
+    paused: false,
+    /** Thrown by the deposit's broadcast, when set. */
+    writeError: undefined as unknown,
+  }
   const publicClient = {
     getChainId: async () => USDC_BASE.chainId,
     readContract: async ({ address, functionName }: { address: string; functionName: string }) => {
@@ -45,7 +52,8 @@ function fakeChain() {
       }
       if (getAddress(address) !== TGBP.address) throw new Error(`no contract at ${address}`)
       if (functionName === 'balanceOf') return state.tgbpHeld
-      if (functionName === 'paused' || functionName === 'isBanned') return false
+      if (functionName === 'paused') return state.paused
+      if (functionName === 'isBanned') return false
       throw new Error(`unexpected read of ${functionName}`)
     },
     simulateContract: async (request: unknown) => ({ request }),
@@ -59,6 +67,7 @@ function fakeChain() {
     getChainId: async () => USDC_BASE.chainId,
     signTypedData: async () => `0x${'cd'.repeat(65)}`,
     writeContract: async ({ args }: { args: [string, bigint] }) => {
+      if (state.writeError !== undefined) throw state.writeError
       const [to, amount] = args
       state.deposits.push({ to, amount })
       state.tgbpHeld -= amount
@@ -71,7 +80,11 @@ function fakeChain() {
 type Chain = ReturnType<typeof fakeChain>
 
 /** A seller that prices in USDC on Base; it records each payment and takes the USDC. */
-function fakeSeller(chain: Chain, offer: Record<string, unknown> = {}) {
+function fakeSeller(
+  chain: Chain,
+  offer: Record<string, unknown> = {},
+  otherOffers: Record<string, unknown>[] = [],
+) {
   const paid: {
     accepted: { asset: string; amount: string }
     payload: { authorization: Record<string, string> }
@@ -94,6 +107,7 @@ function fakeSeller(chain: Chain, offer: Record<string, unknown> = {}) {
             extra: { name: 'USD Coin', version: '2' },
             ...offer,
           },
+          ...otherOffers,
         ],
       }
       return new Response('{}', { status: 402, headers: { 'PAYMENT-REQUIRED': encode(terms) } })
@@ -129,7 +143,13 @@ interface SwapIntentFake {
  */
 function fakeSwap(
   chain: Chain,
-  options: { gbpPerUsdc?: [bigint, bigint]; bufferBps?: number; minimumUsd?: string } = {},
+  options: {
+    gbpPerUsdc?: [bigint, bigint]
+    bufferBps?: unknown
+    minimumUsd?: string
+    /** Whether the refusal of a swap under the minimum names the minimum. Default true. */
+    minimumInRefusal?: boolean
+  } = {},
 ) {
   const [num, den] = options.gbpPerUsdc ?? [4n, 5n]
   const intents = new Map<string, SwapIntentFake>()
@@ -139,10 +159,21 @@ function fakeSwap(
     cancelled: [] as string[],
   }
   let converts = true
+  /** Overrides, for one test: each replaces the fake's own answer. */
+  const fail: {
+    read?: (id: string) => unknown
+    limits?: () => unknown
+    session?: Record<string, unknown>
+    /** Changes the intent the API answers a create with. */
+    tamper?: (intent: SwapIntentFake) => void
+    /** The USDC a converting intent delivers, from the USDC it targets. */
+    delivers?: (target: bigint) => bigint
+  } = {}
   const convert = (intent: SwapIntentFake | undefined) => {
     if (intent?.status !== 'active') return
     intent.status = 'converted'
-    chain.state.usdc += BigInt(intent.targetRawAmount)
+    const target = BigInt(intent.targetRawAmount)
+    chain.state.usdc += fail.delivers ? fail.delivers(target) : target
   }
   const swap = {
     getQuote: async ({ usdcAmount }: { usdcAmount: string }) => {
@@ -154,18 +185,32 @@ function fakeSwap(
           usdcAmount,
           gbpAmount: formatAmount(cost, 18),
           effectiveRate: formatAmount((10n ** 18n * num) / den, 18),
-          firmQuoteBufferBps: options.bufferBps ?? 0,
+          ...('bufferBps' in options ? { firmQuoteBufferBps: options.bufferBps } : {}),
         },
       }
     },
-    getLimits: async () => ({ data: { minTransactionUsd: options.minimumUsd ?? '0' } }),
-    getDepositSession: async () => ({ data: { depositAddress: DEPOSIT, chainId: 'base' } }),
+    getLimits: async () =>
+      fail.limits ? fail.limits() : { data: { minTransactionUsd: options.minimumUsd ?? '0' } },
+    getDepositSession: async () => ({
+      data: fail.session ?? {
+        depositAddress: DEPOSIT,
+        chainId: 'base',
+        status: 'active',
+        tokenAddress: TGBP.address,
+      },
+    }),
     createSwapIntent: async (body: Record<string, string> & { id: string }) => {
       calls.created.push(body)
       const target = (BigInt(body.sourceRawAmount ?? '0') * den) / (num * 10n ** 12n)
       if (options.minimumUsd && target < parseAmount(options.minimumUsd, 6)) {
-        throw new TgbpKitError('API_ERROR', 'POST /api/swap-intents failed with 400', {
-          details: { status: 400, apiCode: 'amount_below_minimum' },
+        const details =
+          options.minimumInRefusal === false ? {} : { details: { minimumUsd: options.minimumUsd } }
+        throw new TgbpKitError('API_ERROR', 'POST /api/swap-intents failed with 409', {
+          details: {
+            status: 409,
+            apiCode: 'transaction_minimum_not_met',
+            body: { error: { code: 'transaction_minimum_not_met', ...details } },
+          },
         })
       }
       const intent: SwapIntentFake = {
@@ -179,9 +224,12 @@ function fakeSwap(
         status: 'active',
       }
       intents.set(body.id, intent)
-      return { data: { ...intent }, idempotencyKey: body.id }
+      const answer = { ...intent }
+      fail.tamper?.(answer)
+      return { data: answer, idempotencyKey: body.id }
     },
     getSwapIntent: async (id: string) => {
+      if (fail.read) return fail.read(id)
       if (converts) convert(intents.get(id))
       const intent = intents.get(id)
       return { data: intent && { ...intent } }
@@ -197,6 +245,7 @@ function fakeSwap(
     swap,
     calls,
     intents,
+    fail,
     /** Whether a read converts an active intent. */
     converting: (on: boolean) => {
       converts = on
@@ -237,17 +286,17 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   const guardFor = (spendPolicy = policy()) =>
     createSpendGuard({ policy: spendPolicy, ledgerPath, approver: async () => true })
 
-  const payWith = (guard: SpendGuard, usdcSwap: TgbpUsdcSwapOptions | undefined = undefined) => {
+  const payWith = (guard: SpendGuard, maxPencePerRequest = 10) => {
     const fetchPaid = createTgbpPaymentFetch({
       publicClient: chain.publicClient,
       walletClient: chain.walletClient,
-      maxPencePerRequest: 10,
+      maxPencePerRequest,
       token: TGBP,
       guard,
       fetch: seller.fetch,
-      usdcSwap: usdcSwap ?? { swap: swapApi.swap, pollIntervalMs: 20 },
+      usdcSwap: { swap: swapApi.swap, pollIntervalMs: 20 },
     })
-    return () => fetchPaid(PAID_URL, undefined, REASON)
+    return (init?: RequestInit) => fetchPaid(PAID_URL, init, REASON)
   }
 
   const ledger = async (): Promise<Record<string, unknown>[]> =>
@@ -301,31 +350,48 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   })
 
   it.each([
-    ['the policy leaves swapping off', policy({}), true],
-    ['no swap client is passed', policy(), false],
-  ])('refuses a seller that takes only USDC when %s, as before', async (_, spendPolicy, swaps) => {
-    const fetchPaid = createTgbpPaymentFetch({
-      publicClient: chain.publicClient,
-      walletClient: chain.walletClient,
-      maxPencePerRequest: 10,
-      token: TGBP,
-      guard: guardFor(spendPolicy),
-      fetch: seller.fetch,
-      ...(swaps ? { usdcSwap: { swap: swapApi.swap } } : {}),
-    })
-    const error = await failure(fetchPaid(PAID_URL, undefined, REASON))
-    expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED')).toBe(true)
-    expect(swapApi.calls.quotes).toHaveLength(0)
-    expect(seller.paid).toHaveLength(0)
-    await expect(readFile(ledgerPath)).rejects.toThrow()
-  })
+    [
+      'the policy leaves swapping off',
+      policy({}),
+      true,
+      'the spend policy does not set x402.swapToUsdc',
+    ],
+    [
+      'no swap client is passed',
+      policy(),
+      false,
+      'no usdcSwap was passed to createTgbpPaymentFetch',
+    ],
+  ])(
+    'refuses a seller that takes only USDC when %s, as before, and says why',
+    async (_, spendPolicy, swaps, why) => {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient: chain.publicClient,
+        walletClient: chain.walletClient,
+        maxPencePerRequest: 10,
+        token: TGBP,
+        guard: guardFor(spendPolicy),
+        fetch: seller.fetch,
+        ...(swaps ? { usdcSwap: { swap: swapApi.swap } } : {}),
+      })
+      const error = await failure(fetchPaid(PAID_URL, undefined, REASON))
+      expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED') && error.details.usdcRefusedBecause).toBe(
+        why,
+      )
+      expect(swapApi.calls.quotes).toHaveLength(0)
+      expect(seller.paid).toHaveLength(0)
+      await expect(readFile(ledgerPath)).rejects.toThrow()
+    },
+  )
 
   it('refuses a USDC offer through Permit2, or off Base mainnet', async () => {
     seller = fakeSeller(chain, {
       extra: { name: 'USD Coin', version: '2', assetTransferMethod: 'permit2' },
     })
     const error = await failure(payWith(guardFor())())
-    expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED')).toBe(true)
+    expect(
+      isTgbpKitError(error, 'PAYMENT_NOT_OFFERED') && error.details.usdcRefusedBecause,
+    ).toMatch(/EIP-3009/)
     expect(() =>
       createTgbpPaymentFetch({
         publicClient: chain.publicClient,
@@ -357,13 +423,13 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   )
 
   it("cancels the swap intent, and deposits nothing, when the intent's firm tGBP cost is over a cap", async () => {
-    // The firm quote's 50% buffer takes the 0.04 price to a 0.06 deposit.
-    swapApi = fakeSwap(chain, { bufferBps: 5_000 })
-    const error = await failure(payWith(guardFor(policy(undefined, { perTransferCap: '0.05' })))())
+    // The firm quote's 5% buffer takes the 0.04 price to a 0.042 deposit.
+    swapApi = fakeSwap(chain, { bufferBps: 500 })
+    const error = await failure(payWith(guardFor(policy(undefined, { perTransferCap: '0.041' })))())
     expect(isTgbpKitError(error, 'SPEND_POLICY_DENIED') && error.details).toMatchObject({
       action: 'swap',
       rule: 'perTransferCap',
-      amount: '0.06',
+      amount: '0.042',
       swapCancelled: true,
     })
     expect(swapApi.calls.cancelled).toEqual([swapApi.calls.created[0]?.id])
@@ -399,7 +465,8 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   it('pays the next USDC payment from what a late swap delivered, without a second swap', async () => {
     swapApi.converting(false)
     seller = fakeSeller(chain, { maxTimeoutSeconds: 1 })
-    const pay = payWith(guardFor())
+    // A payment that throws SWAP_NOT_READY stays counted, so three need room under the daily cap.
+    const pay = payWith(guardFor(policy(undefined, { dailyCap: '1' })))
     expect(isTgbpKitError(await failure(pay()), 'SWAP_NOT_READY')).toBe(true)
     const id = swapApi.calls.created[0]?.id
 
@@ -417,16 +484,18 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     expect(seller.paid).toHaveLength(1)
     const records = (await ledger()).filter((entry) => entry.record !== undefined)
     expect(records.map((entry) => entry.record)).toEqual([
+      'swap-deposited',
       'swap-not-ready',
       'swap-converted',
       'settled',
     ])
-    expect(records[2]).toMatchObject({ swapIntentId: id, transaction: SETTLE_HASH })
+    expect(records[3]).toMatchObject({ swapIntentId: id, transaction: SETTLE_HASH })
   })
 
   it('spends the USDC the payer holds first, and swaps only the shortfall', async () => {
     chain.state.usdc = PRICE
-    const pay = payWith(guardFor())
+    // The swap is checked against the daily cap on top of the payment it funds, so leave room.
+    const pay = payWith(guardFor(policy(undefined, { dailyCap: '1' })))
     await pay()
     expect(swapApi.calls.created).toHaveLength(0)
     expect(chain.state.deposits).toHaveLength(0)
@@ -444,7 +513,7 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   it("swaps the swap service's minimum once, when the shortfall is below it", async () => {
     swapApi = fakeSwap(chain, { minimumUsd: '1' })
     const guard = guardFor(policy(undefined, { perTransferCap: '1', dailyCap: '1' }))
-    await payWith(guard)()
+    await payWith(guard, 100)()
     expect(swapApi.calls.created.map((body) => body.sourceRawAmount)).toEqual([
       (4n * 10n ** 16n).toString(),
       (8n * 10n ** 17n).toString(),
@@ -452,7 +521,9 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     expect(chain.state.deposits).toEqual([{ to: getAddress(DEPOSIT), amount: 8n * 10n ** 17n }])
     // What the seller did not take stays in the wallet for the next payment.
     expect(chain.state.usdc).toBe(10n ** 6n - PRICE)
-    await expect(guard.budget()).resolves.toMatchObject({ spent: '0.8' })
+    // The swap is checked against the caps at 0.8, but only the payment's 0.04 counts.
+    expect((await ledger())[1]).toMatchObject({ action: 'swap', amount: '0.8', usdc: '1' })
+    await expect(guard.budget()).resolves.toMatchObject({ spent: '0.04' })
   })
 
   it("records both legs: the tGBP spent, the USDC paid, the rate, the swap intent and the seller's settlement", async () => {
@@ -477,6 +548,14 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
       },
       { action: 'swap', chain: 'base', destination: PAYER, amount: '0.04', ...swapLeg },
       {
+        record: 'swap-deposited',
+        action: 'swap',
+        destination: getAddress(DEPOSIT),
+        amount: '0.04',
+        ...swapLeg,
+        transaction: DEPOSIT_HASH,
+      },
+      {
         record: 'swap-converted',
         action: 'swap',
         amount: '0.04',
@@ -495,7 +574,344 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
         transaction: SETTLE_HASH,
       },
     ])
-    // The pounds count once, at the swap.
+    // The pounds count once, at the payment.
     await expect(guard.budget()).resolves.toMatchObject({ spent: '0.04' })
+  })
+
+  describe('a swap still open from an earlier payment', () => {
+    /** A first payment whose swap does not convert in time, leaving it open in the ledger. */
+    const leaveOpen = async () => {
+      swapApi.converting(false)
+      seller = fakeSeller(chain, { maxTimeoutSeconds: 1 })
+      const pay = payWith(guardFor(policy(undefined, { dailyCap: '1' })))
+      expect(isTgbpKitError(await failure(pay()), 'SWAP_NOT_READY')).toBe(true)
+      return { pay, id: swapApi.calls.created[0]?.id as string }
+    }
+
+    it('is found by its swap leg, even when no swap-not-ready record was written', async () => {
+      const { pay, id } = await leaveOpen()
+      // As if the process had stopped after the deposit, before it recorded the swap not ready.
+      const kept = (await ledger()).filter((entry) => entry.record !== 'swap-not-ready')
+      await writeFile(ledgerPath, kept.map((entry) => `${JSON.stringify(entry)}\n`).join(''))
+      const again = await failure(pay())
+      expect(isTgbpKitError(again, 'SWAP_NOT_READY') && again.details).toMatchObject({
+        swapIntentId: id,
+        depositTransaction: DEPOSIT_HASH,
+        status: 'active',
+      })
+      expect(swapApi.calls.created).toHaveLength(1)
+    })
+
+    it('stops the payment, and starts no second swap, when its status cannot be read', async () => {
+      const { pay, id } = await leaveOpen()
+      swapApi.fail.read = () => {
+        throw new TgbpKitError('API_UNREACHABLE', 'GET /api/swap-intents failed')
+      }
+      const again = await failure(pay())
+      expect(isTgbpKitError(again, 'SWAP_NOT_READY') && again.details).toMatchObject({
+        swapIntentId: id,
+        statusError: 'GET /api/swap-intents failed',
+      })
+      expect(swapApi.calls.created).toHaveLength(1)
+      expect(chain.state.deposits).toHaveLength(1)
+
+      // An answer for another intent is no read of this one.
+      swapApi.fail.read = () => ({ data: { id: 'other', status: 'converted' } })
+      const other = await failure(pay())
+      expect(isTgbpKitError(other, 'SWAP_NOT_READY') && other.details.statusError).toMatch(
+        /intent other/,
+      )
+      expect(swapApi.calls.created).toHaveLength(1)
+    })
+
+    it('is closed when it ended unconverted, and the payment after swaps afresh', async () => {
+      const { pay, id } = await leaveOpen()
+      const intent = swapApi.intents.get(id)
+      if (intent) intent.status = 'expired'
+      const ended = await failure(pay())
+      expect(isTgbpKitError(ended, 'SWAP_NOT_READY') && ended.details).toEqual({
+        swapIntentId: id,
+        depositTransaction: DEPOSIT_HASH,
+        status: 'expired',
+      })
+      expect((ended as Error).message).toMatch(/awaits the swap service's refund/)
+      expect(swapApi.calls.created).toHaveLength(1)
+      expect((await ledger()).at(-1)).toMatchObject({
+        record: 'swap-ended',
+        swapIntentId: id,
+        status: 'expired',
+      })
+
+      swapApi.converting(true)
+      seller = fakeSeller(chain)
+      const paid = await payWith(guardFor(policy(undefined, { dailyCap: '1' })))()
+      expect(paid.response.status).toBe(200)
+      expect(swapApi.calls.created).toHaveLength(2)
+    })
+  })
+
+  it('records the deposit before it waits, to the deposit address', async () => {
+    swapApi.converting(false)
+    let atWait: Record<string, unknown>[] = []
+    swapApi.fail.read = (id) => {
+      atWait = []
+      return readFile(ledgerPath, 'utf8').then((text) => {
+        atWait = text
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+        return { data: { ...swapApi.intents.get(id) } }
+      })
+    }
+    seller = fakeSeller(chain, { maxTimeoutSeconds: 1 })
+    await failure(payWith(guardFor())())
+    expect(atWait.at(-1)).toMatchObject({
+      record: 'swap-deposited',
+      destination: getAddress(DEPOSIT),
+      transaction: DEPOSIT_HASH,
+      swapIntentId: swapApi.calls.created[0]?.id,
+    })
+  })
+
+  it('cancels the intent and closes the swap when the deposit fails before it is sent', async () => {
+    chain.state.paused = true
+    const pay = payWith(guardFor(policy(undefined, { dailyCap: '1' })))
+    const error = await failure(pay())
+    const id = swapApi.calls.created[0]?.id
+    expect(isTgbpKitError(error, 'TOKEN_PAUSED') && error.details).toMatchObject({
+      swapIntentId: id,
+      swapCancelled: true,
+    })
+    expect(swapApi.calls.cancelled).toEqual([id])
+    expect((await ledger()).at(-1)).toMatchObject({
+      record: 'swap-ended',
+      swapIntentId: id,
+      status: 'withdrawn',
+    })
+    // The closed swap does not hold up the next payment.
+    chain.state.paused = false
+    await expect(pay()).resolves.toMatchObject({ asset: 'USDC' })
+    expect(swapApi.calls.created).toHaveLength(2)
+  })
+
+  it('keeps the intent, and records it not ready, when the deposit may have been sent', async () => {
+    chain.state.writeError = new Error('connection reset')
+    const error = await failure(payWith(guardFor())())
+    const id = swapApi.calls.created[0]?.id
+    // Not a kit error, so the swap intent rides on the error itself.
+    expect(error).toMatchObject({ message: 'connection reset', swapIntentId: id })
+    expect(swapApi.calls.cancelled).toHaveLength(0)
+    const last = (await ledger()).at(-1)
+    expect(last).toMatchObject({ record: 'swap-not-ready', swapIntentId: id })
+    expect(last?.transaction).toBeUndefined()
+  })
+
+  it.each([
+    ['an error', new Error('no'), { message: 'no' }],
+    ['a thrown string', 'no', { message: 'no', cause: 'no' }],
+  ])('notes the cancel on %s that is not a kit error', async (_, thrown, shape) => {
+    const guard = guardFor()
+    const failing: SpendGuard = {
+      ...guard,
+      authorize: (request, signal) =>
+        request.action === 'swap' ? Promise.reject(thrown) : guard.authorize(request, signal),
+    }
+    const error = await failure(payWith(failing)())
+    expect(error).toBeInstanceOf(Error)
+    expect(error).toMatchObject({
+      ...shape,
+      swapIntentId: swapApi.calls.created[0]?.id,
+      swapCancelled: true,
+    })
+  })
+
+  it('throws SWAP_NOT_READY with the cancel as its cause when the caller cancels the wait', async () => {
+    swapApi.converting(false)
+    const caller = new AbortController()
+    const reason = new Error('gave up')
+    setTimeout(() => caller.abort(reason), 100)
+    const started = Date.now()
+    const error = await failure(payWith(guardFor())({ signal: caller.signal }))
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(isTgbpKitError(error, 'SWAP_NOT_READY') && error.details).toMatchObject({
+      swapIntentId: swapApi.calls.created[0]?.id,
+      depositTransaction: DEPOSIT_HASH,
+      cancelled: true,
+    })
+    expect((error as Error).cause).toBe(reason)
+    expect((await ledger()).at(-1)).toMatchObject({ record: 'swap-not-ready' })
+  })
+
+  it('stops waiting at once when the swap API refuses the read for good', async () => {
+    swapApi.fail.read = () => {
+      throw new TgbpKitError('API_ERROR', 'GET /api/swap-intents/x failed with 404', {
+        details: { status: 404 },
+      })
+    }
+    const started = Date.now()
+    const error = await failure(payWith(guardFor())())
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(isTgbpKitError(error, 'SWAP_NOT_READY') && error.details.statusError).toMatch(/404/)
+  })
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'refuses a poll interval of %s at construction',
+    (pollIntervalMs) => {
+      expect(() =>
+        createTgbpPaymentFetch({
+          publicClient: chain.publicClient,
+          walletClient: chain.walletClient,
+          maxPencePerRequest: 10,
+          token: TGBP,
+          guard: guardFor(),
+          usdcSwap: { swap: swapApi.swap, pollIntervalMs },
+        }),
+      ).toThrow('pollIntervalMs')
+    },
+  )
+
+  it('pays, and reports it, when the swap-converted record cannot be written', async () => {
+    const guard = guardFor()
+    const failing: SpendGuard = {
+      ...guard,
+      record: (fields) =>
+        fields.record === 'swap-converted'
+          ? Promise.reject(new Error('disk full'))
+          : (guard.record?.(fields) as ReturnType<NonNullable<SpendGuard['record']>>),
+    }
+    const paid = await payWith(failing)()
+    expect(paid).toMatchObject({ asset: 'USDC', recordError: 'disk full' })
+    expect(seller.paid).toHaveLength(1)
+  })
+
+  it('pays nothing when a converted swap delivered less than the price', async () => {
+    swapApi.fail.delivers = (target) => target - 1n
+    const error = await failure(payWith(guardFor())())
+    expect(isTgbpKitError(error, 'SWAP_NOT_READY') && error.details).toMatchObject({
+      status: 'converted',
+      balance: PRICE - 1n,
+    })
+    expect(seller.paid).toHaveLength(0)
+  })
+
+  it('refuses a swap whose deposit is over the call limit, minimum included, and cancels it', async () => {
+    swapApi = fakeSwap(chain, { minimumUsd: '1' })
+    const error = await failure(
+      payWith(guardFor(policy(undefined, { perTransferCap: '1', dailyCap: '1' })))(),
+    )
+    expect(isTgbpKitError(error, 'PAYMENT_OVER_LIMIT') && error.details).toMatchObject({
+      amount: 8n * 10n ** 17n,
+      limit: 10n ** 17n,
+      swapCancelled: true,
+    })
+    expect(swapApi.calls.cancelled).toEqual([swapApi.calls.created[1]?.id])
+    expect(chain.state.deposits).toHaveLength(0)
+    // No swap leg was recorded: only the payment.
+    expect((await ledger()).map((entry) => entry.action)).toEqual(['x402'])
+  })
+
+  it.each([501, -1, 1.5, '5'])(
+    'refuses a firm-quote buffer of %s before any swap',
+    async (bufferBps) => {
+      swapApi = fakeSwap(chain, { bufferBps })
+      const error = await failure(payWith(guardFor())())
+      expect(isTgbpKitError(error, 'SWAP_FAILED') && error.details.firmQuoteBufferBps).toBe(
+        bufferBps,
+      )
+      expect(swapApi.calls.created).toHaveLength(0)
+    },
+  )
+
+  it("takes the swap service's minimum from getLimits when the refusal names none", async () => {
+    swapApi = fakeSwap(chain, { minimumUsd: '1', minimumInRefusal: false })
+    await payWith(guardFor(policy(undefined, { perTransferCap: '1', dailyCap: '1' })), 100)()
+    expect(chain.state.deposits).toEqual([{ to: getAddress(DEPOSIT), amount: 8n * 10n ** 17n }])
+  })
+
+  it('throws the refusal, noting why, when getLimits fails', async () => {
+    swapApi = fakeSwap(chain, { minimumUsd: '1', minimumInRefusal: false })
+    swapApi.fail.limits = () => {
+      throw new Error('limits down')
+    }
+    const error = await failure(payWith(guardFor(), 100)())
+    expect(isTgbpKitError(error, 'API_ERROR') && error.details).toMatchObject({
+      apiCode: 'transaction_minimum_not_met',
+      limitsError: 'limits down',
+    })
+    expect(swapApi.calls.created).toHaveLength(1)
+  })
+
+  it('retries no swap the API refused for another reason', async () => {
+    const refusal = new TgbpKitError('API_ERROR', 'POST /api/swap-intents failed with 400', {
+      details: { status: 400, apiCode: 'validation_error' },
+    })
+    swapApi.fail.tamper = () => {
+      throw refusal
+    }
+    expect(await failure(payWith(guardFor(), 100)())).toBe(refusal)
+    expect(swapApi.calls.created).toHaveLength(1)
+  })
+
+  it('keeps the refusal as the cause when the minimum swap fails too', async () => {
+    swapApi = fakeSwap(chain, { minimumUsd: '1' })
+    let creates = 0
+    swapApi.fail.tamper = (intent) => {
+      creates += 1
+      if (creates === 1) intent.recipientAddress = PAY_TO
+    }
+    const error = await failure(payWith(guardFor(), 100)())
+    expect(isTgbpKitError(error, 'SWAP_FAILED') && error.details).toMatchObject({
+      minimumUsdc: '1',
+      retryCode: 'SWAP_FAILED',
+    })
+    expect(isTgbpKitError((error as Error).cause, 'API_ERROR')).toBe(true)
+  })
+
+  it('refuses an intent that does not match the request, and cancels it', async () => {
+    swapApi.fail.tamper = (intent) => {
+      intent.recipientAddress = PAY_TO
+    }
+    const error = await failure(payWith(guardFor())())
+    expect(isTgbpKitError(error, 'SWAP_FAILED') && error.details).toMatchObject({
+      mismatch: 'recipient',
+      swapIntentId: swapApi.calls.created[0]?.id,
+      swapCancelled: true,
+    })
+    expect(chain.state.deposits).toHaveLength(0)
+  })
+
+  it.each([
+    ['not active', { status: 'risk_hold' }, /risk_hold/],
+    ['on no chain', { chainId: undefined }, /undefined, not base/],
+    ['for another token', { tokenAddress: PAY_TO }, /not tGBP/],
+  ])('refuses a deposit session %s before any swap', async (_, change, message) => {
+    swapApi.fail.session = {
+      depositAddress: DEPOSIT,
+      chainId: 'base',
+      status: 'active',
+      tokenAddress: TGBP.address,
+      ...change,
+    }
+    const error = await failure(payWith(guardFor())())
+    expect(isTgbpKitError(error, 'SWAP_FAILED')).toBe(true)
+    expect((error as Error).message).toMatch(message)
+    expect(swapApi.calls.created).toHaveLength(0)
+  })
+
+  it('refuses to pay around a tGBP offer it cannot accept, in USDC', async () => {
+    seller = fakeSeller(chain, {}, [
+      {
+        scheme: 'exact',
+        network: `eip155:${USDC_BASE.chainId}`,
+        asset: TGBP.address,
+        amount: '1',
+        payTo: PAY_TO,
+        maxTimeoutSeconds: 60,
+        extra: { name: 'wrong', version: '1', assetTransferMethod: 'permit2' },
+      },
+    ])
+    const error = await failure(payWith(guardFor())())
+    expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED')).toBe(true)
+    expect(swapApi.calls.quotes).toHaveLength(0)
   })
 })

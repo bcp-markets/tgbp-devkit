@@ -46,7 +46,7 @@ export const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
 
 /**
  * USDC on Base mainnet, the one chain where the x402 client swaps tGBP to pay a seller that
- * prices in USDC: the swap service carries a $5,000 minimum on a same-chain swap anywhere else.
+ * prices in USDC: the kit supports Base mainnet only for this.
  */
 export const USDC_BASE = {
   chainId: 8453,

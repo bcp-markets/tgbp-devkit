@@ -41,28 +41,42 @@ export interface LedgerEntry {
   mandates?: MandateRef[]
   /**
    * x402 payments in USDC only. `amount` is the price's pound value at `rate`, and the daily cap
-   * leaves the entry out of the day's spend: the swap that bought the USDC counted those pounds.
+   * counts it on the day it is paid, like any x402 payment.
    */
   asset?: 'USDC'
-  /** USDC payments and the swaps that buy their USDC: the USDC amount, as a decimal string. */
+  /**
+   * USDC payments and the swaps that buy their USDC: the USDC amount, as a decimal string. A swap
+   * that carries it is checked against the caps but left out of the day's spend: its tGBP becomes
+   * USDC the agent still holds, and the payment that spends the USDC counts.
+   */
   usdc?: string
   /** USDC payments and their swaps: the swap quote's effective rate, as a decimal string. */
   rate?: string
   /** Swaps that buy USDC for an x402 payment, and their records: the swap intent. */
   swapIntentId?: string
-  /** Records only: the tGBP deposit of a swap, or the seller's settlement of a USDC payment. */
+  /**
+   * Records only: the tGBP deposit of a swap, or the seller's settlement of a USDC payment. A
+   * `swap-deposited` record's `destination` is the swap's deposit address.
+   */
   transaction?: string
   /** Records only: the swap intent's status when recorded. */
   status?: string
   /**
-   * Set on an entry that records what happened rather than a spend: a swap that had not
-   * converted by the seller's deadline, a swap that converted, or a USDC payment that settled.
-   * A record counts towards no cap, budget or rate, and no rule checks it.
+   * Set on an entry that records what happened rather than a spend: a swap's tGBP deposit sent, a
+   * swap that had not converted by the seller's deadline, a swap that converted, a swap that ended
+   * without converting, or a USDC payment that settled. A record counts towards no cap, budget or
+   * rate, and no rule checks it.
    */
   record?: LedgerRecord
 }
 
-export const LEDGER_RECORDS = ['swap-not-ready', 'swap-converted', 'settled'] as const
+export const LEDGER_RECORDS = [
+  'swap-deposited',
+  'swap-not-ready',
+  'swap-converted',
+  'swap-ended',
+  'settled',
+] as const
 export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
 
 export type ReserveResult<R> = { ok: true } | { ok: false; refusal: R }
@@ -127,7 +141,7 @@ export class SpendLedger {
     return text
       .split('\n')
       .filter((line) => line.trim() !== '')
-      .map((line, index) => parseEntry(line, index + 1, this.path))
+      .map((line, index) => parseEntry(line, `${this.path}:${index + 1}`))
   }
 }
 
@@ -200,12 +214,18 @@ export function utcDay(date: Date): string {
 }
 
 /**
- * What `entries` spent on `day`, at `POLICY_DECIMALS`. Records spend nothing, and a USDC payment's
- * pounds were spent by the swap that bought its USDC.
+ * What `entries` spent on `day`, at `POLICY_DECIMALS`. Records spend nothing. A swap that buys USDC
+ * for an x402 payment spends nothing either: its tGBP becomes USDC the agent still holds, and each
+ * USDC payment counts at its pound value on the day it is paid.
  */
 export function sumDay(entries: LedgerEntry[], day: string): bigint {
   return entries
-    .filter((entry) => entry.day === day && entry.record === undefined && entry.asset !== 'USDC')
+    .filter(
+      (entry) =>
+        entry.day === day &&
+        entry.record === undefined &&
+        !(entry.action === 'swap' && entry.usdc !== undefined),
+    )
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
 
@@ -227,8 +247,9 @@ function isMandateRef(value: unknown): value is MandateRef {
  * when reading, so a written entry always reads back.
  */
 export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefined {
-  const { asset, usdc, rate, swapIntentId, transaction, status, record } = entry
-  if (asset !== undefined && asset !== 'USDC') return 'asset'
+  const { action, asset, usdc, rate, swapIntentId, transaction, status, record } = entry
+  // Only an x402 payment is paid in USDC.
+  if (asset !== undefined && (asset !== 'USDC' || action !== 'x402')) return 'asset'
   if (usdc !== undefined && !isDecimal(usdc, USDC_DECIMALS)) return 'usdc'
   if (rate !== undefined && !isDecimal(rate, POLICY_DECIMALS)) return 'rate'
   if (swapIntentId !== undefined && !isSwapIntentId(swapIntentId)) return 'swapIntentId'
@@ -268,12 +289,16 @@ function isSwapIntentId(value: unknown): boolean {
   }
 }
 
-function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry {
+/**
+ * The entry on one ledger line, checked field by field. `where` names the line in an error. The
+ * guard checks each line with it before writing, so a written line always reads back.
+ */
+export function parseEntry(line: string, where: string): LedgerEntry {
   let entry: unknown
   try {
     entry = JSON.parse(line)
   } catch (error) {
-    throw new Error(`${path}:${lineNumber} is not valid JSON`, { cause: error })
+    throw new Error(`${where} is not valid JSON`, { cause: error })
   }
   const { at, day, amount, action, service, category, mandate, mandates } = (entry ??
     {}) as Partial<LedgerEntry>
@@ -292,18 +317,18 @@ function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry
     !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
     typeof amount !== 'string'
   ) {
-    throw new Error(`${path}:${lineNumber} is not a ledger entry`)
+    throw new Error(`${where} is not a ledger entry`)
   }
   try {
     toPolicyUnits(amount)
   } catch (error) {
     // A corrupt amount must never count as zero.
-    throw new Error(`${path}:${lineNumber} has a malformed amount`, { cause: error })
+    throw new Error(`${where} has a malformed amount`, { cause: error })
   }
   // A malformed record marker or asset would move the entry in or out of the sums.
   const malformed = malformedSwapField(entry as Partial<LedgerEntry>)
   if (malformed !== undefined) {
-    throw new Error(`${path}:${lineNumber} has a malformed ${malformed}`)
+    throw new Error(`${where} has a malformed ${malformed}`)
   }
   return entry as LedgerEntry
 }
