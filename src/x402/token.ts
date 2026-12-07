@@ -1,7 +1,16 @@
-import { type EvmTokenDeployment, getEvmToken } from '../registry/index.js'
+import {
+  type EvmTokenDeployment,
+  getEvmToken,
+  getSolanaToken,
+  type SolanaTokenDeployment,
+  type TokenDeployment,
+} from '../registry/index.js'
 
-/** tGBP on Base Sepolia, the chain the x402 helpers target. */
+/** tGBP on Base Sepolia, the default chain of the x402 helpers. */
 export const TGBP_BASE_SEPOLIA: EvmTokenDeployment = getEvmToken('base-sepolia')
+
+/** tGBP on Solana devnet, the SPL mint the x402 helpers use on Solana. */
+export const TGBP_SOLANA_DEVNET: SolanaTokenDeployment = getSolanaToken('solana-devnet')
 
 /**
  * tGBP's EIP-712 domain for EIP-2612 permits, as the token's `eip712Domain()`
@@ -11,7 +20,8 @@ export const TGBP_EIP712_DOMAIN = { name: 'tGBP', version: '1' } as const
 
 /**
  * The public x402 facilitator. Its `/supported` list includes the exact
- * scheme on Base Sepolia and the `eip2612GasSponsoring` extension.
+ * scheme on Base Sepolia with the `eip2612GasSponsoring` extension, and on
+ * Solana devnet with a fee payer.
  */
 export const X402_ORG_FACILITATOR_URL = 'https://x402.org/facilitator'
 
@@ -31,16 +41,34 @@ export const PAYMENT_ALREADY_SETTLED = 'payment_already_settled'
 /** How long a buyer waits before it retries a pending payment, in seconds. */
 export const SETTLEMENT_RETRY_AFTER_SECONDS = 2
 
-/** The x402 (CAIP-2) network id for a token's chain, e.g. `eip155:84532`. */
-export function x402Network(token: EvmTokenDeployment): `eip155:${number}` {
-  return `eip155:${token.chainId}`
+/** x402's Solana facilitator answers this when sending the transaction throws, naming no transaction. */
+export const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
+
+/** CAIP-2 references of the Solana clusters: the first 32 characters of each genesis hash. */
+const SOLANA_GENESIS = {
+  'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+  devnet: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
+} as const
+
+/**
+ * The x402 (CAIP-2) network id for a token's chain: `eip155:84532` on Base
+ * Sepolia, `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` on Solana devnet.
+ */
+export function x402Network(token: EvmTokenDeployment): `eip155:${number}`
+export function x402Network(token: SolanaTokenDeployment): `solana:${string}`
+export function x402Network(token: TokenDeployment): `eip155:${number}` | `solana:${string}`
+export function x402Network(token: TokenDeployment): `eip155:${number}` | `solana:${string}` {
+  if (token.family === 'evm') return `eip155:${token.chainId}`
+  const genesis = SOLANA_GENESIS[token.cluster]
+  if (genesis === undefined) throw new RangeError(`no x402 network for Solana ${token.cluster}`)
+  return `solana:${genesis}`
 }
 
 /**
  * Converts whole pence to tGBP base units. 1p is 10^(decimals - 2) base
- * units, so 5p on an 18-decimal chain is 5 * 10^16.
+ * units, so 5p is 5 * 10^16 on an 18-decimal chain and 5 * 10^7 on Solana.
  */
-export function penceToBaseUnits(pence: number | bigint, token: EvmTokenDeployment): bigint {
+export function penceToBaseUnits(pence: number | bigint, token: TokenDeployment): bigint {
   if (token.decimals < 2) {
     throw new RangeError(`tGBP on ${token.chain} has ${token.decimals} decimals; pence need 2`)
   }

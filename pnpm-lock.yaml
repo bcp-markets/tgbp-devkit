@@ -41,6 +41,9 @@ importers:
       '@x402/extensions':
         specifier: 2.33.0
         version: 2.33.0(mppx@0.22.7)(typescript@5.9.3)
+      '@x402/svm':
+        specifier: 2.33.0
+        version: 2.33.0(@solana/kit@8.5.0(typescript@5.9.3))(@solana/sysvars@8.5.0(typescript@5.9.3))(typescript@5.9.3)
       express:
         specifier: ^5.3.0
         version: 5.3.0
@@ -325,6 +328,10 @@ packages:
     resolution: {integrity: sha512-k11yZxZg+t+gWvBbIswW0yoJlu8cHOC7dhunwOzoWH/mXGBiYyR4YY6hAEK/3EUs4UpB8la1RfdRpeGsFHkWsA==}
     engines: {node: ^14.21.3 || >=16}
 
+  '@noble/curves@1.9.7':
+    resolution: {integrity: sha512-gbKGcRUYIjA3/zCCNaWDciTMFI0dCkvou3TL8Zmy5Nc7sJ47a0jtOeZoTaMxkuqRo9cRhjOdZJXegxYE5FN/xw==}
+    engines: {node: ^14.21.3 || >=16}
+
   '@noble/hashes@1.8.0':
     resolution: {integrity: sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==}
     engines: {node: ^14.21.3 || >=16}
@@ -464,15 +471,50 @@ packages:
       viem:
         optional: true
 
+  '@solana-program/compute-budget@0.18.1':
+    resolution: {integrity: sha512-ZVWknu3XvF6NI3zAuT6TXV19lQ7iDPzToM9gwI6KnUlnzHHP3u7IAIzDM7hLueQ6T7vLGjIUjYFCVg4mLHRZcg==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
+
+  '@solana-program/record@0.4.1':
+    resolution: {integrity: sha512-3iurtMAc3POMKVSZBqpNZQeoxAYVIxi0VZNOjkdaZqxr5glCxkWWruT8JekDwNFM0FnXxvtdu7tFFn3j6Kpegg==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
+
+  '@solana-program/system@0.14.1':
+    resolution: {integrity: sha512-K6ZiIrAKoJAfcwfUdsoFvfSAxeRJaRrV7BPFTJvUVRS4m3zszN+nLcdaNMMe2F1/zTriZqC+xh+Kgw6ziGUqpQ==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
+
   '@solana-program/system@0.16.0':
     resolution: {integrity: sha512-/RG6q2E2vG/XpdOt8Jj/kbQktPlL5JyJuNGAeN9wDcxKDKQtrGTJpDrJgQUxiEy23fsPNXQbLN8XeCtYoMof3Q==}
     peerDependencies:
       '@solana/kit': ^8.5.0
 
+  '@solana-program/token-2022@0.16.1':
+    resolution: {integrity: sha512-VEQHBcFFGErW+gDGQAjuLRjAbg2x7uJqoWV9EgwG82exPpqHP2VGcV0sb7DXc8uXP+IvkmZeVH81gtuKyMxpZw==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
+      '@solana/sysvars': ^8.0.0
+      '@solana/zk-sdk': ^0.5.1
+    peerDependenciesMeta:
+      '@solana/zk-sdk':
+        optional: true
+
+  '@solana-program/token@0.16.1':
+    resolution: {integrity: sha512-X9dsvbh+VDq4SuCfvxn95P1DCvtBYHJOBiVmgBJMfW8l/lp8uSwEhy9IurpcdltnGi5kNIkCm4sk4YOXKAMiCw==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
+
   '@solana-program/token@0.18.0':
     resolution: {integrity: sha512-YNN13I4BxBnGPGk0NzP/LLQMCmJVdunbtgqjl7/Gfp1fDXQrKXh9df8xu+2ayNdvjGJYC4c9D5vZpVetHdyJaQ==}
     peerDependencies:
       '@solana/kit': ^8.5.0
+
+  '@solana-program/zk-elgamal-proof@0.4.0':
+    resolution: {integrity: sha512-bf2Q3f25xcCNaLm/MR4lwoAguJzEW2eeLdrJb6rUjMcA63qcgyJOWl6To7Bn4e+0OyWBa+J7YP2BUhi//VPz3g==}
+    peerDependencies:
+      '@solana/kit': ^8.0.0
 
   '@solana/accounts@8.5.0':
     resolution: {integrity: sha512-vwwXYCobg1oG4kFeUEsGiNORjPujI2ff3yKLp6lCa7QBIlKaD7kZ2QRI3PZFYcNrMJ6HYNwNeZXR7ixg02pWdA==}
@@ -935,6 +977,11 @@ packages:
 
   '@x402/extensions@2.33.0':
     resolution: {integrity: sha512-8zpSf5ooIgUdGrS2IwmNnUS6LY/L5zqkMlu3bDwbCsTPHKFPVPs1P6S6YJEZ8KFAENVL7EBOCBEXhGhCicyKOg==}
+
+  '@x402/svm@2.33.0':
+    resolution: {integrity: sha512-wsU+W5Uk7NTIfupPigSrtwHgyEJ2aF0g46RiTko1oo8vPwLtsxO7WUCJ/2MMBwxfw5CyhEtovU6g6CLLYYthWw==}
+    peerDependencies:
+      '@solana/kit': '>=8.0.0'
 
   abitype@1.2.3:
     resolution: {integrity: sha512-Ofer5QUnuUdTFsBRwARMoWKOH1ND5ehwYhJ3OJ/BQO+StkwQjHw0XyVh4vDttzHB7QOFhPHa/o413PJ82gU/Tg==}
@@ -1891,6 +1938,10 @@ snapshots:
     dependencies:
       '@noble/hashes': 1.8.0
 
+  '@noble/curves@1.9.7':
+    dependencies:
+      '@noble/hashes': 1.8.0
+
   '@noble/hashes@1.8.0': {}
 
   '@oxc-project/types@0.154.0': {}
@@ -1989,13 +2040,45 @@ snapshots:
     optionalDependencies:
       viem: 2.58.10(mppx@0.22.7)(typescript@5.9.3)(zod@4.6.7)
 
+  '@solana-program/compute-budget@0.18.1(@solana/kit@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+
+  '@solana-program/record@0.4.1(@solana/kit@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@solana-program/system': 0.14.1(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+
+  '@solana-program/system@0.14.1(@solana/kit@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+
   '@solana-program/system@0.16.0(@solana/kit@8.5.0(typescript@5.9.3))':
     dependencies:
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+
+  '@solana-program/token-2022@0.16.1(@solana/kit@8.5.0(typescript@5.9.3))(@solana/sysvars@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@noble/curves': 1.9.7
+      '@solana-program/record': 0.4.1(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana-program/system': 0.14.1(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana-program/zk-elgamal-proof': 0.4.0(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+      '@solana/sysvars': 8.5.0(typescript@5.9.3)
+
+  '@solana-program/token@0.16.1(@solana/kit@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@solana-program/system': 0.14.1(@solana/kit@8.5.0(typescript@5.9.3))
       '@solana/kit': 8.5.0(typescript@5.9.3)
 
   '@solana-program/token@0.18.0(@solana/kit@8.5.0(typescript@5.9.3))':
     dependencies:
       '@solana-program/system': 0.16.0(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+
+  '@solana-program/zk-elgamal-proof@0.4.0(@solana/kit@8.5.0(typescript@5.9.3))':
+    dependencies:
+      '@solana-program/system': 0.14.1(@solana/kit@8.5.0(typescript@5.9.3))
       '@solana/kit': 8.5.0(typescript@5.9.3)
 
   '@solana/accounts@8.5.0(typescript@5.9.3)':
@@ -2595,6 +2678,21 @@ snapshots:
       - mppx
       - typescript
       - utf-8-validate
+
+  '@x402/svm@2.33.0(@solana/kit@8.5.0(typescript@5.9.3))(@solana/sysvars@8.5.0(typescript@5.9.3))(typescript@5.9.3)':
+    dependencies:
+      '@noble/hashes': 1.8.0
+      '@solana-program/compute-budget': 0.18.1(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana-program/token': 0.16.1(@solana/kit@8.5.0(typescript@5.9.3))
+      '@solana-program/token-2022': 0.16.1(@solana/kit@8.5.0(typescript@5.9.3))(@solana/sysvars@8.5.0(typescript@5.9.3))
+      '@solana/kit': 8.5.0(typescript@5.9.3)
+      '@solana/program-client-core': 8.5.0(typescript@5.9.3)
+      '@x402/core': 2.33.0
+    transitivePeerDependencies:
+      - '@solana/sysvars'
+      - '@solana/zk-sdk'
+      - fastestsmallesttextencoderdecoder
+      - typescript
 
   abitype@1.2.3(typescript@5.9.3)(zod@4.6.7):
     optionalDependencies:

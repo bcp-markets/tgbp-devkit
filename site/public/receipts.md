@@ -28,7 +28,7 @@ console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; u
 
 The receipt is written when the guard decides, before anything is signed. A refused payment ends there, with `outcome: "refused"` and the rule that refused it. An allowed payment gets `outcome: "authorized"`, and a second record follows once the paid request returns. That outcome record names the receipt it closes in `receipt`, and says `settled` with the transaction hash the server reported, `failed` with the error code, or `unconfirmed` when the payment was sent and the kit could not tell whether it settled. Before the guard decides, the kit checks that it holds the ledger's key and can open the ledger to append, and it signs nothing without a receipt. A write that still fails after the guard decided leaves the payment counted against the caps, unsigned.
 
-A `failed` or `unconfirmed` payment that was signed carries its `deadline`, and may still settle until then. The spend guard counts every allowed payment against its caps whatever the outcome, so the spend ledger may overstate the day's spend but never understate it.
+A `failed` or `unconfirmed` payment that was signed carries its `deadline`, or on Solana its `last_valid_block_height`, and may still settle until then. The spend guard counts every allowed payment against its caps whatever the outcome, so the spend ledger may overstate the day's spend but never understate it.
 
 `tgbp_x402_pay` returns `receipt.id` and `receipt.sig` with a paid response. A refusal or a kit error carries them in `details.receipt`; a cancel or a time limit throws without them. Only the guard's decision writes a receipt: a URL that asks for no payment, a price over the limit, an offer the kit cannot pay, or a cancel before the guard decides writes none.
 
@@ -71,6 +71,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `transaction_id` | On a settled outcome, the transaction hash, as the server reported it. | `transaction_id`. |
 | `error` | On a failed or unconfirmed outcome, the error code, or `CANCELLED`. | None. |
 | `deadline` | On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch. | None. The closest is `exp`. |
+| `last_valid_block_height` | On a failed or unconfirmed outcome of a signed Solana payment, the last block height its transaction can land in, as a decimal string. | None. |
 | `receipt` | On an outcome record, the id of the receipt it closes. | None. |
 | `kid` | The SHA-256 of the signing key's public key. | The `kid` header. |
 | `prev_hash` | The SHA-256 of the line before, or null on the first line. | None. `sd_hash` links each layer to the one before in the same way. |

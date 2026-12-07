@@ -15,6 +15,7 @@ import {
   PAYMENT_ALREADY_SETTLED,
   SETTLEMENT_PENDING,
   SETTLEMENT_RETRY_AFTER_SECONDS,
+  SOLANA_SEND_FAILED,
 } from './token.js'
 
 export {
@@ -42,7 +43,9 @@ interface PaymentRecord {
 
 type Permit2Fields = { from?: unknown; nonce?: unknown; deadline?: unknown }
 
+/** The Permit2 authorization of an EVM payment. A payload on any other network has none, whatever it carries. */
 function permit2Of(payment: PaymentPayload): Permit2Fields | undefined {
+  if (!payment.accepted?.network?.startsWith('eip155:')) return undefined
   return (payment.payload as { permit2Authorization?: Permit2Fields } | undefined)
     ?.permit2Authorization
 }
@@ -50,9 +53,16 @@ function permit2Of(payment: PaymentPayload): Permit2Fields | undefined {
 /**
  * The payment's identity. An exact-scheme Permit2 payment is its payer and
  * Permit2 nonce on its network: the pair Permit2 itself refuses to spend
- * twice. Any other payload is identified by a hash of what was signed.
+ * twice. A Solana payment is a hash of its transaction message, the identity
+ * the chain and the facilitator use: the chain lands it at most once, however
+ * often or however differently its signers sign it. Any other payload is
+ * identified by a hash of what was signed.
  */
 export function paymentKey(payment: PaymentPayload): string {
+  const message = solanaMessageOf(payment)
+  if (message instanceof Buffer) {
+    return `svm:${payment.accepted.network}:${createHash('sha256').update(message).digest('hex')}`
+  }
   const auth = permit2Of(payment)
   if (typeof auth?.from === 'string' && typeof auth.nonce === 'string') {
     let nonce = auth.nonce
@@ -65,6 +75,35 @@ export function paymentKey(payment: PaymentPayload): string {
   }
   const signed = JSON.stringify(payment.payload ?? null)
   return `payload:${createHash('sha256').update(signed).digest('hex')}`
+}
+
+/** The reason `settleOnce` gives for a Solana payload whose transaction it cannot key. */
+const SOLANA_PAYLOAD_INVALID = 'invalid_exact_svm_payload_transaction'
+
+/**
+ * The message bytes of a Solana payment's transaction: everything after its
+ * signatures. A transaction fits in 1,232 bytes, so its signature count is
+ * always one byte below 0x80. Null for a Solana payment with no transaction,
+ * or one that does not parse that way: some decoders accept a longer count
+ * or a newer envelope, so such a payload has no identity `settleOnce` can
+ * hold it to, and it refuses the payload before the facilitator sees it.
+ * Undefined when the payment is not on Solana.
+ */
+function solanaMessageOf(
+  payment: PaymentPayload,
+  requirements?: PaymentRequirements,
+): Buffer | null | undefined {
+  // Either label makes it a Solana payment, so a payload cannot skip the check by naming another network.
+  const solana = [payment.accepted?.network, requirements?.network].some((network) =>
+    network?.startsWith('solana:'),
+  )
+  if (!solana) return undefined
+  const transaction = (payment.payload as { transaction?: unknown } | undefined)?.transaction
+  if (typeof transaction !== 'string') return null
+  const bytes = Buffer.from(transaction, 'base64')
+  const count = bytes[0] ?? 0x80
+  const start = 1 + count * 64
+  return count < 0x80 && start < bytes.length ? bytes.subarray(start) : null
 }
 
 function expiryOf(payment: PaymentPayload, now: number): number {
@@ -109,6 +148,9 @@ const wrapped = new WeakSet<FacilitatorClient>()
  *   answer, and never replaces the payment the facilitator is settling.
  * - A payment refused with no transaction before it was ever pending is
  *   forgotten, and the facilitator rules on a retry.
+ * - A Solana payload whose transaction does not parse as a signature count
+ *   below 0x80, the signatures and a message is refused without asking the
+ *   facilitator.
  *
  * Payments are remembered in this process only, until ten minutes after
  * their deadline. A payment forgotten unconfirmed is logged for the seller to
@@ -197,8 +239,10 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
     record.transaction = result.transaction || record.transaction
     record.payer = result.payer ?? record.payer
     // A refusal for a payment that was pending, or one that names a
-    // transaction, does not prove nothing moved on chain.
-    const mayLand = wasPending || record.transaction !== ''
+    // transaction, does not prove nothing moved on chain. Nor does a Solana
+    // send that failed: the cluster may have taken the transaction anyway.
+    const mayLand =
+      wasPending || record.transaction !== '' || result.errorReason === SOLANA_SEND_FAILED
     if (!result.success && result.errorReason !== SETTLEMENT_PENDING && mayLand) {
       console.error('tGBP x402: a refusal for a payment that may still land; keeping it pending', {
         key,
@@ -212,7 +256,14 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       )
     }
     if (result.success) record.settled = true
-    else if (result.errorReason !== SETTLEMENT_PENDING) records.delete(key)
+    else if (result.errorReason !== SETTLEMENT_PENDING) {
+      console.error('tGBP x402: the facilitator refused a payment; nothing moved', {
+        key,
+        errorReason: result.errorReason,
+        payer: record.payer,
+      })
+      records.delete(key)
+    }
     return result
   }
 
@@ -221,6 +272,9 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async verify(payment, requirements): Promise<VerifyResponse> {
       sweep()
+      if (solanaMessageOf(payment, requirements) === null) {
+        return { isValid: false, invalidReason: SOLANA_PAYLOAD_INVALID }
+      }
       const record = records.get(paymentKey(payment))
       if (record?.settled) {
         return {
@@ -237,6 +291,15 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async settle(payment, requirements): Promise<SettleResponse> {
       sweep()
+      if (solanaMessageOf(payment, requirements) === null) {
+        // Nothing reaches the facilitator, so nothing can land.
+        return {
+          success: false,
+          errorReason: SOLANA_PAYLOAD_INVALID,
+          transaction: '',
+          network: requirements.network,
+        }
+      }
       const key = paymentKey(payment)
       const existing = records.get(key)
       if (existing?.settled) return alreadySettled(requirements, existing)

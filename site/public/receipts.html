@@ -98,7 +98,8 @@ console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; u
     </p>
     <p>
       A <code>failed</code> or <code>unconfirmed</code> payment that was signed carries its
-      <code>deadline</code>, and may still settle until then. The spend guard counts
+      <code>deadline</code>, or on Solana its <code>last_valid_block_height</code>, and may
+      still settle until then. The spend guard counts
       every allowed payment against its caps whatever the outcome, so the spend ledger may
       overstate the day's spend but never understate it.
     </p>
@@ -165,6 +166,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash, as the server reported it.</td><td><code>transaction_id</code>.</td></tr>
         <tr><td><code>error</code></td><td>On a failed or unconfirmed outcome, the error code, or <code>CANCELLED</code>.</td><td>None.</td></tr>
         <tr><td><code>deadline</code></td><td>On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch.</td><td>None. The closest is <code>exp</code>.</td></tr>
+        <tr><td><code>last_valid_block_height</code></td><td>On a failed or unconfirmed outcome of a signed Solana payment, the last block height its transaction can land in, as a decimal string.</td><td>None.</td></tr>
         <tr><td><code>receipt</code></td><td>On an outcome record, the id of the receipt it closes.</td><td>None.</td></tr>
         <tr><td><code>kid</code></td><td>The SHA-256 of the signing key's public key.</td><td>The <code>kid</code> header.</td></tr>
         <tr><td><code>prev_hash</code></td><td>The SHA-256 of the line before, or null on the first line.</td><td>None. <code>sd_hash</code> links each layer to the one before in the same way.</td></tr>

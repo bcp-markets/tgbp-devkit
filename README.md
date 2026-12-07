@@ -199,7 +199,7 @@ See the [Python README](python/README.md) and the
 `tgbp-mcp` is an MCP server that lets an LLM agent read balances, send, mint, redeem and swap tGBP,
 and pay x402 URLs in tGBP.
 Every tool runs behind a **Know Your Agent spend policy**: a JSON file that denies anything it
-does not allow. The [x402 client](#x402-payments-base-sepolia) runs behind the same policy.
+does not allow. The [x402 client](#x402-payments) runs behind the same policy.
 
 > **The policy is enforced client-side.** The kit checks it inside the MCP server's process,
 > before it signs or calls the API. tGBP API keys carry no scopes, so anyone who holds the API key
@@ -371,7 +371,7 @@ balance, frees the inputs instead: a retry creates a new redemption, so cancel t
 
 `tgbp_x402_pay` takes `url`, `maxPence`, `reason` and an optional `estimate`. It sends a GET to
 the URL and pays its x402 price in tGBP on Base Sepolia from the agent's wallet, through the
-[x402 client](#x402-payments-base-sepolia), then returns the service's status and the first 20 kB
+[x402 client](#x402-payments), then returns the service's status and the first 20 kB
 of its response with the settlement. A URL that does not ask for payment returns its status
 only, and a call that takes longer than 45 seconds fails. A price above `maxPence` is refused before
 anything is signed. With `estimate: true` it returns the price and whether it fits `maxPence`,
@@ -390,7 +390,7 @@ it where that is acceptable.
 `skills/` holds an agent skill for each action (`tgbp-balance`, `tgbp-transfer`, `tgbp-mint`,
 `tgbp-redeem`, `tgbp-swap`, `tgbp-x402-pay`). Each one tells the agent how to use the tool, and what
 to do when the policy refuses: report the rule and stop. `tgbp-x402-charge` tells it how to price
-an Express route in pence of tGBP with the [x402 middleware](#x402-payments-base-sepolia). Every
+an Express route in pence of tGBP with the [x402 middleware](#x402-payments). Every
 example runs on testnet.
 
 In Claude Code, install them all as a plugin:
@@ -427,12 +427,13 @@ const agent = createAgentActions({ guard, api: tgbp, evm: () => ({ publicClient,
 await agent.transfer({ chain: 'sepolia', to: '0x…', amount: '25.00' })
 ```
 
-## x402 payments (Base Sepolia)
+## x402 payments
 
 [x402](https://x402.org) lets an HTTP API charge per request in a stablecoin, so an agent can pay
 for a call without an account or an API key. `@bcptechnologies/tgbp-kit/x402/server` prices an Express route in
-pence of tGBP. `@bcptechnologies/tgbp-kit/x402/client` pays such a route. Both run on Base Sepolia with test
-tGBP, through the free public facilitator at `https://x402.org/facilitator`.
+pence of tGBP. `@bcptechnologies/tgbp-kit/x402/client` pays such a route. Both run on Base Sepolia and
+on [Solana devnet](#x402-on-solana-devnet) with test tGBP, through the free public facilitator at
+`https://x402.org/facilitator`.
 
 ```sh
 npm install @bcptechnologies/tgbp-kit viem @x402/core @x402/evm @x402/extensions @x402/express express  # server
@@ -561,6 +562,78 @@ Permit2 payment and EIP-2612 permit as x402, and the same facilitator settles it
 share one record of payments, so a payment that bought a response over one is refused over the
 other. `pnpm x402:demo --pay-to <address> --mpp` pays the seller over MPP on Base Sepolia. The
 method is example code, not part of the published kit, and its client side has no spend policy.
+
+### x402 on Solana devnet
+
+Pass `TGBP_SOLANA_DEVNET` as the token to charge in the tGBP SPL mint, which has 9 decimals, so
+5p is 50,000,000 base units. The server needs no Solana package. The client needs
+`@solana/kit` and `@solana-program/token` as well:
+
+```sh
+npm install @bcptechnologies/tgbp-kit viem @x402/core @x402/evm @solana/kit @solana-program/token  # client
+```
+
+```ts
+import { TGBP_SOLANA_DEVNET, tgbpPaymentMiddleware } from '@bcptechnologies/tgbp-kit/x402/server'
+
+app.use(
+  tgbpPaymentMiddleware({
+    routes: { 'GET /quote': { pence: 5, payTo: 'YourSolanaWallet', description: 'A quote' } },
+    token: TGBP_SOLANA_DEVNET,
+  }),
+)
+```
+
+```ts
+import { createSolanaRpc } from '@solana/kit'
+import { createTgbpSolanaPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
+
+const pay = createTgbpSolanaPaymentFetch({
+  rpc: createSolanaRpc('https://api.devnet.solana.com'),
+  signer, // a TransactionSigner from @solana/kit
+  maxPencePerRequest: 10,
+  guard, // its policy allows "x402" on "solana-devnet"
+})
+const { settlement } = await pay('https://api.example.com/quote', undefined, {
+  reason: 'a quote the user asked for',
+})
+console.log(settlement?.transaction) // the Solana devnet transaction signature
+```
+
+The Solana client follows the same rules as the Base one: the spend policy, the limits, the
+ledger entry, the redirect checks and the errors. What differs:
+
+- **The payment is one token transfer.** The client signs a transaction of exactly three
+  instructions: a compute unit limit, a compute unit price, and one tGBP `transferChecked`. It
+  adds no Memo, unlike x402's own Solana client. A wallet policy that reads a single SPL
+  transfer can then check the amount and the payee. A random compute unit limit between 20,000
+  and 85,535 keeps two equal payments on one blockhash apart, as the memo would, so a facilitator
+  that caps compute units must allow 85,535.
+- **The payer needs no SOL.** The facilitator's fee payer, named in the offer's `extra.feePayer`,
+  pays the fee and signs last. The client refuses an offer that names the payer as fee payer, or
+  that asks for a memo.
+- **The payee needs a tGBP token account.** The facilitator does not create one, so the client
+  throws `PAYMENT_NOT_OFFERED` before signing when the payee has none. It also throws
+  `ADDRESS_BANNED` when either token account is frozen, and `INSUFFICIENT_BALANCE`.
+- **A payment expires with its blockhash.** The client takes the blockhash from its own RPC,
+  never from the server's terms. A signed payment can land until `error.details.lastValidBlockHeight`,
+  about a minute after signing, so check the payer's balance or wait until the `confirmed` block
+  height passes it before you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment. A
+  pending settlement is resent as on Base, until the blockhash expires rather than a deadline, and
+  `error.details.transaction` is then the transaction signature the seller reported. A receipt
+  for such a payment records `last_valid_block_height` in place of `deadline`.
+
+The middleware identifies a Solana payment by its transaction message, as the chain does, so each
+one settles at most once, however it is signed or its base64 is spelt. It refuses a payload whose
+transaction does not parse that way, without asking the facilitator. To verify payments with your
+own copy of x402's Solana facilitator, check that it runs on the `@solana/kit` major it was built
+for: version 2.28.0 refuses every payer signature on `@solana/kit` 8. `quoteTgbpPayment(url, undefined, { token:
+TGBP_SOLANA_DEVNET })` reads a Solana route's price.
+
+`pnpm x402:solana-demo --pay-to <wallet>` runs the whole flow on Solana devnet: a fresh payer
+holding no SOL pays the example seller 5p, and the demo checks the transaction on chain. The
+payee must already hold a tGBP token account; the demo prints the `spl-token transfer` line that
+funds the payer.
 
 ## Test tGBP faucet (Base Sepolia)
 

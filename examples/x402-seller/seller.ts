@@ -1,9 +1,11 @@
 /**
  * A paid API that charges 5p of test tGBP per call on Base Sepolia, over x402
- * or MPP (the Machine Payments Protocol). The x402 demo's buyer pays this seller.
+ * or MPP (the Machine Payments Protocol), or on Solana devnet over x402. The
+ * x402 demos' buyers pay this seller.
  *
  *   pnpm x402:seller --pay-to <address>      # listens on port 4021
  *   pnpm x402:seller --pay-to <address> --port 8080
+ *   pnpm x402:seller --chain solana-devnet --pay-to <Solana wallet with a tGBP token account>
  *
  * The seller holds no key: the facilitator settles each payment to `--pay-to`.
  */
@@ -16,6 +18,7 @@ import { getAddress, isAddress } from 'viem'
 import {
   penceToBaseUnits,
   TGBP_BASE_SEPOLIA,
+  TGBP_SOLANA_DEVNET,
   type TgbpPaymentMiddlewareOptions,
   tgbpPaymentMiddleware,
   X402_ORG_FACILITATOR_URL,
@@ -29,7 +32,7 @@ export const QUOTE_PENCE = 5
 export interface SellerOptions {
   /** The address that receives each payment. */
   payTo: string
-  /** Defaults to tGBP on Base Sepolia. */
+  /** Defaults to tGBP on Base Sepolia; `TGBP_SOLANA_DEVNET` charges on Solana devnet. */
   token?: TgbpPaymentMiddlewareOptions['token']
   /** Defaults to the x402.org facilitator. */
   facilitator?: TgbpPaymentMiddlewareOptions['facilitator']
@@ -43,7 +46,7 @@ export interface SellerOptions {
  * The seller's Express app: `GET /quote` costs 5p (or `pence`) and `GET /health` is free.
  *
  * An unpaid quote gets one 402 that offers x402 terms (`PAYMENT-REQUIRED`)
- * and an MPP challenge (`WWW-Authenticate: Payment`, method `tgbp`). Both
+ * and, on Base, an MPP challenge (`WWW-Authenticate: Payment`, method `tgbp`). Both
  * protocols settle through one facilitator and share its records, so a
  * payment buys one quote whichever protocol carries it.
  *
@@ -80,14 +83,17 @@ export function sellerApp({
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
   })
+  // MPP's tgbp method signs a Permit2 payment, so it runs on Base only.
   app.use(
-    mppAlongsideX402({
-      token,
-      facilitator: shared,
-      routes: { 'GET /quote': { amount: penceToBaseUnits(pence, token), payTo, description } },
-      ...(mppSecretKey === undefined ? {} : { secretKey: mppSecretKey }),
-      x402,
-    }),
+    token.family === 'solana'
+      ? x402
+      : mppAlongsideX402({
+          token,
+          facilitator: shared,
+          routes: { 'GET /quote': { amount: penceToBaseUnits(pence, token), payTo, description } },
+          ...(mppSecretKey === undefined ? {} : { secretKey: mppSecretKey }),
+          x402,
+        }),
   )
   app.get('/quote', (_req, res) => {
     res.json({
@@ -100,22 +106,33 @@ export function sellerApp({
 
 function main(): void {
   const { values } = parseArgs({
-    options: { 'pay-to': { type: 'string' }, port: { type: 'string', default: '4021' } },
+    options: {
+      'pay-to': { type: 'string' },
+      port: { type: 'string', default: '4021' },
+      chain: { type: 'string', default: 'base-sepolia' },
+    },
   })
   const payTo = values['pay-to']
   if (payTo === undefined) throw new Error('pass --pay-to <address>')
-  if (!isAddress(payTo)) throw new Error(`--pay-to ${payTo} is not an EVM address`)
+  if (values.chain !== 'base-sepolia' && values.chain !== 'solana-devnet') {
+    throw new Error('--chain must be base-sepolia or solana-devnet')
+  }
+  const solana = values.chain === 'solana-devnet'
+  if (!solana && !isAddress(payTo)) throw new Error(`--pay-to ${payTo} is not an EVM address`)
   const port = Number(values.port)
   if (!/^\d+$/.test(values.port) || port < 1 || port > 65535) {
     throw new Error('--port must be 1-65535')
   }
   const mppSecretKey = process.env.MPP_SECRET_KEY
-  const server = sellerApp({
-    payTo: getAddress(payTo),
-    ...(mppSecretKey === undefined ? {} : { mppSecretKey }),
-  }).listen(port, '127.0.0.1', () => {
+  const app = solana
+    ? sellerApp({ payTo, token: TGBP_SOLANA_DEVNET })
+    : sellerApp({
+        payTo: getAddress(payTo),
+        ...(mppSecretKey === undefined ? {} : { mppSecretKey }),
+      })
+  const server = app.listen(port, '127.0.0.1', () => {
     console.log(
-      `Seller listening on http://127.0.0.1:${port}; GET /quote costs 5p over x402 or MPP, paid to ${payTo}`,
+      `Seller listening on http://127.0.0.1:${port}; GET /quote costs 5p over ${solana ? 'x402' : 'x402 or MPP'}, paid to ${payTo}`,
     )
   })
   server.on('error', (error) => {

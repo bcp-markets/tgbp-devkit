@@ -71,3 +71,25 @@ PASS  the payer paid 5p, once
 PASS  the payer still holds 0 ETH: the facilitator paid the gas
 PASS  the spend ledger counted the payment against the daily cap
 ```
+
+## On Solana devnet
+
+`solana.ts` runs the same flow with test tGBP on Solana devnet, through
+`createTgbpSolanaPaymentFetch`.
+
+1. It checks that the payee already holds a tGBP token account, since the facilitator does not
+   create one, and makes a fresh payer key in memory that holds 0 SOL.
+2. It prints the `spl-token transfer` line that sends the payer 5p of devnet tGBP, and waits up
+   to 15 minutes for it.
+3. The agent pays the example seller 5p. The payment is a transaction of three instructions: a
+   compute unit limit, a compute unit price and one tGBP `transferChecked`, with no memo. The
+   x402.org facilitator signs as fee payer and submits it.
+4. The script reads the transaction back and checks that it succeeded, that the facilitator paid
+   the fee, that it holds no memo, that exactly 5p moved from the payer to the payee, and that the
+   payer still holds 0 SOL. It exits 1 if any check fails.
+
+```sh
+pnpm x402:solana-demo --pay-to <devnet wallet that holds a tGBP token account>
+```
+
+Set `SOLANA_DEVNET_RPC_URL` to use your own RPC endpoint instead of `https://api.devnet.solana.com`.

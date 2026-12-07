@@ -1,9 +1,10 @@
 # x402 seller example: charge 5p of tGBP per API call
 
-`seller.ts` is a paid API on Base Sepolia. `GET /quote` costs 5p of test tGBP and `GET /health` is
-free. Buyers pay over x402 or over MPP (the [Machine Payments Protocol](https://mpp.dev)). It uses
-`tgbpPaymentMiddleware` from `@bcptechnologies/tgbp-kit/x402/server` and the x402.org facilitator,
-which settles each payment and pays the gas. The seller holds no key.
+`seller.ts` is a paid API on Base Sepolia, or on Solana devnet. `GET /quote` costs 5p of test tGBP
+and `GET /health` is free. Buyers pay over x402, or on Base Sepolia over MPP (the
+[Machine Payments Protocol](https://mpp.dev)) too. It uses `tgbpPaymentMiddleware` from
+`@bcptechnologies/tgbp-kit/x402/server` and the x402.org facilitator, which settles each payment
+and pays the gas. The seller holds no key.
 
 ## Run it
 
@@ -12,10 +13,12 @@ pnpm install
 pnpm x402:seller --pay-to <address>              # listens on http://127.0.0.1:4021
 pnpm x402:seller --pay-to <address> --port 8080
 MPP_SECRET_KEY=<32+ random bytes> pnpm x402:seller --pay-to <address>   # keep MPP challenges valid across restarts
+pnpm x402:seller --chain solana-devnet --pay-to <Solana wallet>   # the wallet needs a tGBP token account
 ```
 
 An unpaid `GET /quote` gets HTTP 402 with the tGBP payment terms in the `PAYMENT-REQUIRED` header.
-Pay it with `createTgbpPaymentFetch` from `@bcptechnologies/tgbp-kit/x402/client`, or run the
+Pay it with `createTgbpPaymentFetch` from `@bcptechnologies/tgbp-kit/x402/client`, or
+`createTgbpSolanaPaymentFetch` on Solana, or run the
 [x402 demo](../x402-demo), whose agent pays this seller.
 
 ## What a buyer gets back

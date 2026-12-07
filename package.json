@@ -91,6 +91,7 @@
     "x402:demo": "tsx examples/x402-demo/demo.ts",
     "x402:seller": "tsx examples/x402-seller/seller.ts",
     "agent:showcase": "tsx examples/agent-showcase/showcase.ts",
+    "x402:solana-demo": "tsx examples/x402-demo/solana.ts",
     "check:python-parity": "tsx scripts/check-python-parity.ts",
     "generate:site-md": "tsx scripts/generate-site-md.ts"
   },
@@ -106,6 +107,7 @@
     "@x402/evm": "2.33.0",
     "@x402/express": "^2.33.0",
     "@x402/extensions": "2.33.0",
+    "@x402/svm": "2.33.0",
     "express": "^5.3.0",
     "mppx": "0.22.7",
     "openapi-typescript": "^7.13.0",

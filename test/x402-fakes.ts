@@ -6,8 +6,16 @@ import type express from 'express'
 
 export const SETTLE_HASH = `0x${'ab'.repeat(32)}` as const
 
-/** Records what the middleware sends it; answers verify and settle as told. */
-export function fakeFacilitator(network: string) {
+/**
+ * Records what the middleware sends it; answers verify and settle as told.
+ * `extra` is what its supported kind carries, such as a Solana `feePayer`.
+ * `transaction` is the id it reports for a pending or settled payment.
+ */
+export function fakeFacilitator(
+  network: string,
+  extra?: Record<string, unknown>,
+  transaction: string = SETTLE_HASH,
+) {
   const calls: { verify: PaymentPayload[]; settle: PaymentPayload[] } = { verify: [], settle: [] }
   let refuse: string | undefined
   let failSettle: string | undefined
@@ -17,7 +25,14 @@ export function fakeFacilitator(network: string) {
   let throwOnSettle: Error | undefined
   const facilitator: FacilitatorClient = {
     getSupported: async () => ({
-      kinds: [{ x402Version: 2, scheme: 'exact', network: network as `${string}:${string}` }],
+      kinds: [
+        {
+          x402Version: 2,
+          scheme: 'exact',
+          network: network as `${string}:${string}`,
+          ...(extra === undefined ? {} : { extra }),
+        },
+      ],
       extensions: ['eip2612GasSponsoring'],
       signers: {},
     }),
@@ -35,12 +50,12 @@ export function fakeFacilitator(network: string) {
         return {
           success: false,
           errorReason: 'settlement_pending',
-          transaction: SETTLE_HASH,
+          transaction,
           network: requirements.network,
         }
       }
       return failSettle === undefined
-        ? { success: true, transaction: SETTLE_HASH, network: requirements.network }
+        ? { success: true, transaction, network: requirements.network }
         : {
             success: false,
             errorReason: failSettle,
