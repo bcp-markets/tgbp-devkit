@@ -13,7 +13,15 @@
 import type { KeyObject } from 'node:crypto'
 
 import { POLICY_DECIMALS, sameDestination, toPolicyUnits } from './policy.js'
-import { isRecord, parseChain, sdHash, serialize, type VerifiedHop, verifyChain } from './sdjwt.js'
+import {
+  isRecord,
+  parseChain,
+  quoted,
+  sdHash,
+  serialize,
+  type VerifiedHop,
+  verifyChain,
+} from './sdjwt.js'
 
 export type MandateType = 'checkout' | 'payment'
 export type MandateStage = 'open' | 'closed'
@@ -40,13 +48,15 @@ export interface MandateHop {
   ref: MandateRef
   /** The mandate's claims, every disclosure applied. */
   claims: Record<string, unknown>
+  /** When the hop expires, epoch milliseconds: the earlier `exp` of its SD-JWT and its mandate. */
+  expires?: number
 }
 
 /** Why a mandate refused a payment: the AP2 claim or constraint that failed, and how. */
 export interface MandateRefusal {
   constraint: string
   reason: string
-  /** The mandate that refused, when it verified. */
+  /** The mandate hop that refused, when one did. */
   mandate?: MandateRef
 }
 
@@ -83,6 +93,8 @@ const FREQUENCIES = [
 ] as const
 /** A mandate stamped this far in the future still verifies, for clock skew. */
 const IAT_SKEW_SECONDS = 300
+/** The longest mandate id the kit records: an id goes into every ledger line and receipt. */
+const MAX_ID_LENGTH = 256
 /** Pence at `POLICY_DECIMALS`. */
 const PENNY = 10n ** BigInt(POLICY_DECIMALS - 2)
 /** The most mandates one payment takes: a Payment Mandate and the Checkout Mandate it references. */
@@ -120,7 +132,14 @@ export function verifyMandate(
   } catch (error) {
     throw new Refused('signature', error instanceof Error ? error.message : String(error))
   }
-  const hops = verified.map((hop) => readHop(hop, now))
+  const hops = verified.map((hop) => {
+    try {
+      return readHop(hop, now)
+    } catch (error) {
+      if (error instanceof Refused) throw error
+      throw new Refused('schema', error instanceof Error ? error.message : String(error))
+    }
+  })
   for (const [index, hop] of hops.entries()) {
     if (hop.ref.type !== hops[0]?.ref.type) {
       throw new Refused('vct', 'a mandate chain mixes Checkout and Payment Mandates')
@@ -169,11 +188,26 @@ export function checkMandates(
   if (payments.length > 1 || checkouts.length > 1) {
     return { constraint: 'mandate', reason: 'pass at most one Payment and one Checkout Mandate' }
   }
+  const [checkout] = checkouts
+  // Alone, a Checkout Mandate sets an amount only when the person signed its closed checkout:
+  // an open one limits merchants and line items, and the agent writes the checkout it closes.
+  if (
+    payments.length === 0 &&
+    checkout !== undefined &&
+    (checkout.hops.length !== 1 || checkout.hops[0]?.ref.stage !== 'closed')
+  ) {
+    return {
+      constraint: 'payment_mandate',
+      reason:
+        'this Checkout Mandate sets no amount the person signed: pass the Payment Mandate with it',
+      ...(checkout.hops.at(-1) ? { mandate: checkout.hops.at(-1)?.ref } : {}),
+    }
+  }
   for (const mandate of mandates) {
     // The last hop first: a closed mandate's exact terms say most about a refusal.
     for (const hop of [...mandate.hops].reverse()) {
       try {
-        checkHop(hop, payment, history, { checkouts, authority: payments.length === 0 })
+        checkHop(hop, payment, history, { checkouts })
       } catch (error) {
         if (error instanceof Refused) {
           return { constraint: error.constraint, reason: error.message, mandate: hop.ref }
@@ -188,8 +222,6 @@ export function checkMandates(
 interface HopContext {
   /** The Checkout Mandates passed with the payment. */
   checkouts: VerifiedMandate[]
-  /** True when the hop's mandate is the payment's authority: no Payment Mandate came with it. */
-  authority: boolean
 }
 
 function checkHop(
@@ -199,16 +231,23 @@ function checkHop(
   context: HopContext,
 ): void {
   const { claims, ref } = hop
+  // Checked again here, under the ledger lock, after any wait for the owner's approval.
+  if (hop.expires !== undefined && payment.at.getTime() >= hop.expires) {
+    throw new Refused('exp', `the mandate expired at ${new Date(hop.expires).toISOString()}`)
+  }
+  // By id: the signed part of a mandate, which no reordering or re-encoding of it changes.
   const uses = history.filter((use) =>
-    use.mandates?.some((used) =>
-      ref.stage === 'closed'
-        ? used.stage === 'closed' && used.type === ref.type && used.id === ref.id
-        : used.hash === ref.hash,
+    use.mandates?.some(
+      (used) => used.stage === ref.stage && used.type === ref.type && used.id === ref.id,
     ),
   )
   if (ref.stage === 'closed') {
-    if (uses.length > 0)
-      throw new Refused('closed', `the closed ${ref.type} mandate ${ref.id} has already paid once`)
+    if (uses.length > 0) {
+      throw new Refused(
+        'closed',
+        `the closed ${ref.type} mandate ${quoted(ref.id)} has already paid once`,
+      )
+    }
     if (ref.type === 'payment') checkClosedPayment(claims, payment, context)
     else checkClosedCheckout(claims, payment)
     return
@@ -224,8 +263,6 @@ function checkHop(
         'the open Payment Mandate has already paid once and allows no recurrence',
       )
     }
-  } else if (context.authority && uses.length > 0) {
-    throw new Refused('mandate', 'the open Checkout Mandate has already paid once')
   }
 }
 
@@ -267,10 +304,16 @@ function checkConstraint(
     case 'payment.execution_date': {
       const at = payment.at.getTime()
       if (constraint.not_before !== undefined && at < instant(type, constraint.not_before)) {
-        throw new Refused(type, `the mandate allows no payment before ${constraint.not_before}`)
+        throw new Refused(
+          type,
+          `the mandate allows no payment before ${quoted(constraint.not_before)}`,
+        )
       }
-      if (constraint.not_after !== undefined && at > instant(type, constraint.not_after)) {
-        throw new Refused(type, `the mandate allows no payment after ${constraint.not_after}`)
+      if (constraint.not_after !== undefined && at > instant(type, constraint.not_after, true)) {
+        throw new Refused(
+          type,
+          `the mandate allows no payment after ${quoted(constraint.not_after)}`,
+        )
       }
       return
     }
@@ -291,9 +334,10 @@ function checkConstraint(
       if (max !== undefined && uses.length >= max) {
         throw new Refused(type, `the mandate allows ${max} payments, and ${uses.length} were made`)
       }
-      const last = Math.max(...uses.map((use) => Date.parse(use.at)))
+      if (uses.length === 0) return
+      const last = uses.reduce((latest, use) => Math.max(latest, Date.parse(use.at)), 0)
       const next = nextAllowed(last, constraint.frequency as (typeof FREQUENCIES)[number])
-      if (uses.length > 0 && payment.at.getTime() < next) {
+      if (payment.at.getTime() < next) {
         throw new Refused(
           type,
           `the mandate allows one payment ${String(constraint.frequency).toLowerCase()}; the next may be made at ${new Date(next).toISOString()}`,
@@ -320,7 +364,10 @@ function checkConstraint(
       return
     default:
       // Payment instruments and PISPs: a tGBP payment over x402 has neither, so nothing can match.
-      throw new Refused(type, `the kit cannot check ${type} against a tGBP payment over x402`)
+      throw new Refused(
+        type,
+        `the kit cannot check ${quoted(type)} against a tGBP payment over x402`,
+      )
   }
 }
 
@@ -380,7 +427,7 @@ function checkPayee(
   payment: MandatePayment,
 ): void {
   if (typeof merchant.id !== 'string' || !sameDestination(merchant.id, payment.payee)) {
-    throw new Refused(field, `the mandate pays ${String(merchant.id)}, not ${payment.payee}`)
+    throw new Refused(field, `the mandate pays ${quoted(merchant.id)}, not ${payment.payee}`)
   }
 }
 
@@ -404,7 +451,7 @@ function checkAmount(
 function checkExecutionDate(value: unknown, payment: MandatePayment): void {
   // The kit pays now: a payment dated later is not due yet.
   if (payment.at.getTime() < instant('execution_date', value)) {
-    throw new Refused('execution_date', `the mandate's payment is not due until ${String(value)}`)
+    throw new Refused('execution_date', `the mandate's payment is not due until ${quoted(value)}`)
   }
 }
 
@@ -420,22 +467,35 @@ function readHop(hop: VerifiedHop, now: Date): MandateHop {
   const claims = items[0]
   const kind = typeof claims.vct === 'string' ? VCT[claims.vct] : undefined
   if (kind === undefined)
-    throw new Refused('vct', `"${String(claims.vct)}" is not an AP2 v0.2 mandate type`)
+    throw new Refused('vct', `${quoted(claims.vct)} is not an AP2 v0.2 mandate type`)
   for (const holder of [hop.claims, claims]) checkTimes(holder, now)
-  const hash = sdHash(serialize(hop.token), hop.token.payload._sd_alg)
+  const sdAlg = hop.token.payload._sd_alg
+  // The hash AP2 chains hops by: the SD-JWT as presented.
+  const hash = sdHash(serialize(hop.token), sdAlg)
   checkSchema(claims, kind.type, kind.stage)
+  // AP2 gives an open mandate no id. The hash of its signed header and payload is one the
+  // holder cannot change: reordering its disclosures or re-encoding its signature changes `hash`.
+  const signed = hop.token.jwt.slice(0, hop.token.jwt.lastIndexOf('.'))
   const id =
     kind.stage === 'open'
-      ? hash
+      ? sdHash(signed, sdAlg)
       : kind.type === 'payment'
         ? (claims.transaction_id as string)
         : (claims.checkout_hash as string)
+  if (id.length > MAX_ID_LENGTH) {
+    throw schema(`a mandate id must be at most ${MAX_ID_LENGTH} characters`)
+  }
   if (kind.type === 'checkout' && kind.stage === 'closed') {
     const actual = sdHash(claims.checkout_jwt as string, hop.token.payload._sd_alg)
     if (actual !== claims.checkout_hash)
       throw new Refused('checkout_hash', 'checkout_hash is not the hash of checkout_jwt')
   }
-  return { ref: { id, type: kind.type, stage: kind.stage, hash }, claims }
+  const expiries = [hop.claims.exp, claims.exp].filter((exp) => typeof exp === 'number')
+  return {
+    ref: { id, type: kind.type, stage: kind.stage, hash },
+    claims,
+    ...(expiries.length > 0 ? { expires: Math.min(...expiries) * 1000 } : {}),
+  }
 }
 
 function checkTimes(claims: Record<string, unknown>, now: Date): void {
@@ -464,9 +524,13 @@ function checkSchema(
     if (!isRecord(claims.cnf)) throw schema('an open mandate needs "cnf"')
     if (!Array.isArray(claims.constraints)) throw schema('an open mandate needs "constraints"')
     for (const constraint of claims.constraints) checkConstraintSchema(constraint, type)
-    const required = type === 'payment' ? 'payment.reference' : 'checkout.line_items'
-    if (!claims.constraints.some((c) => isRecord(c) && c.type === required)) {
-      throw schema(`an open ${type} mandate needs a ${required} constraint`)
+    const types = claims.constraints.map((c) => (c as Record<string, unknown>).type)
+    const required =
+      type === 'payment' ? ['payment.reference', 'payment.amount_range'] : ['checkout.line_items']
+    // AP2's reference SDK refuses a recurrence without both an amount range and a budget.
+    if (types.includes('payment.agent_recurrence')) required.push('payment.budget')
+    for (const name of required) {
+      if (!types.includes(name)) throw schema(`an open ${type} mandate needs a ${name} constraint`)
     }
     if (type === 'payment') {
       optional(claims, 'payee', merchant)
@@ -596,25 +660,38 @@ function schema(reason: string): Refused {
 
 function requireGbp(field: string, currency: unknown): void {
   if (currency !== 'GBP')
-    throw new Refused(field, `the mandate is in ${String(currency)}; tGBP pays in GBP`)
+    throw new Refused(field, `the mandate is in ${quoted(currency)}; tGBP pays in GBP`)
 }
 
-/** A budget's `max`, which AP2 gives in pounds, at `POLICY_DECIMALS`. */
+/**
+ * A budget's `max`, at `POLICY_DECIMALS`. AP2 gives it in pounds, where
+ * `amount_range` is in pence: its reference SDK compares `int(max * 100)`.
+ */
 function majorUnits(field: string, value: number): bigint {
   const text = String(value)
   try {
     if (!/^\d+(\.\d{1,2})?$/.test(text)) throw new Error(text)
     return toPolicyUnits(text)
   } catch {
-    throw new Refused(field, `the budget ${text} is not a whole number of pence`)
+    throw new Refused(field, `the budget ${quoted(text)} is not a whole number of pence`)
   }
 }
 
-/** An ISO 8601 time as epoch milliseconds. A time that does not parse refuses. */
-function instant(field: string, value: unknown): number {
-  const ms = typeof value === 'string' ? Date.parse(value) : Number.NaN
-  if (Number.isNaN(ms)) throw new Refused(field, `"${String(value)}" is not a date`)
-  return ms
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/
+
+/**
+ * An ISO 8601 date, or a time with its offset, as epoch milliseconds. A date
+ * is its first moment in UTC, or its last when `end` is set. Anything else refuses.
+ */
+function instant(field: string, value: unknown, end = false): number {
+  const text = typeof value === 'string' ? value : ''
+  const date = ISO_DATE.test(text)
+  const ms = date || ISO_TIME.test(text) ? Date.parse(text) : Number.NaN
+  if (Number.isNaN(ms)) {
+    throw new Refused(field, `${quoted(value)} is not an ISO 8601 date, or a time with an offset`)
+  }
+  return date && end ? ms + 86_400_000 - 1 : ms
 }
 
 /** When the next payment may be made after one at `last`, epoch milliseconds. */

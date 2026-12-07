@@ -1,6 +1,7 @@
 /**
  * AP2 v0.2 mandates: verifying them, and the spend guard paying under them.
  */
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,6 +38,23 @@ const URL_PAID = 'https://api.example.com/quote'
 const user = testKey('user-key-1')
 const agent = testKey()
 const keys = [publicKeyOf(user.jwk)]
+
+/** The base64url SHA-256 of an SD-JWT's signed header and payload: an open mandate's id. */
+function signedHash(sdJwt: string): string {
+  const jwt = sdJwt.split('~')[0] as string
+  return createHash('sha256')
+    .update(jwt.slice(0, jwt.lastIndexOf('.')))
+    .digest('base64url')
+}
+
+/** `sdJwt` without the disclosures `drop` picks, by their disclosed value. */
+function withhold(sdJwt: string, drop: (value: unknown) => boolean): string {
+  const [jwt, ...disclosures] = sdJwt.split('~').slice(0, -1)
+  const kept = disclosures.filter(
+    (d) => !drop(JSON.parse(Buffer.from(d, 'base64url').toString()).at(-1)),
+  )
+  return `${[jwt, ...kept].join('~')}~`
+}
 
 /** The open Checkout Mandate, and an open Payment Mandate that references it. */
 function openPair(
@@ -107,7 +125,8 @@ describe('verifyMandate', () => {
       // The hash is the spec's sd_hash of the last SD-JWT as presented.
       const lastSdJwt = mandate.split('~~').at(-1) as string
       expect(last?.ref.hash).toBe(mandateHash(lastSdJwt))
-      if (stage === 'open') expect(last?.ref.id).toBe(last?.ref.hash)
+      // An open mandate's id is the hash of its signed part, which its holder cannot change.
+      if (stage === 'open') expect(last?.ref.id).toBe(signedHash(lastSdJwt))
     })
 
     it(`refuses ${name} with a broken signature`, () => {
@@ -348,14 +367,132 @@ describe('spend guard under a mandate', () => {
     expect(await refusal(pay(closedPair()))).toEqual({ rule: 'mandate', constraint: 'closed' })
   })
 
-  it('pays a closed Checkout Mandate for its merchant and total', async () => {
-    const open = rootMandate(openCheckout(PAY_TO, agent), user)
-    expect(await refusal(pay(delegate(open, closedCheckout(PAY_TO, 7), agent)))).toEqual({
+  it('pays a closed Checkout Mandate the person signed, for its merchant and total', async () => {
+    expect(await refusal(pay(rootMandate(closedCheckout(PAY_TO, 7), user)))).toEqual({
       rule: 'mandate',
       constraint: 'checkout_jwt',
     })
-    const entry = await pay(delegate(open, closedCheckout(PAY_TO, 5), agent))
+    const entry = await pay(rootMandate(closedCheckout(PAY_TO, 5), user))
     expect(entry?.mandate).toMatchObject({ type: 'checkout', stage: 'closed' })
+  })
+
+  it('refuses a Checkout Mandate alone that sets no amount the person signed', async () => {
+    const open = rootMandate(openCheckout(PAY_TO, agent), user)
+    for (const mandate of [open, delegate(open, closedCheckout(PAY_TO, 5), agent)]) {
+      expect(await refusal(pay(mandate))).toEqual({
+        rule: 'mandate',
+        constraint: 'payment_mandate',
+      })
+    }
+  })
+
+  it('pays an open mandate once however its disclosures are ordered', async () => {
+    const [payment, checkout] = openPair()
+    await pay([payment, checkout])
+    const [jwt, ...disclosures] = payment.split('~').slice(0, -1)
+    expect(disclosures.length).toBeGreaterThan(1)
+    const reordered = `${[jwt, ...disclosures.reverse()].join('~')}~`
+    expect(await refusal(pay([reordered, checkout]))).toEqual({
+      rule: 'mandate',
+      constraint: 'payment.agent_recurrence',
+    })
+  })
+
+  it('refuses a mandate whose holder withheld a disclosure under it', async () => {
+    const [, checkout] = openPair()
+    const expired = { type: 'payment.execution_date', not_after: '2020-01-01' }
+    const mandate = openPayment(PAY_TO, agent, [], {}, mandateHash(checkout))
+    ;(mandate.constraints as unknown[]).push(disclosed(expired))
+    const payment = rootMandate(mandate, user)
+    expect(await refusal(pay([payment, checkout]))).toEqual({
+      rule: 'mandate',
+      constraint: 'payment.execution_date',
+    })
+    const stripped = withhold(
+      payment,
+      (value) => (value as { type?: string }).type === expired.type,
+    )
+    expect(await refusal(pay([stripped, checkout]))).toEqual({
+      rule: 'mandate',
+      constraint: 'signature',
+    })
+  })
+
+  it('refuses an open Payment Mandate with no amount range, or a recurrence with no budget', async () => {
+    const [, checkout] = openPair()
+    const base = openPayment(PAY_TO, agent, [], {}, mandateHash(checkout))
+    const constraints = base.constraints as Record<string, unknown>[]
+    const noRange = { ...base, constraints: constraints.slice(1) }
+    const noBudget = {
+      ...base,
+      constraints: [...constraints, { type: 'payment.agent_recurrence', frequency: 'ON_DEMAND' }],
+    }
+    for (const mandate of [noRange, noBudget]) {
+      expect(await refusal(pay([rootMandate(mandate, user), checkout]))).toEqual({
+        rule: 'mandate',
+        constraint: 'schema',
+      })
+    }
+  })
+
+  it('refuses a malformed mandate as a mandate refusal, never a crash', async () => {
+    const md5 = issue(
+      { delegate_payload: [closedPayment(PAY_TO, 5)], _sd_alg: 'md5' },
+      user.privateKey,
+    )
+    const proto = issue(
+      JSON.parse(
+        `{"delegate_payload":[${JSON.stringify(closedPayment(PAY_TO, 5))}],"__proto__":{"exp":1}}`,
+      ),
+      user.privateKey,
+    )
+    for (const mandate of [md5, proto]) {
+      expect(await refusal(pay(mandate))).toMatchObject({ rule: 'mandate' })
+    }
+    expect(
+      await refusal(
+        guard.authorize({
+          action: 'x402',
+          chain: 'base-sepolia',
+          destination: PAY_TO,
+          amount: '0.05',
+          url: URL_PAID,
+          reason: 'a quote',
+          mandate: 42 as unknown as string,
+        }),
+      ),
+    ).toEqual({ rule: 'mandate', constraint: 'mandate' })
+  })
+
+  it('refuses a closed Payment Mandate whose transaction is not the checkout it comes with', async () => {
+    const openCheckoutMandate = rootMandate(openCheckout(PAY_TO, agent), user)
+    const open = rootMandate(
+      openPayment(PAY_TO, agent, [], {}, mandateHash(openCheckoutMandate)),
+      user,
+    )
+    const payment = delegate(open, closedPayment(PAY_TO, 5, { transaction_id: 'another' }), agent)
+    const checkout = delegate(openCheckoutMandate, closedCheckout(PAY_TO, 5), agent)
+    expect(await refusal(pay([payment, checkout]))).toEqual({
+      rule: 'mandate',
+      constraint: 'transaction_id',
+    })
+  })
+
+  it('checks a mandate expiry again after the wait for approval', async () => {
+    let clock = new Date()
+    const slow = createSpendGuard({
+      policy: policy(),
+      ledgerPath: join(dir, 'slow.jsonl'),
+      now: () => clock,
+      approver: async () => {
+        clock = new Date(clock.getTime() + 2 * 3_600_000)
+        return true
+      },
+    })
+    expect(await refusal(pay(closedPair(), '0.05', PAY_TO, slow))).toEqual({
+      rule: 'mandate',
+      constraint: 'exp',
+    })
   })
 
   it("still applies the guard's own rules inside a mandate, and names the rule", async () => {

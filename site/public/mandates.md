@@ -74,16 +74,16 @@ Without a mandate, a payment works as before: the spend policy alone decides.
 
 ## What the kit checks
 
-First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one under the key the one before it names, the AP2 v0.2 schema, `iat` and `exp`. Then the payment. A merchant's `id` must be the payee address, and amounts are in pence, in GBP.
+First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one under the key the one before it names, the AP2 v0.2 schema, `iat` and `exp`. The agent may withhold no disclosure inside a mandate: a constraint it hid would be one it escaped. Then the payment. A merchant's `id` must be the payee address, and amounts are in GBP: in pence, except `payment.budget`'s `max`, which AP2 gives in pounds.
 
 | Mandate | A payment passes only when | How often |
 | --- | --- | --- |
 | Closed Payment Mandate | The payee is `payee.id` and the price is `payment_amount`, exactly. A future `execution_date` is not due yet. | Once. Its `transaction_id` pays one payment. |
-| Open Payment Mandate | The payee is in `payment.allowed_payees`, the price is inside `payment.amount_range`, and now is inside `payment.execution_date`. The Checkout Mandate its `payment.reference` names comes with it. | Once, or as `payment.agent_recurrence` and `payment.budget` allow. |
+| Open Payment Mandate | The price is inside `payment.amount_range`, which it must have. The payee is in `payment.allowed_payees`, and now is inside `payment.execution_date`, when it has them. The Checkout Mandate its `payment.reference` names comes with it. | Once, or as `payment.agent_recurrence` and `payment.budget` allow. A recurrence needs a budget. |
 | Closed Checkout Mandate | The checkout's merchant is the payee, and its total is the price. | Once. Its `checkout_hash` pays one payment. |
-| Open Checkout Mandate | The payee is in `checkout.allowed_merchants`. | Once, when no Payment Mandate comes with it. |
+| Open Checkout Mandate | The payee is in `checkout.allowed_merchants`. | As often as the Payment Mandate that comes with it allows. |
 
-A closed mandate the agent signed under an open one must also pass the open one. The spend ledger records every mandate a payment used, so a mandate's one use and its budget hold across restarts. A payment stays recorded if it then fails, so a closed mandate whose payment failed cannot pay again.
+A closed mandate the agent signed under an open one must also pass the open one. A Checkout Mandate sets no amount on its own, unless it is a closed one the person signed, so any other must come with a Payment Mandate. The spend ledger records every mandate a payment used, so a mandate's one use and its budget hold across restarts. A payment stays recorded if it then fails, so a closed mandate whose payment failed cannot pay again. The kit checks `exp` again just before it records the payment, after any wait for approval. A mandate with no `exp` does not expire.
 
 ## What a refusal says
 
@@ -95,7 +95,7 @@ The [signed receipt](https://dev.tokenisedgbp.com/receipts.md) names the mandate
 
 | Field | What it holds |
 | --- | --- |
-| `id` | A closed mandate's `transaction_id` or `checkout_hash`. AP2 gives an open mandate no id, so it is the `hash`. |
+| `id` | A closed mandate's `transaction_id` or `checkout_hash`. AP2 gives an open mandate no id, so it is the base64url SHA-256 of its signed header and payload: no reordering of its disclosures changes it, so its uses all count. |
 | `type` | `payment` or `checkout`. |
 | `stage` | `open` or `closed`. |
 | `hash` | The base64url SHA-256 of the last SD-JWT in the chain, as presented, the way AP2 computes `sd_hash`. |
@@ -104,5 +104,5 @@ The [signed receipt](https://dev.tokenisedgbp.com/receipts.md) names the mandate
 
 - Line items. In AP2 the merchant checks them against its cart, and an x402 payment has no cart.
 - The merchant's signature on a closed Checkout Mandate's `checkout_jwt`. The person's mandate signature covers it.
-- A key-binding JWT's audience and nonce. The kit refuses a mandate that ends with one.
+- A key-binding JWT's audience and nonce. The kit refuses a mandate that ends with one. It runs beside the wallet that pays, so whoever holds a mandate the person signed directly can pay under it there: keep a mandate as private as the wallet key.
 - Payment instruments and payment initiation providers. A tGBP payment over x402 has neither, so a mandate that limits them is refused.

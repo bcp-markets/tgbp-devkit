@@ -108,10 +108,22 @@ export function signatureVerifies(token: SdJwt, key: KeyObject): boolean {
   )
 }
 
+/** The claim that carries an AP2 mandate. The holder may withhold nothing under it. */
+const MANDATE_CLAIM = 'delegate_payload'
+
+/**
+ * `value` for an error message, cut to 64 characters: a mandate's strings
+ * come from its signers and the agent, and the message goes back to the agent.
+ */
+export function quoted(value: unknown): string {
+  const text = String(value)
+  return JSON.stringify(text.length > 64 ? `${text.slice(0, 64)}…` : text)
+}
+
 /** The base64url hash of `text` under the SD-JWT's `_sd_alg`, SHA-256 when it names none. */
 export function sdHash(text: string, sdAlg: unknown): string {
   const algorithm = sdAlg === undefined ? 'sha256' : HASHES[String(sdAlg)]
-  if (algorithm === undefined) throw new Error(`unsupported _sd_alg "${String(sdAlg)}"`)
+  if (algorithm === undefined) throw new Error(`unsupported _sd_alg ${quoted(sdAlg)}`)
   return createHash(algorithm).update(text, 'ascii').digest('base64url')
 }
 
@@ -124,9 +136,10 @@ export function serialize(token: SdJwt): string {
  * The payload with every disclosure put in place and every decoy digest
  * dropped (RFC 9901 §7.1). Refuses a disclosure the payload never points
  * to, a digest that appears twice, and a disclosure that would overwrite a
- * claim.
+ * claim. Under the claim named `complete`, every digest must be disclosed:
+ * a holder who withholds one there could drop a limit it is bound by.
  */
-export function applyDisclosures(token: SdJwt): Record<string, unknown> {
+export function applyDisclosures(token: SdJwt, complete?: string): Record<string, unknown> {
   const sdAlg = token.payload._sd_alg
   const byDigest = new Map<string, unknown[]>()
   for (const disclosure of token.disclosures) {
@@ -142,13 +155,16 @@ export function applyDisclosures(token: SdJwt): Record<string, unknown> {
   const seen = new Set<string>()
   const used = new Set<string>()
 
-  function take(digest: unknown, length: 2 | 3): unknown[] | undefined {
+  function take(digest: unknown, length: 2 | 3, strict: boolean): unknown[] | undefined {
     if (typeof digest !== 'string') throw new Error('a disclosure digest must be a string')
     if (seen.has(digest)) throw new Error('an SD-JWT points to one digest twice')
     seen.add(digest)
     const disclosure = byDigest.get(digest)
     // A digest with no disclosure is a decoy or a claim the holder withheld.
-    if (disclosure === undefined) return undefined
+    if (disclosure === undefined) {
+      if (strict) throw new Error(`an SD-JWT withholds a disclosure under ${quoted(complete)}`)
+      return undefined
+    }
     if (disclosure.length !== length) {
       throw new Error(
         length === 3
@@ -160,42 +176,48 @@ export function applyDisclosures(token: SdJwt): Record<string, unknown> {
     return disclosure
   }
 
-  function resolve(value: unknown): unknown {
+  function resolve(value: unknown, strict: boolean): unknown {
     if (Array.isArray(value)) {
       const out: unknown[] = []
       for (const element of value) {
         if (isRecord(element) && '...' in element) {
           if (Object.keys(element).length !== 1) throw new Error('an array digest stands alone')
-          const disclosure = take(element['...'], 2)
-          if (disclosure) out.push(resolve(disclosure[1]))
+          const disclosure = take(element['...'], 2, strict)
+          if (disclosure) out.push(resolve(disclosure[1], strict))
         } else {
-          out.push(resolve(element))
+          out.push(resolve(element, strict))
         }
       }
       return out
     }
     if (!isRecord(value)) return value
     const out: Record<string, unknown> = {}
+    // A "__proto__" claim would set the object's prototype, not a claim.
+    const place = (name: string, claim: unknown) => {
+      if (name === '__proto__') throw new Error('an SD-JWT names the claim "__proto__"')
+      out[name] = resolve(claim, strict || name === complete)
+    }
     for (const [name, claim] of Object.entries(value)) {
-      if (name !== '_sd') out[name] = resolve(claim)
+      if (name !== '_sd') place(name, claim)
     }
     if (value._sd !== undefined) {
       if (!Array.isArray(value._sd)) throw new Error('"_sd" must be a list of digests')
       for (const digest of value._sd) {
-        const disclosure = take(digest, 3)
+        const disclosure = take(digest, 3, strict)
         if (!disclosure) continue
         const name = disclosure[1]
         if (typeof name !== 'string' || name === '_sd' || name === '...' || name === '_sd_alg') {
           throw new Error('a disclosure names a claim it may not')
         }
-        if (Object.hasOwn(out, name)) throw new Error(`a disclosure overwrites the claim "${name}"`)
-        out[name] = resolve(disclosure[2])
+        if (Object.hasOwn(out, name))
+          throw new Error(`a disclosure overwrites the claim ${quoted(name)}`)
+        place(name, disclosure[2])
       }
     }
     return out
   }
 
-  const claims = resolve(token.payload) as Record<string, unknown>
+  const claims = resolve(token.payload, false) as Record<string, unknown>
   delete claims._sd_alg
   if (used.size !== byDigest.size) throw new Error('an SD-JWT carries a disclosure it never uses')
   return claims
@@ -212,20 +234,20 @@ export function verifyChain(tokens: SdJwt[], rootKeys: readonly KeyObject[]): Ve
   if (!rootKeys.some((key) => signatureVerifies(root, key))) {
     throw new Error("the mandate's signature does not verify under any trusted key")
   }
-  const hops: VerifiedHop[] = [{ token: root, claims: applyDisclosures(root) }]
+  const hops: VerifiedHop[] = [{ token: root, claims: applyDisclosures(root, MANDATE_CLAIM) }]
   for (const token of rest) {
     const previous = hops[hops.length - 1] as VerifiedHop
     const typ = token.header.typ
     const terminal = TERMINAL_TYP.includes(String(typ))
     if (!terminal && !INTERMEDIATE_TYP.includes(String(typ))) {
-      throw new Error(`a delegated mandate has the wrong typ "${String(typ)}"`)
+      throw new Error(`a delegated mandate has the wrong typ ${quoted(typ)}`)
     }
     const next = confirmationKey(previous.claims)
     if (next === undefined) throw new Error('a mandate was delegated by a hop that names no key')
     if (!signatureVerifies(token, next)) {
       throw new Error("a delegated mandate's signature does not verify under the key it was given")
     }
-    const claims = applyDisclosures(token)
+    const claims = applyDisclosures(token, MANDATE_CLAIM)
     const sdBound = 'sd_hash' in claims
     if (sdBound === 'issuer_jwt_hash' in claims) {
       throw new Error('a delegated mandate needs exactly one of sd_hash and issuer_jwt_hash')

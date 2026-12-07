@@ -294,7 +294,8 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
   /** The AP2 mandates a payment came with, verified. Throws `SPEND_POLICY_DENIED` for any that fails. */
   function verifyMandates(request: Extract<SpendRequest, { action: 'x402' }>): VerifiedMandate[] {
     if (request.mandate === undefined) return []
-    const texts = typeof request.mandate === 'string' ? [request.mandate] : [...request.mandate]
+    const given: unknown = request.mandate
+    const texts = typeof given === 'string' ? [given] : Array.isArray(given) ? [...given] : []
     if (texts.length === 0 || texts.length > MAX_MANDATES) {
       throw denied('mandate', `pass 1 to ${MAX_MANDATES} mandates`, request, {
         constraint: 'mandate',

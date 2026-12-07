@@ -562,6 +562,14 @@ function paymentFetch<Payee extends string>(
         },
         request.signal,
       )
+      // A guard that took no account of the mandate must not pay as if it had.
+      if (payment.mandate !== undefined && mandateOf(entry?.mandate) === null) {
+        throw new TgbpKitError(
+          'SPEND_POLICY_DENIED',
+          'the spend guard checked no mandate, so a payment made under one is refused',
+          { details: { rule: 'mandate', url: decision.url } },
+        )
+      }
     } catch (error) {
       // A refusal is a decision, so it gets a receipt. A cancel or a malformed request is not.
       if (receipts && isTgbpKitError(error, 'SPEND_POLICY_DENIED')) {
