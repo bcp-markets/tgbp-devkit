@@ -200,7 +200,8 @@ async function main(): Promise<void> {
       },
     }
     console.log(
-      `Approved: Harbour Kitchen (dining, £5.00 a day) and the card issuer (cards, £5.00 a day); ` +
+      `Approved: Harbour Kitchen (dining, £5.00 a day), the card issuer (cards, £5.00 a day) ` +
+        `and Northside Live for card payments; ` +
         `£5.00 a payment, £10.00 a day; every other site refused.`,
     )
     // The owner's instruction named these two services, which stands in for approving
@@ -232,6 +233,7 @@ async function main(): Promise<void> {
       party: 2,
       pay,
       cardIssuerUrl: issuerServer.url,
+      cardMerchants: [venue.url],
     })
     console.log(
       `Booked ${dinner.booking.reference}: ${dinner.route}, settlement ${token.explorerUrl}/tx/${dinner.transaction}`,
@@ -251,6 +253,7 @@ async function main(): Promise<void> {
         party: 3,
         pay,
         cardIssuerUrl: issuerServer.url,
+        cardMerchants: [venue.url],
       }),
     )
 
@@ -261,6 +264,7 @@ async function main(): Promise<void> {
         party: 2,
         pay,
         cardIssuerUrl: issuerServer.url,
+        cardMerchants: [venue.url],
       }),
     )
 
@@ -270,6 +274,7 @@ async function main(): Promise<void> {
       party: 1,
       pay,
       cardIssuerUrl: issuerServer.url,
+      cardMerchants: [venue.url],
     })
     console.log(
       `Booked ${gig.booking.reference}: single-use card ending ${gig.cardLast4}, ` +

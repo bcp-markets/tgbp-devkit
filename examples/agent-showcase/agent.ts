@@ -6,7 +6,13 @@
  *
  * Both routes go through one payment fetch, so the spend guard behind it
  * checks every payment: the domain, the payee, the per-payment cap, the
- * category budget and the daily cap.
+ * category budget and the daily cap. On the card route the guard sees the card
+ * issuer, not the merchant, so the agent itself refuses a card merchant the
+ * owner has not approved.
+ *
+ * A `PAYMENT_UNCONFIRMED` from the payment fetch passes through: the payment
+ * may still settle until its `details.deadline`, so calling again before then
+ * may pay twice.
  */
 import type { createTgbpPaymentFetch } from '../../src/x402/client.js'
 import type { SandboxCard } from './card-issuer.js'
@@ -21,6 +27,8 @@ export interface BookDepositOptions {
   pay: PaymentFetch
   /** The card issuer's origin, for merchants that take only cards. */
   cardIssuerUrl: string
+  /** The merchant origins the owner approved for card payments. Any other card-only site is refused. */
+  cardMerchants: readonly string[]
   fetch?: typeof globalThis.fetch
 }
 
@@ -38,6 +46,7 @@ export async function bookDeposit({
   party,
   pay,
   cardIssuerUrl,
+  cardMerchants,
   fetch = globalThis.fetch,
 }: BookDepositOptions): Promise<BookedDeposit> {
   const url = new URL(checkoutUrl)
@@ -79,12 +88,15 @@ export async function bookDeposit({
   const card = checkout.methods?.find((method) => method.type === 'card')
   if (!card) throw new Error(`${merchant} takes neither x402 nor cards`)
   const chargeUrl = onCheckoutOrigin(card)
+  if (!cardMerchants.some((approved) => new URL(approved).origin === merchant)) {
+    throw new Error(`${merchant} is not a merchant the owner approved for card payments`)
+  }
   const cardUrl = new URL(`/cards/${pence}`, cardIssuerUrl)
   cardUrl.searchParams.set('merchant', merchant)
   const bought = await pay(
     cardUrl.toString(),
     { method: 'POST' },
-    { reason: `single-use card for ${reason}`, maxPence: pence },
+    { reason: `single-use card to pay ${merchant}, ${reason}`, maxPence: pence },
   )
   const transaction = bought.settlement?.transaction
   const issued = (await paidJson(

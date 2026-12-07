@@ -85,12 +85,12 @@ export function restaurantApp({
       ...(facilitator === undefined ? {} : { facilitator }),
     }),
   )
-  app.get('/deposit/:party', (req, res) => {
-    const party = partyOf(req.params.party, maxParty)
-    if (party === undefined) {
-      res.status(404).json({ error: 'no such party size' })
-      return
-    }
+  // One handler per priced route, at the exact path the middleware prices: a parameter
+  // route would also answer spellings it does not price, such as /deposit/02, unpaid.
+  for (const party of parties(maxParty))
+    app.get(`/deposit/${party}`, (req, res) => book(party, req, res))
+
+  function book(party: number, req: express.Request, res: express.Response): void {
     // The middleware runs this again when the buyer retries a pending settlement, so the
     // reference comes from the payment: a retry confirms the same booking.
     const payment = req.get('PAYMENT-SIGNATURE')
@@ -107,7 +107,7 @@ export function restaurantApp({
       depositPence: party * perPersonPence,
     }
     res.json(booking)
-  })
+  }
   return app
 }
 

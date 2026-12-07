@@ -12,8 +12,8 @@ The run prints seven steps:
    step is a mint (`tgbp_mint`), and tGBP reaches the wallet once the pounds arrive.
 2. **Guard.** The owner sets the spend rules. The agent may pay two services: the restaurant and
    the card issuer. It may pay at most £5 a payment and £10 a day, with a £5 budget for each
-   service in any 24 hours. Every other site is refused. The owner's instruction names both
-   services, which stands in for approving the first payment to each.
+   service in any 24 hours. It may pay by card only at the venue. Every other site is refused.
+   The owner's instruction names these, which stands in for approving the first payment to each.
 3. **Pay.** The agent books a table for 2 at a restaurant that takes x402. It pays the £4 deposit
    in tGBP over HTTP, and the restaurant returns a booking reference.
 4. **Refused: over the cap.** A table for 3 costs £6, over the £5 a payment cap.

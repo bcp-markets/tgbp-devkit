@@ -154,12 +154,13 @@ describe('bookDeposit', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  const book = (checkoutUrl: string, party: number) =>
+  const book = (checkoutUrl: string, party: number, cardMerchants = [venue.url]) =>
     bookDeposit({
       checkoutUrl: `${checkoutUrl}/checkout`,
       party,
       pay,
       cardIssuerUrl: issuerServer.url,
+      cardMerchants,
     })
 
   it('pays a merchant that takes x402 straight from the wallet', async () => {
@@ -251,11 +252,38 @@ describe('bookDeposit', () => {
     )
     servers.push(declining)
 
-    await expect(book(declining.url, 1)).rejects.toThrow(
+    await expect(book(declining.url, 1, [declining.url])).rejects.toThrow(
       new RegExp(`declined card ending \\d{4}, loaded with 300p by settlement ${SETTLE_HASH}`),
     )
     // The card was paid for once; the decline paid nothing more.
     expect(fake.calls.settle).toHaveLength(1)
+  })
+
+  it('refuses to buy a card for a card-only site the owner never approved', async () => {
+    const unapproved = await serve(
+      venueApp({ name: 'Elsewhere Live', perPersonPence: 300, maxParty: 8, charge: issuer.charge }),
+    )
+    servers.push(unapproved)
+
+    await expect(book(unapproved.url, 1)).rejects.toThrow(/not a merchant the owner approved/)
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
+  it('answers no unpaid spelling of a paid route', async () => {
+    for (const path of ['/deposit/02', '/deposit/2.0', '/deposit/+2']) {
+      const response = await fetch(`${restaurant.url}${path}`, {
+        headers: { 'PAYMENT-SIGNATURE': 'junk' },
+      })
+      expect(response.status, path).toBe(404)
+    }
+    for (const path of ['/cards/3e2', '/cards/0300', '/cards/300.0', '/cards/0x12c']) {
+      const response = await fetch(`${issuerServer.url}${path}?merchant=http://venue.test`, {
+        method: 'POST',
+        headers: { 'PAYMENT-SIGNATURE': 'junk' },
+      })
+      expect(response.status, path).toBe(404)
+    }
+    expect(fake.calls.verify).toHaveLength(0)
   })
 })
 

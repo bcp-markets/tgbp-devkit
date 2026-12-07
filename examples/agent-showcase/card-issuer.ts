@@ -93,12 +93,15 @@ export function cardIssuer({
       ...(facilitator === undefined ? {} : { facilitator }),
     }),
   )
-  app.post('/cards/:pence', (req, res) => {
-    const pence = Number(req.params.pence)
+  // One handler per priced route, at the exact path the middleware prices: a parameter
+  // route would also answer spellings it does not price, such as /cards/3e2, unpaid.
+  for (const pence of loadsPence) app.post(`/cards/${pence}`, (req, res) => sell(pence, req, res))
+
+  function sell(pence: number, req: express.Request, res: express.Response): void {
     const merchant = typeof req.query.merchant === 'string' ? req.query.merchant : ''
-    if (!loadsPence.includes(pence) || !isOrigin(merchant)) {
+    if (!isOrigin(merchant)) {
       // A 4xx cancels the settlement, so a bad request pays nothing.
-      res.status(400).json({ error: 'pass ?merchant=<origin> to a listed /cards/<pence> route' })
+      res.status(400).json({ error: 'pass ?merchant=<origin>' })
       return
     }
     // The middleware runs this again when a buyer retries a pending settlement.
@@ -117,7 +120,7 @@ export function cardIssuer({
     }
     const { used: _used, ...issued } = card
     res.json(issued)
-  })
+  }
 
   function issue(limitPence: number, merchant: string): IssuedCard {
     const expiresAt = new Date(now().getTime() + CARD_LIFETIME_MS)
