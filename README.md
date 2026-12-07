@@ -39,6 +39,38 @@ leaves them out unless you pass `includeRetired: true`.
 The registry is generated from the tGBP contracts repo, so it never relies on a hand-maintained
 copy. See [Regenerating the registry](#regenerating-the-registry).
 
+## Trust feed
+
+The tGBP API signs an [agent manifest](https://api.tgbp.io/.well-known/tgbp-agent-manifest.json),
+naming the tGBP contract on each chain, and a
+[reserves attestation](https://api.tgbp.io/api/v1/public/reserves/tgbp/attestation), giving the
+reserves and the supply. Both are Ed25519 JWS in the flattened JSON serialization, signed with a key
+in the [trust feed JWKS](https://api.tgbp.io/.well-known/tgbp-trust-feed-jwks.json). The manifest
+expires an hour after signing and the attestation five minutes after. `verifyTrustFeed` fetches all
+three and checks them before you trust an address or a figure:
+
+```ts
+import { verifyTrustFeed } from '@bcptechnologies/tgbp-kit'
+
+const feed = await verifyTrustFeed({ chain: 'base', tokenAddress: '0x27f6…5287' })
+if (!feed.ok) throw new Error(`tGBP trust feed: ${feed.reasons.join('; ')}`)
+feed.attestation?.reserves_gbp // '19860724.41'
+```
+
+It checks that:
+
+- the manifest comes from its own `issuer` origin, and its `jwks_url` and `reserves_attestation_url`
+  are on that origin too (it follows no redirects)
+- each document's EdDSA signature verifies against the JWKS, its `typ` and `type` name the right
+  document, its `issuer` matches, and it has not passed `expires_at`
+- `tokenAddress` is the manifest's contract for `chain`: in any case on EVM chains, exactly on Solana
+
+`ok` is true only when every check passes and the attestation's `status` is `published`. A verified
+`withheld` attestation comes back in `attestation`, with `ok` false and a reason naming the half held
+back. A failed check, including a failed fetch, is returned in `reasons`; nothing throws. The default
+is production. Pass `baseUrl: 'https://sandbox.tgbp.io'` for the sandbox, or `manifestUrl`, and
+`fetch` and `now` to test.
+
 ## EVM
 
 ```ts
