@@ -555,13 +555,19 @@ app.get('/rows', (req, res) => {
 - Usage above the maximum is charged at the maximum, and the seller's log records it.
 - A retry of a pending payment settles the usage of the first attempt, whatever the retry reports.
 - The payer's signature names the facilitator that may settle it, which the facilitator's
-  `/supported` answer supplies. x402.org and [`facilitator/`](facilitator/README.md) both support
-  upto on Base Sepolia.
+  `/supported` answer supplies. x402.org supports upto on Base Sepolia, and
+  [`facilitator/`](facilitator/README.md) on Base mainnet.
 
 The client pays upto routes with no extra setup. It treats the maximum as the price for
 `maxPencePerRequest`, the balance check and the spend policy, so the spend ledger records the
 maximum, and can overstate the day's spend but never understate it. The `amount` it returns is
-what the settlement reports it charged, and `maximum` is what the payer signed for.
+what the settlement reports it charged, or the maximum when it reports no amount, and `maximum`
+is what the payer signed for. A receipt's settled outcome records the reported amount as
+`settled_amount`.
+
+Under upto the payer trusts the seller to report usage honestly: the seller can charge any amount
+up to the signed maximum, and only to its own `payTo`. A payment that charged nothing leaves its
+signature unused, so it stays valid until its deadline.
 
 A seller whose settlement is still pending answers 503 with `Retry-After`. The client waits as
 told and resends the same signed payment, never a new one, until it settles or reaches the

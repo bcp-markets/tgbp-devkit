@@ -1037,6 +1037,62 @@ describe('createTgbpPaymentFetch', () => {
     }
   })
 
+  it('reports the upto maximum, and records no settled amount, when the settlement names no amount', async () => {
+    const offer = terms({
+      scheme: 'upto',
+      extra: {
+        name: 'tGBP',
+        version: '1',
+        assetTransferMethod: 'permit2',
+        facilitatorAddress: FACILITATOR_ADDRESS,
+      },
+    })
+    const app = express()
+    app.use((req, res) => {
+      if (req.get('PAYMENT-SIGNATURE') === undefined) {
+        res.status(402).set('PAYMENT-REQUIRED', encodeHeader(offer)).json({})
+        return
+      }
+      const settled = { success: true, transaction: SETTLE_HASH, network: `eip155:${foundry.id}` }
+      res.set('PAYMENT-RESPONSE', encodeHeader(settled)).json({ rows: 3 })
+    })
+    const silent = await serve(app)
+    const silentGuard = createSpendGuard({
+      policy: {
+        ...policy(),
+        x402: {
+          services: [{ match: silent.url, category: 'quotes' }],
+          categoryBudgets: { quotes: '0.15' },
+          paymentsPerMinute: 10,
+        },
+      },
+      ledgerPath,
+      approver: async () => true,
+    })
+    const receipts = new ReceiptLedger({
+      path: join(dir, 'receipts.jsonl'),
+      keyPath: join(dir, 'receipt-key.pem'),
+    })
+    try {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard: silentGuard,
+        receipts,
+      })
+      const { amount, maximum } = await fetchPaid(`${silent.url}/quote`, undefined, REASON)
+      expect(amount).toBe(FIVE_PENCE)
+      expect(maximum).toBe(FIVE_PENCE)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'settled', transaction_id: SETTLE_HASH })
+      expect(receipt).not.toHaveProperty('settled_amount')
+    } finally {
+      await silent.close()
+    }
+  })
+
   it('passes a free route through without paying', async () => {
     const { response, settlement } = await pay()(`${server.url}/free`)
     expect(response.status).toBe(200)

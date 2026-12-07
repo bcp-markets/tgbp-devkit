@@ -1108,6 +1108,7 @@ describe('tgbp_x402_pay', () => {
       estimate: true,
       free: false,
       url: `${paid.url}/quote`,
+      scheme: 'exact',
       amount: '0.05',
       payTo: PAY_TO,
       network: x402Network(TGBP_BASE_SEPOLIA),

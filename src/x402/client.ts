@@ -371,8 +371,10 @@ export function createTgbpPaymentFetch({
         receipt: receipt.id,
         outcome: 'settled',
         ...(paid.settlement ? { transaction_id: paid.settlement.transaction } : {}),
-        // Under upto the receipt holds the signed maximum; this is what was charged.
-        ...(offer.scheme === 'upto' && paid.amount !== undefined
+        // Under upto the receipt holds the signed maximum; this is what the server reported charging.
+        ...(offer.scheme === 'upto' &&
+        paid.settlement?.amount !== undefined &&
+        paid.amount !== undefined
           ? {
               settled_amount: {
                 amount: formatAmount(paid.amount, token.decimals - 2),
@@ -555,7 +557,7 @@ export function createTgbpPaymentFetch({
       if (typeof settlement.amount !== 'string' || !/^\d+$/.test(settlement.amount)) {
         throw unconfirmed(
           `${url} reported a settlement amount the client cannot read`,
-          { ...signed, response, settlement },
+          { ...sent, response, settlement },
           undefined,
         )
       }
@@ -563,7 +565,7 @@ export function createTgbpPaymentFetch({
       if (charged > amount) {
         throw unconfirmed(
           `${url} reported charging ${charged}, above the signed maximum of ${amount}`,
-          { ...signed, response, settlement },
+          { ...sent, response, settlement },
           undefined,
         )
       }
