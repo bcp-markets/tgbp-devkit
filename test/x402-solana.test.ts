@@ -1,0 +1,528 @@
+/**
+ * x402 on Solana: the middleware's Solana terms, and the client against an
+ * in-memory RPC that serves SPL token accounts for the registry's devnet tGBP
+ * mint. Transactions are built and signed for real; only the network and the
+ * facilitator are faked. One test hands the client's payment to x402's own
+ * Solana facilitator, so the shape it builds is the shape a facilitator takes.
+ */
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  type Address,
+  generateKeyPairSigner,
+  getBase64Decoder,
+  getBase64Encoder,
+  getCompiledTransactionMessageDecoder,
+  getTransactionDecoder,
+  type KeyPairSigner,
+  none,
+  type Rpc,
+  type SolanaRpcApi,
+  verifySignature,
+} from '@solana/kit'
+import {
+  AccountState,
+  findAssociatedTokenPda,
+  getTokenEncoder,
+  TOKEN_PROGRAM_ADDRESS,
+} from '@solana-program/token'
+import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
+import { ExactSvmScheme as ExactSvmFacilitator } from '@x402/svm/exact/facilitator'
+import express from 'express'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { createSpendGuard, type SpendGuard, type SpendPolicy } from '../src/agent/index.js'
+import {
+  createTgbpSolanaPaymentFetch,
+  quoteTgbpPayment,
+  TGBP_SOLANA_DEVNET,
+} from '../src/x402/client.js'
+import { tgbpPaymentMiddleware, tgbpPrice, x402Network } from '../src/x402/server.js'
+import { paymentKey } from '../src/x402/settlement.js'
+import { fakeFacilitator, serve } from './x402-fakes.js'
+
+const token = TGBP_SOLANA_DEVNET
+const mint = token.address as Address
+const NETWORK = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'
+/** 5p at 9 decimals. */
+const FIVE_PENCE = 50_000_000n
+const BLOCKHASH = 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N'
+const LAST_VALID_BLOCK_HEIGHT = 1_000n
+const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111'
+
+let accounts: Map<Address, Uint8Array>
+let payer: KeyPairSigner
+let payTo: Address
+let feePayer: Address
+
+/** An RPC that serves the token accounts in `accounts` and a fixed blockhash. */
+const rpc = {
+  getAccountInfo: (address: Address) => ({
+    send: async () => {
+      const data = accounts.get(address)
+      return {
+        context: { slot: 1n },
+        value: data
+          ? {
+              owner: TOKEN_PROGRAM_ADDRESS,
+              data: [getBase64Decoder().decode(data), 'base64'],
+              executable: false,
+              lamports: 2_039_280n,
+              rentEpoch: 0n,
+              space: BigInt(data.length),
+            }
+          : null,
+      }
+    },
+  }),
+  getLatestBlockhash: () => ({
+    send: async () => ({
+      context: { slot: 1n },
+      value: { blockhash: BLOCKHASH, lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
+    }),
+  }),
+} as unknown as Rpc<SolanaRpcApi>
+
+async function ata(owner: Address): Promise<Address> {
+  const [pda] = await findAssociatedTokenPda({ owner, mint, tokenProgram: TOKEN_PROGRAM_ADDRESS })
+  return pda
+}
+
+async function fund(owner: Address, amount: bigint, state = AccountState.Initialized) {
+  const data = getTokenEncoder().encode({
+    mint,
+    owner,
+    amount,
+    delegate: none(),
+    state,
+    isNative: none(),
+    delegatedAmount: 0n,
+    closeAuthority: none(),
+  })
+  accounts.set(await ata(owner), new Uint8Array(data))
+}
+
+/** A server that answers every request with 402 and these terms, to test what the client refuses to sign. */
+async function serveTerms(paymentRequired: Record<string, unknown>) {
+  const app = express()
+  app.use((_req, res) => {
+    const header = Buffer.from(JSON.stringify(paymentRequired)).toString('base64')
+    res.status(402).set('PAYMENT-REQUIRED', header).json({})
+  })
+  return serve(app)
+}
+
+function decodeHeader(value: string | null): Record<string, unknown> {
+  if (value === null) throw new Error('header missing')
+  return JSON.parse(Buffer.from(value, 'base64').toString('utf8'))
+}
+
+/** The instructions and fee payer of a base64 wire transaction, with its signatures. */
+function decode(transaction: string) {
+  const { messageBytes, signatures } = getTransactionDecoder().decode(
+    getBase64Encoder().encode(transaction),
+  )
+  const message = getCompiledTransactionMessageDecoder().decode(messageBytes)
+  if (!('instructions' in message)) throw new Error(`a version ${message.version} message`)
+  const keys = message.staticAccounts
+  const instructions = message.instructions.map((ix) => ({
+    program: keys[ix.programAddressIndex],
+    accounts: (ix.accountIndices ?? []).map((i) => keys[i]),
+    data: ix.data ?? new Uint8Array(),
+  }))
+  return { feePayer: keys[0], instructions, messageBytes, signatures }
+}
+
+beforeEach(async () => {
+  accounts = new Map()
+  payer = await generateKeyPairSigner()
+  payTo = (await generateKeyPairSigner()).address
+  feePayer = (await generateKeyPairSigner()).address
+})
+
+describe('tgbpPrice on Solana', () => {
+  it('prices 5p as 5 * 10^7 base units of the tGBP SPL mint', () => {
+    expect(tgbpPrice(5, token)).toEqual({ asset: mint, amount: FIVE_PENCE.toString(), extra: {} })
+  })
+
+  it('names Solana devnet by its CAIP-2 id', () => {
+    expect(x402Network(token)).toBe(NETWORK)
+  })
+})
+
+describe('tgbpPaymentMiddleware on Solana', () => {
+  let server: Awaited<ReturnType<typeof serve>> | undefined
+  afterEach(async () => {
+    await server?.close()
+    server = undefined
+  })
+
+  it("answers an unpaid request with 402 and terms for the tGBP mint, 5p in base units, and the facilitator's fee payer", async () => {
+    const fake = fakeFacilitator(NETWORK, { feePayer })
+    const app = express()
+    app.use(
+      tgbpPaymentMiddleware({
+        routes: { 'GET /quote': { pence: 5, payTo } },
+        token,
+        facilitator: fake.facilitator,
+      }),
+    )
+    app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
+    server = await serve(app)
+
+    const response = await fetch(`${server.url}/quote`)
+    expect(response.status).toBe(402)
+    const required = decodeHeader(response.headers.get('PAYMENT-REQUIRED'))
+    expect(required.accepts).toEqual([
+      {
+        scheme: 'exact',
+        network: NETWORK,
+        asset: mint,
+        amount: '50000000',
+        payTo,
+        maxTimeoutSeconds: 300,
+        extra: { feePayer },
+      },
+    ])
+    expect(required.extensions).toBeUndefined()
+  })
+
+  it('refuses a payTo that is not a Solana address, and the tGBP mint as payTo', () => {
+    const middleware = (to: string) =>
+      tgbpPaymentMiddleware({
+        routes: { 'GET /quote': { pence: 5, payTo: to } },
+        token,
+        facilitator: fakeFacilitator(NETWORK, { feePayer }).facilitator,
+        syncFacilitatorOnStart: false,
+      })
+    expect(() => middleware('0x1111111111111111111111111111111111111111')).toThrow(
+      'is not a Solana address',
+    )
+    expect(() => middleware(mint)).toThrow('payTo is the tGBP mint')
+  })
+})
+
+describe('paymentKey on Solana', () => {
+  const payment = (transaction: string): PaymentPayload =>
+    ({
+      x402Version: 2,
+      accepted: { network: NETWORK },
+      payload: { transaction },
+    }) as unknown as PaymentPayload
+  // One signature slot, then a message.
+  const wire = (signature: number, message: number[]) =>
+    Buffer.from([1, ...new Array(64).fill(signature), ...message])
+
+  it('keys a payment by its transaction message, whatever its signatures or base64 spelling', () => {
+    const key = paymentKey(payment(wire(0, [7, 8, 9]).toString('base64')))
+    expect(paymentKey(payment(wire(1, [7, 8, 9]).toString('base64')))).toBe(key)
+    // Base64 without its padding decodes to the same bytes.
+    expect(paymentKey(payment(wire(0, [7, 8, 9]).toString('base64').replace(/=+$/, '')))).toBe(key)
+    expect(paymentKey(payment(wire(0, [7, 8, 10]).toString('base64')))).not.toBe(key)
+    expect(key.startsWith(`svm:${NETWORK}:`)).toBe(true)
+  })
+})
+
+describe('createTgbpSolanaPaymentFetch', () => {
+  let fake: ReturnType<typeof fakeFacilitator>
+  let server: Awaited<ReturnType<typeof serve>>
+  let dir: string
+  let ledgerPath: string
+  let guard: SpendGuard
+
+  /** Pays x402 to `payTo` on Solana devnet, at the local test server, up to 15p a day. */
+  const policy = (): SpendPolicy => ({
+    version: 1,
+    expiresAt: '2099-01-01T00:00:00Z',
+    actions: ['x402'],
+    chains: ['solana-devnet'],
+    destinations: [payTo],
+    perTransferCap: '0.10',
+    dailyCap: '0.15',
+    redemptionApprovalAbove: '0',
+    x402: {
+      services: [{ match: server.url, category: 'quotes' }],
+      categoryBudgets: { quotes: '0.15' },
+      paymentsPerMinute: 10,
+    },
+  })
+
+  beforeEach(async () => {
+    await fund(payer.address, 10n * FIVE_PENCE)
+    await fund(payTo, 0n)
+    fake = fakeFacilitator(NETWORK, { feePayer })
+    const app = express()
+    app.use(
+      tgbpPaymentMiddleware({
+        routes: { 'GET /quote': { pence: 5, payTo } },
+        token,
+        facilitator: fake.facilitator,
+      }),
+    )
+    app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
+    server = await serve(app)
+    dir = await mkdtemp(join(tmpdir(), 'tgbp-x402-solana-'))
+    ledgerPath = join(dir, 'policy.ledger.jsonl')
+    guard = createSpendGuard({ policy: policy(), ledgerPath, approver: async () => true })
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const REASON = { reason: 'a quote for the user' }
+
+  const pay = (maxPencePerRequest = 10) => {
+    const fetchPaid = createTgbpSolanaPaymentFetch({
+      rpc,
+      signer: payer,
+      maxPencePerRequest,
+      guard,
+    })
+    return (input: string, init?: RequestInit) => fetchPaid(input, init, REASON)
+  }
+
+  /** Valid terms for the devnet mint, for a test to spoil one field of. */
+  const terms = (accept: Record<string, unknown> = {}) => ({
+    x402Version: 2,
+    resource: { url: 'http://127.0.0.1/quote' },
+    accepts: [
+      {
+        scheme: 'exact',
+        network: NETWORK,
+        asset: mint,
+        amount: FIVE_PENCE.toString(),
+        payTo,
+        maxTimeoutSeconds: 300,
+        extra: { feePayer },
+        ...accept,
+      },
+    ],
+  })
+
+  it('pays 5p with one tGBP transferChecked, two compute-budget instructions and no memo, the facilitator paying the fee', async () => {
+    const { response, settlement, amount } = await pay()(`${server.url}/quote`)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ quote: 'paid' })
+    expect(settlement).toMatchObject({ success: true, network: NETWORK })
+    expect(amount).toBe(FIVE_PENCE)
+
+    const [payload] = fake.calls.settle
+    if (!payload) throw new Error('the facilitator settled nothing')
+    expect(payload.accepted).toMatchObject({ asset: mint, amount: '50000000', payTo })
+    const tx = decode((payload.payload as { transaction: string }).transaction)
+    expect(tx.feePayer).toBe(feePayer)
+    expect(tx.instructions.map((ix) => ix.program)).toEqual([
+      COMPUTE_BUDGET,
+      COMPUTE_BUDGET,
+      TOKEN_PROGRAM_ADDRESS,
+    ])
+    const [limit, price, transfer] = tx.instructions
+    expect(limit?.data[0]).toBe(2)
+    expect(price?.data[0]).toBe(3)
+    // transferChecked: discriminator 12, amount (u64 LE), decimals.
+    const data = transfer?.data ?? new Uint8Array()
+    expect(data[0]).toBe(12)
+    expect(new DataView(data.buffer, data.byteOffset).getBigUint64(1, true)).toBe(FIVE_PENCE)
+    expect(data[9]).toBe(9)
+    expect(transfer?.accounts).toEqual([
+      await ata(payer.address),
+      mint,
+      await ata(payTo),
+      payer.address,
+    ])
+
+    // The fee payer's slot waits for the facilitator; the payer's signature is valid.
+    expect(tx.signatures[feePayer]).toBeNull()
+    const signature = tx.signatures[payer.address]
+    if (!signature) throw new Error('the payer did not sign')
+    expect(await verifySignature(payer.keyPair.publicKey, signature, tx.messageBytes)).toBe(true)
+  })
+
+  it("builds a payment x402's own Solana facilitator verifies", async () => {
+    // The facilitator imports the payer's public key as non-extractable, which
+    // @solana/kit 8 refuses to verify with; marking it extractable changes nothing else.
+    const importKey = crypto.subtle.importKey.bind(crypto.subtle)
+    vi.spyOn(crypto.subtle, 'importKey').mockImplementation(((
+      format: 'raw',
+      data: BufferSource,
+      algorithm: string,
+      _extractable: boolean,
+      usages: KeyUsage[],
+    ) => importKey(format, data, algorithm, true, usages)) as typeof crypto.subtle.importKey)
+    await pay()(`${server.url}/quote`)
+    const [payload] = fake.calls.settle
+    if (!payload) throw new Error('the facilitator settled nothing')
+    let simulated: string | undefined
+    const facilitator = new ExactSvmFacilitator({
+      getAddresses: () => [feePayer],
+      signTransaction: async () => {
+        throw new Error('verify signs nothing')
+      },
+      simulateTransaction: async (transaction: string) => {
+        simulated = transaction
+      },
+      sendTransaction: async () => {
+        throw new Error('verify sends nothing')
+      },
+      confirmTransaction: async () => {
+        throw new Error('verify confirms nothing')
+      },
+    } as never)
+    const result = await facilitator.verify(payload, payload.accepted as PaymentRequirements)
+    expect(result).toMatchObject({ isValid: true, payer: payer.address })
+    expect(simulated).toBe((payload.payload as { transaction: string }).transaction)
+  })
+
+  it('records the payment in the ledger with the Solana chain and payee', async () => {
+    await pay()(`${server.url}/quote`)
+    const [entry] = (await readFile(ledgerPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l))
+    expect(entry).toMatchObject({
+      action: 'x402',
+      chain: 'solana-devnet',
+      destination: payTo,
+      amount: '0.05',
+      url: `${server.url}/quote`,
+    })
+  })
+
+  it('quotes a Solana route without signing or asking the guard', async () => {
+    const quote = await quoteTgbpPayment(`${server.url}/quote`, undefined, { token })
+    expect(quote).toEqual({
+      free: false,
+      url: `${server.url}/quote`,
+      amount: FIVE_PENCE,
+      payTo,
+      network: NETWORK,
+    })
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
+  it('throws PAYMENT_OVER_LIMIT and signs nothing when the price is above the limit', async () => {
+    await expect(pay(4)(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'PAYMENT_OVER_LIMIT',
+    })
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
+  it('throws ADDRESS_BANNED and signs nothing when the payer’s token account is frozen', async () => {
+    await fund(payer.address, 10n * FIVE_PENCE, AccountState.Frozen)
+    await expect(pay()(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'ADDRESS_BANNED',
+      details: { address: payer.address },
+    })
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
+  it('throws ADDRESS_BANNED when the payee’s token account is frozen', async () => {
+    await fund(payTo, 0n, AccountState.Frozen)
+    await expect(pay()(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'ADDRESS_BANNED',
+      details: { address: payTo },
+    })
+  })
+
+  it('throws INSUFFICIENT_BALANCE when the payer holds less than the price', async () => {
+    await fund(payer.address, FIVE_PENCE - 1n)
+    await expect(pay()(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'INSUFFICIENT_BALANCE',
+      details: { balance: FIVE_PENCE - 1n, needed: FIVE_PENCE },
+    })
+  })
+
+  it('throws PAYMENT_NOT_OFFERED and records nothing when the payee has no tGBP token account', async () => {
+    accounts.delete(await ata(payTo))
+    await expect(pay()(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'PAYMENT_NOT_OFFERED',
+      details: { payTo },
+    })
+    await expect(readFile(ledgerPath, 'utf8')).rejects.toThrow()
+  })
+
+  it.each([
+    ['asks for a memo', { extra: { feePayer, memo: 'order-1' } }],
+    ['names the payer as fee payer', { extra: { feePayer: '<payer>' } }],
+    ['names no fee payer', { extra: {} }],
+    ['asks for another mint', { asset: TOKEN_PROGRAM_ADDRESS }],
+    ['names the mint as payee', { payTo: mint }],
+    ['names an EVM payee', { payTo: '0x1111111111111111111111111111111111111111' }],
+    ['asks for a window over 600 seconds', { maxTimeoutSeconds: 601 }],
+    ['is on another network', { network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' }],
+  ])('throws PAYMENT_NOT_OFFERED and signs nothing for an offer that %s', async (_name, spoil) => {
+    const spoilt = JSON.parse(JSON.stringify(spoil).replace('<payer>', payer.address))
+    const terms402 = await serveTerms(terms(spoilt))
+    const x402 = policy().x402
+    if (!x402) throw new Error('the policy lists no x402 services')
+    try {
+      const fetchPaid = createTgbpSolanaPaymentFetch({
+        rpc,
+        signer: payer,
+        maxPencePerRequest: 10,
+        guard: createSpendGuard({
+          policy: {
+            ...policy(),
+            x402: { ...x402, services: [{ match: terms402.url, category: 'quotes' }] },
+          },
+          ledgerPath,
+          approver: async () => true,
+        }),
+      })
+      await expect(fetchPaid(`${terms402.url}/quote`, undefined, REASON)).rejects.toMatchObject({
+        code: 'PAYMENT_NOT_OFFERED',
+      })
+      await expect(readFile(ledgerPath, 'utf8')).rejects.toThrow()
+    } finally {
+      await terms402.close()
+    }
+  })
+
+  it('throws PAYMENT_REFUSED with the last valid block height when settlement fails', async () => {
+    fake.failSettleWith('transaction_failed')
+    const error = await pay()(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_REFUSED',
+      details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT, payer: payer.address, payTo },
+    })
+  })
+
+  it('throws PAYMENT_UNCONFIRMED until the blockhash expires when the paid request fails', async () => {
+    let calls = 0
+    const fetchPaid = createTgbpSolanaPaymentFetch({
+      rpc,
+      signer: payer,
+      maxPencePerRequest: 10,
+      guard,
+      fetch: async (request) => {
+        calls += 1
+        if (calls === 2) throw new TypeError('socket hang up')
+        return fetch(request)
+      },
+    })
+    const error = await fetchPaid(`${server.url}/quote`, undefined, REASON).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      message: expect.stringContaining(`after block height ${LAST_VALID_BLOCK_HEIGHT}`),
+      details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
+    })
+  })
+
+  it('refuses to build a payment fetch without a Solana signer or a spend guard', () => {
+    expect(() =>
+      createTgbpSolanaPaymentFetch({ rpc, signer: {} as never, maxPencePerRequest: 10, guard }),
+    ).toThrow('Solana `signer`')
+    expect(() =>
+      createTgbpSolanaPaymentFetch({
+        rpc,
+        signer: payer,
+        maxPencePerRequest: 10,
+        guard: {} as never,
+      }),
+    ).toThrow('spend guard')
+  })
+})

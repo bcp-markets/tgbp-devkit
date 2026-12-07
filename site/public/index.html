@@ -133,14 +133,16 @@
       <a href="https://x402.org">x402</a> lets an HTTP API charge per request, so an agent can pay
       for a call without an account or an API key. <code>@bcptechnologies/tgbp-kit/x402/server</code> prices an
       Express route in pence of tGBP, and <code>@bcptechnologies/tgbp-kit/x402/client</code> pays it. Both run on
-      Base Sepolia with test tGBP. The payer needs test tGBP but no ETH, because the facilitator
-      pays the gas. The <a href="/quickstart#fund">test tGBP faucet</a> sends 10 test tGBP a day.
+      Base Sepolia and Solana devnet with test tGBP. The payer needs test tGBP but no ETH or SOL,
+      because the facilitator pays the network fee. On Solana the payment is one tGBP transfer
+      with no memo, so a wallet policy can check its amount and payee. The
+      <a href="/quickstart#fund">test tGBP faucet</a> sends 10 test tGBP a day on Base Sepolia.
     </p>
     <p>
-      The <a href="https://github.com/bcp-markets/tgbp-devkit#x402-payments-base-sepolia">README</a>
+      The <a href="https://github.com/bcp-markets/tgbp-devkit#x402-payments">README</a>
       covers both sides. The
       <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-demo">x402 demo</a>
-      runs the whole flow: an agent pays the
+      runs the whole flow on either chain: an agent pays the
       <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-seller">example seller</a>
       5p for an API call.
     </p>

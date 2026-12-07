@@ -50,7 +50,9 @@ function permit2Of(payment: PaymentPayload): Permit2Fields | undefined {
 /**
  * The payment's identity. An exact-scheme Permit2 payment is its payer and
  * Permit2 nonce on its network: the pair Permit2 itself refuses to spend
- * twice. Any other payload is identified by a hash of what was signed.
+ * twice. A Solana payment is a hash of its transaction message, which fixes
+ * the transaction's id once the fee payer signs, so the chain lands it at most
+ * once. Any other payload is identified by a hash of what was signed.
  */
 export function paymentKey(payment: PaymentPayload): string {
   const auth = permit2Of(payment)
@@ -63,8 +65,35 @@ export function paymentKey(payment: PaymentPayload): string {
     }
     return `permit2:${payment.accepted.network}:${auth.from.toLowerCase()}:${nonce}`
   }
+  const message = solanaMessageOf(payment)
+  if (message !== undefined) {
+    return `svm:${payment.accepted.network}:${createHash('sha256').update(message).digest('hex')}`
+  }
   const signed = JSON.stringify(payment.payload ?? null)
   return `payload:${createHash('sha256').update(signed).digest('hex')}`
+}
+
+/**
+ * The message bytes of a Solana payment's transaction: what every signature
+ * covers. Signatures and base64 spelling vary without changing the payment,
+ * so the key leaves them out. Undefined when the payload holds no transaction.
+ */
+function solanaMessageOf(payment: PaymentPayload): Buffer | undefined {
+  if (!payment.accepted?.network?.startsWith('solana:')) return undefined
+  const transaction = (payment.payload as { transaction?: unknown } | undefined)?.transaction
+  if (typeof transaction !== 'string') return undefined
+  const bytes = Buffer.from(transaction, 'base64')
+  // The signature count is a compact-u16: 7 bits per byte, low bits first.
+  let count = 0
+  let offset = 0
+  for (let shift = 0; offset < Math.min(bytes.length, 3); shift += 7) {
+    const byte = bytes[offset++] as number
+    count |= (byte & 0x7f) << shift
+    if ((byte & 0x80) === 0) break
+  }
+  const start = offset + count * 64
+  // A transaction too short to hold a message is refused by the facilitator; key it whole.
+  return start < bytes.length ? bytes.subarray(start) : bytes
 }
 
 function expiryOf(payment: PaymentPayload, now: number): number {

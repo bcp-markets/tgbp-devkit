@@ -6,7 +6,8 @@ import { paymentMiddlewareFromHTTPServer } from '@x402/express'
 import { declareEip2612GasSponsoringExtension } from '@x402/extensions'
 import { getAddress, isAddress, zeroAddress } from 'viem'
 
-import type { EvmTokenDeployment } from '../registry/index.js'
+import type { TokenDeployment } from '../registry/index.js'
+import { isSolanaAddress } from './address.js'
 import { settleOnce, TgbpHTTPResourceServer } from './settlement.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
@@ -16,6 +17,12 @@ import {
   X402_ORG_FACILITATOR_URL,
   x402Network,
 } from './token.js'
+
+// `@x402/svm` and `@solana/kit` are optional peers that only a Solana seller installs.
+const svm = await import('@x402/svm/exact/server').catch((cause: unknown) => {
+  if (isMissingPackage(cause)) return undefined
+  throw cause
+})
 
 export {
   PAYMENT_ALREADY_SETTLED,
@@ -27,20 +34,28 @@ export {
   penceToBaseUnits,
   TGBP_BASE_SEPOLIA,
   TGBP_EIP712_DOMAIN,
+  TGBP_SOLANA_DEVNET,
   X402_ORG_FACILITATOR_URL,
   x402Network,
 } from './token.js'
 
 /**
- * An x402 price for `pence` of tGBP, as an explicit token amount. tGBP has
- * EIP-2612 `permit` but not EIP-3009, so the price selects the exact
- * scheme's Permit2 transfer method, and carries the EIP-712 domain the payer
- * signs the permit under.
+ * An x402 price for `pence` of tGBP, as an explicit token amount.
+ *
+ * On an EVM chain, tGBP has EIP-2612 `permit` but not EIP-3009, so the price
+ * selects the exact scheme's Permit2 transfer method, and carries the EIP-712
+ * domain the payer signs the permit under. On Solana the asset is the tGBP
+ * SPL mint, and the facilitator adds its fee payer to the terms.
  */
-export function tgbpPrice(pence: number | bigint, token = TGBP_BASE_SEPOLIA): AssetAmount {
+export function tgbpPrice(
+  pence: number | bigint,
+  token: TokenDeployment = TGBP_BASE_SEPOLIA,
+): AssetAmount {
+  const amount = penceToBaseUnits(pence, token).toString()
+  if (token.family === 'solana') return { asset: token.address, amount, extra: {} }
   return {
     asset: token.address,
-    amount: penceToBaseUnits(pence, token).toString(),
+    amount,
     extra: { ...TGBP_EIP712_DOMAIN, assetTransferMethod: 'permit2' },
   }
 }
@@ -48,7 +63,7 @@ export function tgbpPrice(pence: number | bigint, token = TGBP_BASE_SEPOLIA): As
 export interface TgbpRoutePrice {
   /** Whole pence of tGBP per request. */
   pence: number | bigint
-  /** The address that receives the payment. */
+  /** The wallet that receives the payment: an EVM address, or a Solana wallet address (not a token account). */
   payTo: string
   description?: string
   mimeType?: string
@@ -59,8 +74,11 @@ export interface TgbpRoutePrice {
 export interface TgbpPaymentMiddlewareOptions {
   /** Paid routes, keyed like `'GET /quote'`. */
   routes: Record<string, TgbpRoutePrice>
-  /** Defaults to tGBP on Base Sepolia. */
-  token?: EvmTokenDeployment
+  /**
+   * Defaults to tGBP on Base Sepolia. `TGBP_SOLANA_DEVNET` charges on Solana
+   * devnet, and needs the `@x402/svm` and `@solana/kit` packages.
+   */
+  token?: TokenDeployment
   /**
    * Verifies and settles payments. Defaults to the x402.org facilitator,
    * which serves testnets only, so a mainnet token needs one passed here.
@@ -77,9 +95,11 @@ export interface TgbpPaymentMiddlewareOptions {
 /**
  * Express middleware that answers a paid route with HTTP 402 until the
  * request carries a tGBP payment, then has the facilitator verify and settle
- * it. The route also offers the `eip2612GasSponsoring` extension: the payer
- * signs an EIP-2612 permit for Permit2, and a facilitator that supports the
- * extension submits it with the payment, so the payer needs no ETH.
+ * it. On an EVM chain the route also offers the `eip2612GasSponsoring`
+ * extension: the payer signs an EIP-2612 permit for Permit2, and a facilitator
+ * that supports the extension submits it with the payment, so the payer needs
+ * no ETH. On Solana the facilitator's fee payer pays the transaction fee, so
+ * the payer needs no SOL; the payee must already hold a tGBP token account.
  *
  * The facilitator settles after the route handler succeeds, and the
  * handler's response goes out only once settlement confirms. A handler that
@@ -101,14 +121,17 @@ export function tgbpPaymentMiddleware({
   if (facilitator === undefined && token.network !== 'testnet') {
     throw new TypeError(`tGBP on ${token.chain} is a mainnet token; pass a mainnet facilitator`)
   }
+  if (token.family === 'solana' && svm === undefined) {
+    throw new Error(
+      `x402 on ${token.chain} needs the @x402/svm and @solana/kit packages; install them`,
+    )
+  }
   const network = x402Network(token)
   const config: Record<string, RouteConfig> = {}
   for (const [route, { pence, payTo, description, mimeType, maxTimeoutSeconds }] of Object.entries(
     routes,
   )) {
-    if (!isAddress(payTo) || getAddress(payTo) === zeroAddress) {
-      throw new TypeError(`${route}: payTo "${payTo}" is not a usable EVM address`)
-    }
+    const recipient = payee(route, payTo, token)
     const window = maxTimeoutSeconds ?? 300
     if (!Number.isInteger(window) || window <= 0 || window > MAX_PAYMENT_WINDOW_SECONDS) {
       throw new RangeError(
@@ -119,22 +142,52 @@ export function tgbpPaymentMiddleware({
       accepts: {
         scheme: 'exact',
         network,
-        payTo: getAddress(payTo),
+        payTo: recipient,
         price: tgbpPrice(pence, token),
         maxTimeoutSeconds: window,
       },
       ...(description === undefined ? {} : { description }),
       ...(mimeType === undefined ? {} : { mimeType }),
-      extensions: declareEip2612GasSponsoringExtension(),
+      ...(token.family === 'evm' ? { extensions: declareEip2612GasSponsoringExtension() } : {}),
     }
   }
   const server = new x402ResourceServer(
     settleOnce(facilitator ?? new HTTPFacilitatorClient({ url: X402_ORG_FACILITATOR_URL })),
-  ).register(network, new ExactEvmScheme())
+  ).register(
+    network,
+    token.family === 'evm' || svm === undefined ? new ExactEvmScheme() : new svm.ExactSvmScheme(),
+  )
   return paymentMiddlewareFromHTTPServer(
     new TgbpHTTPResourceServer(server, config),
     undefined,
     undefined,
     syncFacilitatorOnStart,
+  )
+}
+
+/** The route's payee, checked for the token's chain. */
+function payee(route: string, payTo: string, token: TokenDeployment): string {
+  if (token.family === 'evm') {
+    if (!isAddress(payTo) || getAddress(payTo) === zeroAddress) {
+      throw new TypeError(`${route}: payTo "${payTo}" is not a usable EVM address`)
+    }
+    return getAddress(payTo)
+  }
+  if (!isSolanaAddress(payTo)) {
+    throw new TypeError(`${route}: payTo "${payTo}" is not a Solana address`)
+  }
+  if (payTo === token.address) {
+    throw new TypeError(`${route}: payTo is the tGBP mint; pass the payee's wallet address`)
+  }
+  return payTo
+}
+
+/** True when `cause` is a failed import of `@x402/svm` or `@solana/kit`, which a seller may leave out. */
+function isMissingPackage(cause: unknown): boolean {
+  return (
+    (cause as { code?: unknown }).code === 'ERR_MODULE_NOT_FOUND' &&
+    /Cannot find package '(@x402\/svm|@solana\/)/.test(
+      String((cause as { message?: unknown }).message),
+    )
   )
 }

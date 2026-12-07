@@ -6,8 +6,11 @@ import type express from 'express'
 
 export const SETTLE_HASH = `0x${'ab'.repeat(32)}` as const
 
-/** Records what the middleware sends it; answers verify and settle as told. */
-export function fakeFacilitator(network: string) {
+/**
+ * Records what the middleware sends it; answers verify and settle as told.
+ * `extra` is what its supported kind carries, such as a Solana `feePayer`.
+ */
+export function fakeFacilitator(network: string, extra?: Record<string, unknown>) {
   const calls: { verify: PaymentPayload[]; settle: PaymentPayload[] } = { verify: [], settle: [] }
   let refuse: string | undefined
   let failSettle: string | undefined
@@ -17,7 +20,14 @@ export function fakeFacilitator(network: string) {
   let throwOnSettle: Error | undefined
   const facilitator: FacilitatorClient = {
     getSupported: async () => ({
-      kinds: [{ x402Version: 2, scheme: 'exact', network: network as `${string}:${string}` }],
+      kinds: [
+        {
+          x402Version: 2,
+          scheme: 'exact',
+          network: network as `${string}:${string}`,
+          ...(extra === undefined ? {} : { extra }),
+        },
+      ],
       extensions: ['eip2612GasSponsoring'],
       signers: {},
     }),

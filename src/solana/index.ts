@@ -26,7 +26,6 @@ import {
 } from '@solana/kit'
 import {
   AccountState,
-  findAssociatedTokenPda,
   getCreateAssociatedTokenIdempotentInstruction,
   getTokenDecoder,
   getTransferCheckedInstruction,
@@ -42,6 +41,12 @@ import {
   type SolanaChainKey,
   type SolanaTokenDeployment,
 } from '../registry/index.js'
+import {
+  associatedTokenAccount,
+  bannedError,
+  insufficientError,
+  readTokenAccount,
+} from './accounts.js'
 
 export type { SolanaTokenDeployment } from '../registry/index.js'
 
@@ -380,57 +385,6 @@ function toSolanaAddress(value: string, token: SolanaTokenDeployment): Address {
   return value
 }
 
-async function associatedTokenAccount(
-  token: SolanaTokenDeployment,
-  owner: Address,
-): Promise<Address> {
-  const [pda] = await findAssociatedTokenPda({
-    owner,
-    mint: token.address as Address,
-    tokenProgram: TOKEN_PROGRAM_ADDRESS,
-  })
-  return pda
-}
-
-async function readTokenAccount(rpc: Rpc<SolanaRpcApi>, address: Address, commitment: Commitment) {
-  const { context, value } = await rpc
-    .getAccountInfo(address, { commitment, encoding: 'base64' })
-    .send()
-  const account = value ? getTokenDecoder().decode(getBase64Encoder().encode(value.data[0])) : null
-  return { slot: context.slot, account }
-}
-
 function decodeTokenAmount(base64: string): bigint {
   return getTokenDecoder().decode(getBase64Encoder().encode(base64)).amount
-}
-
-function bannedError(
-  token: SolanaTokenDeployment,
-  address?: Address,
-  cause?: unknown,
-  extra: Record<string, unknown> = {},
-) {
-  const who = address ? `${address}'s tGBP account is` : 'A tGBP account in this transfer is'
-  return new TgbpKitError('ADDRESS_BANNED', `${who} frozen on ${token.chain}`, {
-    cause,
-    details: { chain: token.chain, ...(address ? { address } : {}), ...extra },
-  })
-}
-
-function insufficientError(
-  token: SolanaTokenDeployment,
-  address: Address | undefined,
-  balance: bigint | undefined,
-  needed: bigint | undefined,
-  cause?: unknown,
-  extra: Record<string, unknown> = {},
-) {
-  const known = balance !== undefined && needed !== undefined
-  return new TgbpKitError(
-    'INSUFFICIENT_BALANCE',
-    known
-      ? `Insufficient tGBP on ${token.chain}: balance ${balance}, needed ${needed}`
-      : `Insufficient tGBP on ${token.chain}`,
-    { cause, details: { chain: token.chain, address, balance, needed, ...extra } },
-  )
 }

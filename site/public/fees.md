@@ -15,7 +15,7 @@ Each on-chain transaction pays the network a fee, in the chain's own token. On E
 
 ## x402 payments
 
-An x402 payment on Base Sepolia costs the payer the price the server asks and no gas. The payer signs the payment, and the x402.org facilitator settles it and pays the gas.
+An x402 payment on Base Sepolia or Solana devnet costs the payer the price the server asks and no network fee. The payer signs the payment, and the x402.org facilitator settles it and pays the fee.
 
 ## Minting and redemption
 

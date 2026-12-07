@@ -35,9 +35,9 @@ The policy runs inside the server's process. Give the agent the MCP server, neve
 
 ## x402 payments
 
-[x402](https://x402.org) lets an HTTP API charge per request, so an agent can pay for a call without an account or an API key. `@bcptechnologies/tgbp-kit/x402/server` prices an Express route in pence of tGBP, and `@bcptechnologies/tgbp-kit/x402/client` pays it. Both run on Base Sepolia with test tGBP. The payer needs test tGBP but no ETH, because the facilitator pays the gas. The [test tGBP faucet](https://dev.tokenisedgbp.com/quickstart.md) sends 10 test tGBP a day.
+[x402](https://x402.org) lets an HTTP API charge per request, so an agent can pay for a call without an account or an API key. `@bcptechnologies/tgbp-kit/x402/server` prices an Express route in pence of tGBP, and `@bcptechnologies/tgbp-kit/x402/client` pays it. Both run on Base Sepolia and Solana devnet with test tGBP. The payer needs test tGBP but no ETH or SOL, because the facilitator pays the network fee. On Solana the payment is one tGBP transfer with no memo, so a wallet policy can check its amount and payee. The [test tGBP faucet](https://dev.tokenisedgbp.com/quickstart.md) sends 10 test tGBP a day on Base Sepolia.
 
-The [README](https://github.com/bcp-markets/tgbp-devkit#x402-payments-base-sepolia) covers both sides. The [x402 demo](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-demo) runs the whole flow: an agent pays the [example seller](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-seller) 5p for an API call.
+The [README](https://github.com/bcp-markets/tgbp-devkit#x402-payments) covers both sides. The [x402 demo](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-demo) runs the whole flow on either chain: an agent pays the [example seller](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-seller) 5p for an API call.
 
 ### MPP payments
 

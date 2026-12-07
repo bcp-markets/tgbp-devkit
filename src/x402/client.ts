@@ -1,3 +1,4 @@
+import type { Rpc, Address as SolanaAddress, SolanaRpcApi, TransactionSigner } from '@solana/kit'
 import { x402Client, x402HTTPClient } from '@x402/core/client'
 import type {
   PaymentPayload,
@@ -31,15 +32,18 @@ import { readCapped } from '../body.js'
 import { isTgbpKitError, TgbpKitError } from '../errors.js'
 import { tgbpAbi } from '../evm/abi.js'
 import { assertCanTransfer } from '../evm/checks.js'
-import type { EvmTokenDeployment } from '../registry/index.js'
+import type {
+  EvmTokenDeployment,
+  SolanaTokenDeployment,
+  TokenDeployment,
+} from '../registry/index.js'
+import { isSolanaAddress } from './address.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
-  PAYMENT_ALREADY_SETTLED,
   penceToBaseUnits,
-  SETTLEMENT_PENDING,
-  SETTLEMENT_RETRY_AFTER_SECONDS,
   TGBP_BASE_SEPOLIA,
   TGBP_EIP712_DOMAIN,
+  TGBP_SOLANA_DEVNET,
   x402Network,
 } from './token.js'
 
@@ -47,6 +51,7 @@ export {
   MAX_PAYMENT_WINDOW_SECONDS,
   penceToBaseUnits,
   TGBP_BASE_SEPOLIA,
+  TGBP_SOLANA_DEVNET,
   x402Network,
 } from './token.js'
 
@@ -84,19 +89,19 @@ export interface TgbpPaymentContext {
   maxPence?: number | bigint
 }
 
-export interface TgbpPaidResponse {
+export interface TgbpPaidResponse<Payee extends string = Address> {
   response: Response
   /**
    * The settlement the server reported, when the client paid. `transaction`
-   * is the on-chain transaction hash. The facilitator reported it: read the
-   * receipt before treating the payment as final. Undefined when the route
-   * was free.
+   * is the on-chain transaction hash, or the signature on Solana. The
+   * facilitator reported it: read the receipt before treating the payment as
+   * final. Undefined when the route was free.
    */
   settlement?: SettleResponse
   /** The price paid, in tGBP base units. Undefined when the route was free. */
   amount?: bigint
   /** Who was paid. Undefined when the route was free. */
-  payTo?: Address
+  payTo?: Payee
   /** The payment's signed receipt, when the fetch has a receipt ledger and the client paid. */
   receipt?: TgbpPaymentReceipt
 }
@@ -112,6 +117,13 @@ export interface TgbpPaymentReceipt {
   /** Why the outcome could not be recorded. The payment still settled. */
   outcomeError?: string
 }
+
+/** A payment `fetch`: the request, its init, and why the agent pays. */
+export type TgbpPaymentFetch<Payee extends string = Address> = (
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  payment: TgbpPaymentContext,
+) => Promise<TgbpPaidResponse<Payee>>
 
 /**
  * Returns a `fetch` that pays x402 routes in tGBP. On a 402 it picks the
@@ -142,23 +154,8 @@ export interface TgbpPaymentReceipt {
  * A cancel before the paid request is sent throws the signal's reason, and
  * nothing leaves the process. The guard gets the signal too: a cancel while it
  * waits for the owner's approval stops the wait, records nothing, and frees
- * the queue below for the next call.
- *
- * A server whose settlement is still pending answers 503 with `Retry-After`
- * and `settlement_pending`. The client waits as told and resends the same
- * signed payment, never a new one, until the payment settles or reaches its
- * deadline. The last resend goes out at the deadline. A payment still pending
- * then throws `PAYMENT_UNCONFIRMED` with `details.transaction`, the hash the
- * server reported: check it on chain before paying again. Later calls on the
- * same function wait while it retries. A server that answers 402
- * `payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the server
- * reports that the payment went through, but this call got no response for
- * it. Check the payer's balance, and do not pay for it again while it shows
- * the payment. A 402 for a payment that was pending, or that names its
- * transaction, throws `PAYMENT_UNCONFIRMED`, not `PAYMENT_REFUSED`.
- *
- * Once the paid request is sent, any outcome other than a reported settlement
- * throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`, a cancel included.
+ * the queue below for the next call. Once it is sent, any outcome other than a
+ * reported settlement throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`.
  * Neither proves the payment did not happen: the signature stays valid until
  * `details.deadline`. Retrying before then may pay twice, so check the payer's
  * balance or wait for the deadline first.
@@ -174,22 +171,13 @@ export function createTgbpPaymentFetch({
   guard,
   receipts,
   fetch: fetchFn = globalThis.fetch,
-}: TgbpPaymentFetchOptions): (
-  input: string | URL | Request,
-  init: RequestInit | undefined,
-  payment: TgbpPaymentContext,
-) => Promise<TgbpPaidResponse> {
+}: TgbpPaymentFetchOptions): TgbpPaymentFetch {
   const account = walletClient.account
   if (!account) throw new Error('walletClient has no account; create it with `account`')
-  // The first request reads the policy's x402 services, so a guard without a policy fails here.
-  if (typeof guard?.authorize !== 'function' || !guard.policy) {
-    throw new Error('Pass a spend guard: `guard: createSpendGuard({ policy, ledgerPath })`')
-  }
+  assertGuard(guard)
   const payer = account.address
   const network = x402Network(token)
   const limit = penceToBaseUnits(maxPencePerRequest, token)
-  // The policy cannot change under a guard, so its hash is taken once.
-  const policyHash = receipts ? spendPolicyHash(guard.policy) : ''
 
   const signer: ClientEvmSigner = {
     address: account.address,
@@ -198,18 +186,252 @@ export function createTgbpPaymentFetch({
     // readContract the x402 client silently skips the permit.
     readContract: (args) => publicClient.readContract(args as never),
   }
-  // The explicit limit check below runs first and throws a TgbpKitError; the
-  // library's own cap is a second guard on the same limit.
+  // The explicit limit check in the payment flow runs first and throws a
+  // TgbpKitError; the library's own cap is a second guard on the same limit.
   const client = new x402Client().register(network, new ExactEvmScheme(signer)).setSpendControls({
     allowedAssets: [{ network, asset: token.address, maxAmountPerPayment: limit.toString() }],
   })
   const http = new x402HTTPClient(client)
 
+  return paymentFetch<Address>(
+    {
+      token,
+      network,
+      payer,
+      limit,
+      http,
+      pickOffer: (paymentRequired, url) => pickEvmOffer(paymentRequired, token, network, url),
+      payee: (offer) => getAddress(offer.payTo),
+      async check(paymentRequired, payTo, amount, url) {
+        await assertCanTransfer(publicClient, token, payer, payTo, amount)
+        if (paymentRequired.extensions?.eip2612GasSponsoring === undefined) {
+          // Without the extension no permit is signed, so Permit2 must already hold an allowance.
+          const allowance = await publicClient.readContract({
+            address: token.address,
+            abi: tgbpAbi,
+            functionName: 'allowance',
+            args: [payer, PERMIT2_ADDRESS],
+          })
+          if (allowance < amount) {
+            throw new TgbpKitError(
+              'PAYMENT_NOT_OFFERED',
+              `${url} offers no gas sponsoring, and the payer has not approved Permit2 for tGBP`,
+              { details: { url, allowance, amount } },
+            )
+          }
+        }
+      },
+      sign: async (paymentRequired, offer) => {
+        const payload = await http.createPaymentPayload({ ...paymentRequired, accepts: [offer] })
+        // The window is the most the signature can live, so it bounds an unreadable deadline.
+        const deadline =
+          signedDeadline(payload) ?? Math.floor(Date.now() / 1000) + offer.maxTimeoutSeconds
+        return { payload, expiry: { deadline }, until: 'its deadline' }
+      },
+      isPayer: (reported) => isAddress(reported) && getAddress(reported) === payer,
+    },
+    guard,
+    receipts,
+    fetchFn,
+  )
+}
+
+export interface TgbpSolanaPaymentFetchOptions {
+  /** Reads the payer's and the payee's tGBP token accounts and the latest blockhash. */
+  rpc: Rpc<SolanaRpcApi>
+  /** Signs the tGBP transfer. It pays no fee: the facilitator does. */
+  signer: TransactionSigner
+  /** The most the client pays for one request, in whole pence. */
+  maxPencePerRequest: number | bigint
+  /**
+   * The spend guard every payment must pass before it is signed. Its policy
+   * must allow the `x402` action, the token's chain and the payee, and its
+   * daily cap counts x402 payments with every other action it guards.
+   */
+  guard: SpendGuard
+  /**
+   * Where to write a signed receipt for every payment the guard decides, and
+   * the outcome of each one it allows. Without it, no receipts are written.
+   */
+  receipts?: ReceiptLedger
+  /** Defaults to tGBP on Solana devnet. */
+  token?: SolanaTokenDeployment
+  /** Defaults to the global `fetch`. */
+  fetch?: typeof fetch
+}
+
+/**
+ * Returns a `fetch` that pays x402 routes in tGBP on Solana, by the same rules
+ * as `createTgbpPaymentFetch`: the same redirect checks, limits, spend guard,
+ * ledger entry, cancel handling and errors.
+ *
+ * On a 402 it picks the server's tGBP offer for the SPL mint and signs a
+ * transaction of exactly three instructions: a compute unit limit, a compute
+ * unit price, and one tGBP `transferChecked` to the payee's token account.
+ * There is no Memo, so a wallet policy that reads a single SPL transfer can
+ * check its amount and payee. The facilitator named in the offer's
+ * `extra.feePayer` pays the fee, so the payer needs test tGBP but no SOL. An
+ * offer that asks for a memo, or names the payer as fee payer, is refused.
+ *
+ * Before signing it reads both token accounts, and throws `ADDRESS_BANNED`
+ * when either is frozen, `INSUFFICIENT_BALANCE` when the payer holds too
+ * little, and `PAYMENT_NOT_OFFERED` when the payee has no tGBP token account,
+ * since the facilitator does not create one.
+ *
+ * A signed transaction can land until its blockhash expires, about a minute
+ * after signing: `details.lastValidBlockHeight` is the last block height it
+ * can land in. Check the payer's balance or wait past that height before
+ * retrying a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
+ *
+ * It needs the `@solana/kit` and `@solana-program/token` packages, and loads
+ * them on the first payment.
+ */
+export function createTgbpSolanaPaymentFetch({
+  rpc,
+  signer,
+  maxPencePerRequest,
+  token = TGBP_SOLANA_DEVNET,
+  guard,
+  receipts,
+  fetch: fetchFn = globalThis.fetch,
+}: TgbpSolanaPaymentFetchOptions): TgbpPaymentFetch<string> {
+  if (!isSolanaAddress(signer?.address)) {
+    throw new Error('Pass a Solana `signer`: a TransactionSigner from @solana/kit')
+  }
+  assertGuard(guard)
+  const payer = signer.address
+  const network = x402Network(token)
+  const limit = penceToBaseUnits(maxPencePerRequest, token)
+  let solana: Promise<{ scheme: SolanaScheme; module: typeof import('./solana.js') }> | undefined
+  const load = () => {
+    solana ??= loadSolana().then((module) => ({
+      module,
+      scheme: module.exactSolanaScheme(rpc, signer, token),
+    }))
+    return solana
+  }
+  let signing: x402HTTPClient | undefined
+
+  return paymentFetch<string>(
+    {
+      token,
+      network,
+      payer,
+      limit,
+      http: new x402HTTPClient(new x402Client()),
+      pickOffer: (paymentRequired, url) =>
+        pickSolanaOffer(paymentRequired, token, network, payer, url),
+      payee: (offer) => offer.payTo,
+      async check(_paymentRequired, payTo, amount) {
+        const { module } = await load()
+        await module.assertCanPay(rpc, token, payer, payTo as SolanaAddress, amount)
+      },
+      async sign(paymentRequired, offer) {
+        const { scheme } = await load()
+        // The library's own cap is a second guard on the limit the payment flow checks first.
+        signing ??= new x402HTTPClient(
+          new x402Client().register(network, scheme).setSpendControls({
+            allowedAssets: [
+              { network, asset: token.address, maxAmountPerPayment: limit.toString() },
+            ],
+          }),
+        )
+        const payload = await signing.createPaymentPayload({ ...paymentRequired, accepts: [offer] })
+        const signed = scheme.signed()
+        if (signed === undefined || signed.transaction !== payload.payload.transaction) {
+          throw new Error('the Solana payment was not built by the kit')
+        }
+        const height = signed.lastValidBlockHeight
+        return {
+          payload,
+          expiry: { lastValidBlockHeight: height },
+          until: `its blockhash expires after block height ${height}`,
+        }
+      },
+      isPayer: (reported) => reported === payer,
+    },
+    guard,
+    receipts,
+    fetchFn,
+  )
+}
+
+type SolanaScheme = ReturnType<typeof import('./solana.js')['exactSolanaScheme']>
+
+/** `@solana/kit` and `@solana-program/token` are optional peers, so the Solana side loads on first use. */
+async function loadSolana(): Promise<typeof import('./solana.js')> {
+  try {
+    return await import('./solana.js')
+  } catch (cause) {
+    const missing =
+      (cause as { code?: unknown }).code === 'ERR_MODULE_NOT_FOUND' &&
+      /Cannot find package '@solana(-program)?\//.test(
+        String((cause as { message?: unknown }).message),
+      )
+    if (!missing) throw cause
+    throw new Error(
+      'x402 payments on Solana need @solana/kit and @solana-program/token; install them',
+      {
+        cause,
+      },
+    )
+  }
+}
+
+function assertGuard(guard: SpendGuard): void {
+  // The first request reads the policy's x402 services, so a guard without a policy fails here.
+  if (typeof guard?.authorize !== 'function' || !guard.policy) {
+    throw new Error('Pass a spend guard: `guard: createSpendGuard({ policy, ledgerPath })`')
+  }
+}
+
+/** What differs between paying on an EVM chain and on Solana. */
+interface PaymentRail<Payee extends string> {
+  token: TokenDeployment
+  network: string
+  payer: string
+  /** The most one payment may cost, in base units. */
+  limit: bigint
+  /** Reads the server's terms. */
+  http: x402HTTPClient
+  /** The server's tGBP offer the client accepts, or `PAYMENT_NOT_OFFERED`. */
+  pickOffer: (paymentRequired: PaymentRequired, url: string) => PaymentRequirements
+  payee: (offer: PaymentRequirements) => Payee
+  /** On-chain checks before the guard is asked; throws a `TgbpKitError` to refuse. */
+  check: (
+    paymentRequired: PaymentRequired,
+    payTo: Payee,
+    amount: bigint,
+    url: string,
+  ) => Promise<void>
+  /**
+   * Signs the payment. `expiry` goes into the details of a refused or
+   * unconfirmed payment, and `until` says in words how long it can still land.
+   */
+  sign: (
+    paymentRequired: PaymentRequired,
+    offer: PaymentRequirements,
+  ) => Promise<{ payload: PaymentPayload; expiry: Record<string, unknown>; until: string }>
+  /** True when a settlement's reported payer is this client's payer. */
+  isPayer: (reported: string) => boolean
+}
+
+/** The payment flow both chains share, as a `fetch` that makes one payment at a time. */
+function paymentFetch<Payee extends string>(
+  rail: PaymentRail<Payee>,
+  guard: SpendGuard,
+  receipts: ReceiptLedger | undefined,
+  fetchFn: typeof fetch,
+): TgbpPaymentFetch<Payee> {
+  const { token, network, payer, limit, http } = rail
+  // The policy cannot change under a guard, so its hash is taken once.
+  const policyHash = receipts ? spendPolicyHash(guard.policy) : ''
+
   async function pay(
     input: string | URL | Request,
     init: RequestInit | undefined,
     payment: TgbpPaymentContext,
-  ): Promise<TgbpPaidResponse> {
+  ): Promise<TgbpPaidResponse<Payee>> {
     // Before any request, so a forgotten reason never costs a round trip.
     if (typeof payment?.reason !== 'string' || payment.reason.trim() === '') {
       throw new RangeError('Pass { reason } as the third argument; the spend ledger records it')
@@ -227,8 +449,7 @@ export function createTgbpPaymentFetch({
       request.url,
       first.url,
       http,
-      token,
-      network,
+      rail.pickOffer,
     )
     const amount = BigInt(offer.amount)
     if (amount > callLimit) {
@@ -238,24 +459,8 @@ export function createTgbpPaymentFetch({
         { details: { url, amount, limit: callLimit } },
       )
     }
-    const payTo = getAddress(offer.payTo)
-    await assertCanTransfer(publicClient, token, payer, payTo, amount)
-    if (paymentRequired.extensions?.eip2612GasSponsoring === undefined) {
-      // Without the extension no permit is signed, so Permit2 must already hold an allowance.
-      const allowance = await publicClient.readContract({
-        address: token.address,
-        abi: tgbpAbi,
-        functionName: 'allowance',
-        args: [payer, PERMIT2_ADDRESS],
-      })
-      if (allowance < amount) {
-        throw new TgbpKitError(
-          'PAYMENT_NOT_OFFERED',
-          `${url} offers no gas sponsoring, and the payer has not approved Permit2 for tGBP`,
-          { details: { url, allowance, amount } },
-        )
-      }
-    }
+    const payTo = rail.payee(offer)
+    await rail.check(paymentRequired, payTo, amount, url)
 
     // A caller that gave up during the checks gets nothing signed and no ledger entry.
     request.signal.throwIfAborted()
@@ -328,7 +533,7 @@ export function createTgbpPaymentFetch({
       }
     }
 
-    let paid: TgbpPaidResponse
+    let paid: TgbpPaidResponse<Payee>
     try {
       paid = await send(request, first, url, paymentRequired, offer, amount, payTo)
     } catch (error) {
@@ -373,83 +578,35 @@ export function createTgbpPaymentFetch({
     paymentRequired: PaymentRequired,
     offer: PaymentRequirements,
     amount: bigint,
-    payTo: Address,
-  ): Promise<TgbpPaidResponse> {
+    payTo: Payee,
+  ): Promise<TgbpPaidResponse<Payee>> {
     // A cancel after the guard recorded the payment signs nothing, and the entry stays: the ledger
     // may overstate, never understate.
     request.signal.throwIfAborted()
 
-    const payload = await http.createPaymentPayload({ ...paymentRequired, accepts: [offer] })
-    const signed = {
-      url,
-      payer: payer,
-      payTo,
-      amount,
-      network,
-      // The window is the most the signature can live, so it bounds an unreadable deadline.
-      deadline: signedDeadline(payload) ?? Math.floor(Date.now() / 1000) + offer.maxTimeoutSeconds,
-    }
+    const { payload, expiry, until } = await rail.sign(paymentRequired, offer)
+    const signed = { url, payer, payTo, amount, network, ...expiry }
 
-    // Encoded once: every retry of a pending settlement resends these exact headers, never a new signature.
-    const paymentHeaders = http.encodePaymentSignatureHeader(payload)
-    // The last settlement transaction the server named while the payment was pending, or ''.
-    let transaction = ''
-    const sendPaid = async (): Promise<Response> => {
-      // The request the server priced: a redirect may have changed its method, body and headers.
-      const paid = new Request(url, {
-        method: first.method,
-        headers: first.headers,
-        body: first.body,
-        // A redirect would carry the signed payment to wherever it points.
-        redirect: 'error',
-        // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED.
-        signal: request.signal,
-      })
-      for (const [name, value] of Object.entries(paymentHeaders)) paid.headers.set(name, value)
-      try {
-        return await fetchFn(paid)
-      } catch (cause) {
-        throw unconfirmed(
-          `the paid request to ${url} failed`,
-          withTransaction(signed, transaction),
-          cause,
-        )
-      }
+    // The request the server priced: a redirect may have changed its method, body and headers.
+    const paid = new Request(url, {
+      method: first.method,
+      headers: first.headers,
+      body: first.body,
+      // A redirect would carry the signed payment to wherever it points.
+      redirect: 'error',
+      // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED below.
+      signal: request.signal,
+    })
+    for (const [name, value] of Object.entries(http.encodePaymentSignatureHeader(payload))) {
+      paid.headers.set(name, value)
     }
-
     // A signature that never leaves the process pays nothing, even through a fetch that ignores the signal.
     request.signal.throwIfAborted()
-    let response = await sendPaid()
-    // Set once the server reports this payment pending: from then on it may land, whatever comes next.
-    let pending = false
-    // While the server reports the settlement pending, wait as told and send the same payment again.
-    for (;;) {
-      const pendingAnswer = readPending(response, http)
-      if (pendingAnswer === undefined) break
-      pending = true
-      transaction = pendingAnswer.transaction || transaction
-      // Permit2 refuses the transfer after the deadline, so the last resend goes out at the deadline.
-      const left = signed.deadline - Date.now() / 1000
-      if (left < 1) {
-        throw unconfirmed(
-          `${url} still reports the payment settling at its deadline`,
-          { ...withTransaction(signed, transaction), reason: SETTLEMENT_PENDING, response },
-          undefined,
-        )
-      }
-      const wait = Math.min(retryAfterSeconds(response.headers.get('Retry-After')), left)
-      // The response carries nothing the client uses, so a failure to cancel it changes nothing.
-      await response.body?.cancel().catch(() => undefined)
-      try {
-        await sleep(wait * 1000, request.signal)
-      } catch (cause) {
-        throw unconfirmed(
-          `the wait to resend a pending payment to ${url} was cancelled`,
-          withTransaction(signed, transaction),
-          cause,
-        )
-      }
-      response = await sendPaid()
+    let response: Response
+    try {
+      response = await fetchFn(paid)
+    } catch (cause) {
+      throw unconfirmed(`the paid request to ${url} failed`, until, signed, cause)
     }
 
     if (response.status === 402) {
@@ -464,28 +621,12 @@ export function createTgbpPaymentFetch({
         cause = error
       }
       // A settlement the facilitator rejected comes back as a 402 carrying a failed PAYMENT-RESPONSE.
-      let refusal: SettleResponse | undefined
-      try {
-        refusal = http.getPaymentSettleResponse((name) => response.headers.get(name))
-      } catch {
-        // No settlement header; `cause` keeps the first parse error.
-      }
-      if (typeof reason !== 'string') reason = refusal?.errorReason
-      transaction = transactionHash(refusal?.transaction) || transaction
-      if (reason === PAYMENT_ALREADY_SETTLED) {
-        throw new TgbpKitError(
-          'PAYMENT_ALREADY_SETTLED',
-          `${url} reports this payment already settled and bought a response this call did not receive; check the payer's balance, and do not pay for it again while it shows the payment`,
-          { cause, details: { ...withTransaction(signed, transaction), reason, response } },
-        )
-      }
-      // A refusal of a payment that was pending, or one that names its transaction, does not prove nothing moved.
-      if (pending || reason === SETTLEMENT_PENDING || transaction !== '') {
-        throw unconfirmed(
-          `${url} answered 402 (${clip(reason) ?? 'no reason given'}) for a payment that may still land`,
-          { ...withTransaction(signed, transaction), reason: clip(reason), response },
-          cause,
-        )
+      if (typeof reason !== 'string') {
+        try {
+          reason = http.getPaymentSettleResponse((name) => response.headers.get(name)).errorReason
+        } catch {
+          // No settlement header either; `cause` keeps the first parse error.
+        }
       }
       throw new TgbpKitError(
         'PAYMENT_REFUSED',
@@ -493,12 +634,11 @@ export function createTgbpPaymentFetch({
         { cause, details: { ...signed, reason: clip(reason), response } },
       )
     }
-    // Every outcome from here names the transaction the server reported while the payment was pending.
-    const sent = withTransaction(signed, transaction)
     if (!response.headers.has('PAYMENT-RESPONSE') && !response.headers.has('X-PAYMENT-RESPONSE')) {
       throw unconfirmed(
         `${url} answered ${response.status} with no settlement`,
-        { ...sent, response },
+        until,
+        { ...signed, response },
         undefined,
       )
     }
@@ -508,7 +648,8 @@ export function createTgbpPaymentFetch({
     } catch (cause) {
       throw unconfirmed(
         `${url} sent a settlement the client cannot read`,
-        { ...sent, response },
+        until,
+        { ...signed, response },
         cause,
       )
     }
@@ -516,11 +657,12 @@ export function createTgbpPaymentFetch({
       settlement.success !== true ||
       settlement.network !== network ||
       (settlement.payer !== undefined &&
-        (!isAddress(settlement.payer) || getAddress(settlement.payer) !== payer))
+        (typeof settlement.payer !== 'string' || !rail.isPayer(settlement.payer)))
     ) {
       throw unconfirmed(
         `${url} reported a settlement that does not match this payment`,
-        { ...sent, response, settlement },
+        until,
+        { ...signed, response, settlement },
         undefined,
       )
     }
@@ -540,8 +682,8 @@ export function createTgbpPaymentFetch({
 }
 
 export interface TgbpPaymentQuoteOptions {
-  /** Defaults to tGBP on Base Sepolia. */
-  token?: EvmTokenDeployment
+  /** Defaults to tGBP on Base Sepolia; a Solana token reads the route's Solana offer. */
+  token?: TokenDeployment
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch
 }
@@ -555,14 +697,16 @@ export type TgbpPaymentQuote =
       url: string
       /** The price, in tGBP base units. */
       amount: bigint
-      payTo: Address
+      /** An EVM address, checksummed, or a Solana wallet address. */
+      payTo: string
       network: string
     }
 
 /**
  * Reads the price of an x402 route without paying it: it sends the request
  * once, and on a 402 picks the server's tGBP offer by the same rules as
- * `createTgbpPaymentFetch`. It signs nothing and asks no spend guard. A route
+ * `createTgbpPaymentFetch`, or `createTgbpSolanaPaymentFetch` for a Solana
+ * token. It signs nothing and asks no spend guard. A route
  * that does not answer 402 is free; its response is discarded.
  */
 export async function quoteTgbpPayment(
@@ -583,10 +727,13 @@ export async function quoteTgbpPayment(
     request.url,
     first.url || request.url,
     http,
-    token,
-    network,
+    (terms, at) =>
+      token.family === 'evm'
+        ? pickEvmOffer(terms, token, network, at)
+        : pickSolanaOffer(terms, token, network, undefined, at),
   )
-  return { free: false, url, amount: BigInt(offer.amount), payTo: getAddress(offer.payTo), network }
+  const payTo = token.family === 'evm' ? getAddress(offer.payTo) : offer.payTo
+  return { free: false, url, amount: BigInt(offer.amount), payTo, network }
 }
 
 /** The statuses a fetch follows as redirects; it returns any other 3xx as it is. */
@@ -729,8 +876,7 @@ async function readTerms(
   called: string,
   url: string,
   http: x402HTTPClient,
-  token: EvmTokenDeployment,
-  network: string,
+  pickOffer: (paymentRequired: PaymentRequired, url: string) => PaymentRequirements,
 ): Promise<{ url: string; paymentRequired: PaymentRequired; offer: PaymentRequirements }> {
   if (new URL(url).origin !== new URL(called).origin) {
     throw new TgbpKitError(
@@ -752,10 +898,10 @@ async function readTerms(
       details: { url },
     })
   }
-  return { url, paymentRequired, offer: pickTgbpOffer(paymentRequired, token, network, url) }
+  return { url, paymentRequired, offer: pickOffer(paymentRequired, url) }
 }
 
-function pickTgbpOffer(
+function pickEvmOffer(
   paymentRequired: PaymentRequired,
   token: EvmTokenDeployment,
   network: string,
@@ -786,6 +932,48 @@ function pickTgbpOffer(
     throw new TgbpKitError(
       'PAYMENT_NOT_OFFERED',
       `${url} offers no tGBP payment on ${token.chain} the client accepts: the exact scheme's Permit2 method, the tGBP EIP-712 domain, a payee, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
+      { details: { url, chain: token.chain, offers: paymentRequired.accepts.length } },
+    )
+  }
+  return offer
+}
+
+/**
+ * The server's tGBP offer on Solana. Besides the fields every offer needs, the
+ * facilitator's fee payer must be a Solana address other than the payer's,
+ * so the payer never pays the fee, and the offer must not ask for a memo: a
+ * Memo instruction would hide the transfer's amount and payee from a wallet
+ * policy. `payer` is undefined for a quote, which signs nothing.
+ */
+function pickSolanaOffer(
+  paymentRequired: PaymentRequired,
+  token: SolanaTokenDeployment,
+  network: string,
+  payer: string | undefined,
+  url: string,
+): PaymentRequirements {
+  // The terms are the server's unvalidated JSON, so every field the transaction
+  // depends on is checked by type, with no coercion.
+  const offer = paymentRequired.accepts.find(
+    (option) =>
+      option.scheme === 'exact' &&
+      option.network === network &&
+      option.asset === token.address &&
+      typeof option.amount === 'string' &&
+      /^[1-9]\d*$/.test(option.amount) &&
+      isSolanaAddress(option.payTo) &&
+      option.payTo !== token.address &&
+      Number.isInteger(option.maxTimeoutSeconds) &&
+      option.maxTimeoutSeconds > 0 &&
+      option.maxTimeoutSeconds <= MAX_PAYMENT_WINDOW_SECONDS &&
+      isSolanaAddress(option.extra?.feePayer) &&
+      option.extra.feePayer !== payer &&
+      option.extra.memo === undefined,
+  )
+  if (!offer) {
+    throw new TgbpKitError(
+      'PAYMENT_NOT_OFFERED',
+      `${url} offers no tGBP payment on ${token.chain} the client accepts: the exact scheme for the tGBP mint, a payee, a facilitator fee payer, no memo, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
       { details: { url, chain: token.chain, offers: paymentRequired.accepts.length } },
     )
   }
@@ -830,11 +1018,7 @@ function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): Ou
   }
   return {
     receipt,
-    // The seller reports an already settled payment as gone through, so "failed" would understate it.
-    outcome:
-      code === 'PAYMENT_UNCONFIRMED' || code === 'PAYMENT_ALREADY_SETTLED'
-        ? 'unconfirmed'
-        : 'failed',
+    outcome: code === 'PAYMENT_UNCONFIRMED' ? 'unconfirmed' : 'failed',
     error: code,
     ...(typeof deadline === 'number' ? { deadline } : {}),
   }
@@ -883,90 +1067,15 @@ function signedDeadline(payload: PaymentPayload): number | undefined {
 
 function unconfirmed(
   message: string,
+  until: string,
   details: Record<string, unknown>,
   cause: unknown,
 ): TgbpKitError {
   return new TgbpKitError(
     'PAYMENT_UNCONFIRMED',
-    `${message}; the signed payment may still settle until its deadline, so check the payer's balance before retrying`,
+    `${message}; the signed payment may still settle until ${until}, so check the payer's balance before retrying`,
     { cause, details },
   )
-}
-
-/** `details` with the pending settlement's transaction hash, once the server has named one. */
-function withTransaction(
-  details: Record<string, unknown>,
-  transaction: string,
-): Record<string, unknown> {
-  return transaction === '' ? details : { ...details, transaction }
-}
-
-/**
- * `value` when it has the shape of an EVM transaction hash, else ''. The
- * server's settlement is unvalidated JSON that reaches an agent's context, so
- * anything else is dropped.
- */
-function transactionHash(value: unknown): string {
-  return typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value) ? value : ''
-}
-
-/**
- * The settlement a 503 reports as still pending, or undefined for any other
- * answer. Its transaction is the hash the server reported, or ''.
- */
-function readPending(
-  response: Response,
-  http: x402HTTPClient,
-): { transaction: string } | undefined {
-  if (response.status !== 503) return undefined
-  let settlement: SettleResponse
-  try {
-    settlement = http.getPaymentSettleResponse((name) => response.headers.get(name))
-  } catch {
-    // A 503 without a readable settlement is not a pending payment; the caller reports it.
-    return undefined
-  }
-  if (settlement?.success !== false || settlement.errorReason !== SETTLEMENT_PENDING) {
-    return undefined
-  }
-  return { transaction: transactionHash(settlement.transaction) }
-}
-
-/**
- * The wait a `Retry-After` header asks for, in seconds: delay-seconds or an
- * HTTP date. A missing or unreadable header waits the seller default. The
- * wait is at least a second, so a server cannot make the client resend in a
- * tight loop.
- */
-function retryAfterSeconds(header: string | null, now = Date.now()): number {
-  let seconds = SETTLEMENT_RETRY_AFTER_SECONDS
-  if (header !== null && /^\s*\d+\s*$/.test(header)) {
-    seconds = Number(header)
-  } else if (header !== null && /[A-Za-z]/.test(header)) {
-    // Only an HTTP date has letters; Date.parse would read a bare number such as "1.5" as a date.
-    const date = Date.parse(header)
-    if (Number.isFinite(date)) seconds = (date - now) / 1000
-  }
-  return Math.max(1, seconds)
-}
-
-/** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason)
-      return
-    }
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(signal.reason)
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
 }
 
 function minBigInt(a: bigint, b: bigint): bigint {
