@@ -59,6 +59,13 @@ export type TgbpErrorCode =
    */
   | 'PAYMENT_ALREADY_SETTLED'
   /**
+   * An x402 seller priced in USDC, and the swap of tGBP to USDC that pays it had not converted
+   * when the seller's payment window closed, so the client paid nothing. `details` carries
+   * `swapIntentId`, `depositTransaction` (the tGBP deposit, when one was sent) and `status`. USDC
+   * the swap still delivers stays in the wallet, and the next USDC payment spends it first.
+   */
+  | 'SWAP_NOT_READY'
+  /**
    * The test tGBP faucet sent nothing. `details.reason` says why; a rate limit also carries
    * `details.retryAfterSeconds`.
    */

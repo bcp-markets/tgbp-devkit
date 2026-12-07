@@ -90,6 +90,7 @@
     "prepublishOnly": "pnpm run build",
     "x402:demo": "tsx examples/x402-demo/demo.ts",
     "x402:seller": "tsx examples/x402-seller/seller.ts",
+    "x402:usdc-swap": "tsx examples/x402-usdc-swap/run.ts",
     "agent:showcase": "tsx examples/agent-showcase/showcase.ts",
     "x402:solana-demo": "tsx examples/x402-demo/solana.ts",
     "check:python-parity": "tsx scripts/check-python-parity.ts",

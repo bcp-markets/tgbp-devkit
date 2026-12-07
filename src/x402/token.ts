@@ -44,6 +44,20 @@ export const SETTLEMENT_RETRY_AFTER_SECONDS = 2
 /** x402's Solana facilitator answers this when sending the transaction throws, naming no transaction. */
 export const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
 
+/**
+ * USDC on Base mainnet, the one chain where the x402 client swaps tGBP to pay a seller that
+ * prices in USDC: the swap service carries a $5,000 minimum on a same-chain swap anywhere else.
+ */
+export const USDC_BASE = {
+  chainId: 8453,
+  address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  decimals: 6,
+  /** The swap API's id for the chain. */
+  swapChainId: 'base',
+  /** USDC's EIP-712 domain, which an EIP-3009 transfer authorization is signed under. */
+  eip712Domain: { name: 'USD Coin', version: '2' },
+} as const
+
 /** CAIP-2 references of the Solana clusters: the first 32 characters of each genesis hash. */
 const SOLANA_GENESIS = {
   'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',

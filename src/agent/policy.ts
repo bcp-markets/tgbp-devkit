@@ -63,6 +63,11 @@ export interface X402Rules {
   categoryBudgets: Record<string, string>
   /** The most x402 payments in any rolling minute. */
   paymentsPerMinute: number
+  /**
+   * Pay a seller that prices in USDC by swapping tGBP to USDC at payment time. Off when absent.
+   * Each swap is a `swap` action, so `actions` must allow it.
+   */
+  swapToUsdc?: boolean
 }
 
 export interface X402Service {
@@ -89,6 +94,7 @@ const FIELDS = [
 ] as const
 const OPTIONAL_FIELDS = ['x402', 'mandates'] as const
 const X402_FIELDS = ['services', 'categoryBudgets', 'paymentsPerMinute'] as const
+const X402_OPTIONAL_FIELDS = ['swapToUsdc'] as const
 
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/
 
@@ -134,6 +140,9 @@ export function parseSpendPolicy(input: unknown): SpendPolicy {
     throw invalid('a policy that allows "x402" needs "x402" rules')
   }
   if (raw.mandates !== undefined) policy.mandates = parseMandateRules(raw.mandates)
+  if (policy.x402?.swapToUsdc === true && !policy.actions.includes('swap')) {
+    throw invalid('"x402.swapToUsdc" needs the "swap" action: each swap to USDC is a swap')
+  }
   return policy
 }
 
@@ -226,14 +235,14 @@ function underPath(path: string, prefix: string): boolean {
 function parseX402Rules(value: unknown): X402Rules {
   if (!isRecord(value)) throw invalid('"x402" must be an object')
   for (const key of Object.keys(value)) {
-    if (!(X402_FIELDS as readonly string[]).includes(key)) {
+    if (!([...X402_FIELDS, ...X402_OPTIONAL_FIELDS] as readonly string[]).includes(key)) {
       throw invalid(`unknown field "x402.${key}"`)
     }
   }
   for (const key of X402_FIELDS) {
     if (value[key] === undefined) throw invalid(`missing field "x402.${key}"`)
   }
-  const { services, categoryBudgets, paymentsPerMinute } = value
+  const { services, categoryBudgets, paymentsPerMinute, swapToUsdc } = value
   if (!Array.isArray(services)) throw invalid('"x402.services" must be a list')
   const seen = new Set<string>()
   const parsed = services.map((service): X402Service => {
@@ -272,7 +281,15 @@ function parseX402Rules(value: unknown): X402Rules {
   ) {
     throw invalid('"x402.paymentsPerMinute" must be a whole number of at least 1')
   }
-  return { services: parsed, categoryBudgets: budgets, paymentsPerMinute }
+  if (swapToUsdc !== undefined && typeof swapToUsdc !== 'boolean') {
+    throw invalid('"x402.swapToUsdc" must be true or false')
+  }
+  return {
+    services: parsed,
+    categoryBudgets: budgets,
+    paymentsPerMinute,
+    ...(swapToUsdc === undefined ? {} : { swapToUsdc }),
+  }
 }
 
 function parseMandateRules(value: unknown): MandateRules {
