@@ -22,6 +22,22 @@ import {
 } from './checks.js'
 
 export type { EvmTokenDeployment } from '../registry/index.js'
+export {
+  DELEGATION_FRAMEWORK,
+  type Erc20PeriodicPermission,
+  grantSessionPermission,
+  MAX_SESSION_PAYEES,
+  readSessionPermission,
+  revokeSessionPermission,
+  type SessionPermission,
+  type SessionPermissionParams,
+  type SessionPermissionRequest,
+  type SessionPermissionRule,
+  type SessionPermissionState,
+  sessionPermissionRequest,
+  signPaymentDelegation,
+  upgradeToSmartAccount,
+} from './delegation.js'
 export { tgbpAbi }
 
 /** A registry chain key, or a deployment object for a chain the registry does not list (a local fork). */

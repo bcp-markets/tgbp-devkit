@@ -16,6 +16,7 @@ import { UptoEvmScheme } from '@x402/evm/upto/facilitator'
 import { type Address, bytesToHex, formatEther, getAddress, isAddress } from 'viem'
 
 import type { EvmTokenDeployment } from '../../src/registry/index.js'
+import { Erc7710FacilitatorScheme } from '../../src/x402/session-key.js'
 import { x402Network } from '../../src/x402/token.js'
 import { BATCH_SCHEME, TgbpBatchSettlementScheme } from './batch.js'
 
@@ -69,7 +70,8 @@ export type Facilitator = Pick<x402Facilitator, 'getSupported' | 'verify' | 'set
 
 /**
  * The x402 reference facilitator with the `exact`, `upto` and
- * `batch-settlement` schemes on the token's chain only, and the
+ * `batch-settlement` schemes on the token's chain only, `exact` with the `erc7710` method that
+ * session keys pay through, and the
  * `eip2612GasSponsoring` extension, which lets a payer with no ETH sign a
  * permit that the settlement submits for them. `exact` simulates before it
  * broadcasts, so a retry of a settled payment, whose Permit2 nonce is used,
@@ -89,7 +91,10 @@ export function createTgbpFacilitator(
   return new x402Facilitator()
     .register(
       network,
-      new ExactEvmScheme(signer, { pendingSettlementStore, simulateInSettle: true }),
+      new Erc7710FacilitatorScheme(
+        signer,
+        new ExactEvmScheme(signer, { pendingSettlementStore, simulateInSettle: true }),
+      ),
     )
     .register(network, new UptoEvmScheme(signer, { pendingSettlementStore }))
     .register(network, batch)

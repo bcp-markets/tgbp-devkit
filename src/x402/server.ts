@@ -13,6 +13,7 @@ import { getAddress, isAddress, zeroAddress } from 'viem'
 
 import type { TokenDeployment } from '../registry/index.js'
 import { isSolanaAddress } from './address.js'
+import { ERC7710_METHOD, TgbpExactEvmServerScheme } from './session-key.js'
 import { settleOnce, TgbpHTTPResourceServer } from './settlement.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
@@ -89,6 +90,12 @@ export interface TgbpPaymentMiddlewareOptions {
    * Defaults to true; a failed call is retried on the next request.
    */
   syncFacilitatorOnStart?: boolean
+  /**
+   * Also offer each EVM route through the exact scheme's `erc7710` method, which a buyer's
+   * session key pays through: the facilitator redeems the buyer's delegation, and the buyer's
+   * smart account sends the tGBP. The facilitator must support the method. Defaults to false.
+   */
+  sessionKeys?: boolean
 }
 
 /**
@@ -116,7 +123,11 @@ export function tgbpPaymentMiddleware({
   token = TGBP_BASE_SEPOLIA,
   facilitator,
   syncFacilitatorOnStart = true,
+  sessionKeys = false,
 }: TgbpPaymentMiddlewareOptions) {
+  if (sessionKeys && token.family !== 'evm') {
+    throw new TypeError('session keys pay on an EVM chain only')
+  }
   if (facilitator === undefined && token.network !== 'testnet') {
     throw new TypeError(`tGBP on ${token.chain} is a mainnet token; pass a mainnet facilitator`)
   }
@@ -132,14 +143,19 @@ export function tgbpPaymentMiddleware({
         `${route}: maxTimeoutSeconds must be a whole number from 1 to ${MAX_PAYMENT_WINDOW_SECONDS}`,
       )
     }
+    const offer = {
+      scheme: 'exact',
+      network,
+      payTo: recipient,
+      price: tgbpPrice(pence, token),
+      maxTimeoutSeconds: window,
+    } as const
+    const sessionOffer = {
+      ...offer,
+      price: { ...offer.price, extra: { assetTransferMethod: ERC7710_METHOD } },
+    }
     config[route] = {
-      accepts: {
-        scheme: 'exact',
-        network,
-        payTo: recipient,
-        price: tgbpPrice(pence, token),
-        maxTimeoutSeconds: window,
-      },
+      accepts: sessionKeys ? [offer, sessionOffer] : offer,
       ...(description === undefined ? {} : { description }),
       ...(mimeType === undefined ? {} : { mimeType }),
       ...(token.family === 'evm' ? { extensions: declareEip2612GasSponsoringExtension() } : {}),
@@ -147,7 +163,14 @@ export function tgbpPaymentMiddleware({
   }
   const server = new x402ResourceServer(
     settleOnce(facilitator ?? new HTTPFacilitatorClient({ url: X402_ORG_FACILITATOR_URL })),
-  ).register(network, token.family === 'evm' ? new ExactEvmScheme() : exactSolanaServerScheme())
+  ).register(
+    network,
+    token.family !== 'evm'
+      ? exactSolanaServerScheme()
+      : sessionKeys
+        ? new TgbpExactEvmServerScheme()
+        : new ExactEvmScheme(),
+  )
   return paymentMiddlewareFromHTTPServer(
     new TgbpHTTPResourceServer(server, config),
     undefined,

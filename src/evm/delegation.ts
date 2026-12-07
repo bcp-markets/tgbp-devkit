@@ -429,11 +429,8 @@ export async function readSessionPermission(
   return { available, revoked, expiry: terms.expiry, payees: terms.payees, owner: root.delegator }
 }
 
-/**
- * The call that settles an `erc7710` payment: `redeemDelegations` with one single-call
- * execution of `token.transfer(payTo, amount)`.
- */
-export function redeemTransferCall({
+/** The `redeemDelegations` arguments that settle an `erc7710` payment: one `token.transfer`. */
+export function redeemTransferArgs({
   permissionContext,
   token,
   payTo,
@@ -443,24 +440,42 @@ export function redeemTransferCall({
   token: Address
   payTo: Address
   amount: bigint
-}): { to: Address; data: Hex } {
+}): readonly [readonly Hex[], readonly Hex[], readonly Hex[]] {
+  return [
+    [permissionContext],
+    [SINGLE_DEFAULT_MODE],
+    [encodePacked(['address', 'uint256', 'bytes'], [token, 0n, transferCalldata(payTo, amount)])],
+  ]
+}
+
+/** The `redeemDelegations` call that settles an `erc7710` payment. */
+export function redeemTransferCall(params: Parameters<typeof redeemTransferArgs>[0]): {
+  to: Address
+  data: Hex
+} {
   return {
     to: DELEGATION_FRAMEWORK.delegationManager,
     data: encodeFunctionData({
       abi: delegationManagerAbi,
       functionName: 'redeemDelegations',
-      args: [
-        [permissionContext],
-        [SINGLE_DEFAULT_MODE],
-        [
-          encodePacked(
-            ['address', 'uint256', 'bytes'],
-            [token, 0n, transferCalldata(payTo, amount)],
-          ),
-        ],
-      ],
+      args: redeemTransferArgs(params),
     }),
   }
+}
+
+/**
+ * Every caveat enforcer a delegation calls, a logical-OR caveat's grouped ones included. Throws
+ * when a logical-OR caveat's terms do not decode.
+ */
+export function caveatEnforcers(delegation: Delegation): Address[] {
+  return delegation.caveats.flatMap(({ enforcer, terms }) => {
+    if (enforcer !== DELEGATION_FRAMEWORK.enforcers.logicalOrWrapper) return [enforcer]
+    const [groups] = decodeAbiParameters(caveatGroupsParams, terms)
+    return [
+      enforcer,
+      ...groups.flatMap((group) => group.caveats.map((c) => getAddress(c.enforcer))),
+    ]
+  })
 }
 
 /** The delegation chain in a permission context, first the redeemer's, last the root. */
