@@ -26,7 +26,7 @@ import { base } from 'viem/chains'
 import { assertClientChain } from '../../src/evm/checks.js'
 import { type EvmTokenDeployment, getEvmToken } from '../../src/registry/index.js'
 import { x402Network } from '../../src/x402/token.js'
-import { BadLimits, parseLimits, TgbpBatchSettlementScheme } from './batch.js'
+import { BadLimits, CLAIM_RETRY_MS, parseLimits, TgbpBatchSettlementScheme } from './batch.js'
 import {
   Busy,
   checkGas,
@@ -177,13 +177,25 @@ export class TgbpFacilitator {
     let next: number | undefined
     try {
       const { batch } = await this.build()
-      if (!batch) return
+      if (!batch) {
+        // The key was removed with charges still unclaimed: they can only be claimed with it.
+        const waiting = (await this.state.storage.get<string[]>('bs:receivers')) ?? []
+        if (waiting.length > 0) {
+          const text = `batch-settlement charges for ${waiting.length} sellers are unclaimed and FACILITATOR_AUTHORIZER_KEY is not set`
+          console.error(text)
+          await this.alert(text).catch((error) =>
+            console.error('alert not sent', describeError(error)),
+          )
+        }
+        return
+      }
       next = await batch.claimDue((run) => this.serialize(run), x402Network(this.token()))
     } catch (error) {
       console.error('batch claim run failed', describeError(error))
-      next = Date.now() + 60_000
+      next = Date.now() + CLAIM_RETRY_MS
     }
-    if (next !== undefined) await this.state.storage.setAlarm(next)
+    // Through wake, so a run a payment asked for during this one is not pushed back.
+    if (next !== undefined) await this.wake(next)
   }
 
   /** Sets the alarm for `at`, unless one is already set sooner. */
@@ -359,6 +371,7 @@ export class TgbpFacilitator {
       token: token.address,
       limits,
       wake: (at: number) => this.wake(at),
+      alert: (text: string) => this.alert(text),
     }
   }
 }

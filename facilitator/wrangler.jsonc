@@ -20,7 +20,7 @@
   // Secrets, set with `wrangler secret put <NAME> --cwd facilitator`:
   //   FACILITATOR_PRIVATE_KEY  the gas-only key; it holds ETH for gas, never tGBP
   //   FACILITATOR_RPC_URL      a private RPC endpoint for FACILITATOR_CHAIN
-  //   FACILITATOR_AUTH_TOKEN   the bearer token resource servers send to /verify and /settle
+  //   FACILITATOR_AUTH_TOKEN   the bearer token resource servers send to /verify, /settle and /batch-settlement/unsettled
   //   ALERT_WEBHOOK_URL        receives the low-gas alert as {"text": "…"}
   //   FACILITATOR_AUTHORIZER_KEY  optional; signs batch-settlement claims and holds nothing.
   //                               Unset, the facilitator keeps no batch-settlement vouchers.

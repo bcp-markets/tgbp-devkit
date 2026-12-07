@@ -50,7 +50,8 @@ number of calls.
   facilitator verifies it at once (signature, channel, escrow balance), so the seller serves at
   once. Nothing moves on chain.
 - **Claim.** The facilitator claims a seller's latest vouchers, from every payer, in one
-  `claimWithSignature` transaction. Up to 100 payers fit in one claim. A claim updates the
+  `claimWithSignature` transaction. Up to 100 channels fit in one claim; more take one claim
+  per 100. A claim updates the
   escrow's accounts and moves no tGBP.
 - **Sweep.** A second transaction, `settle`, moves everything claimed for the seller out of
   escrow to the seller's `payTo`. One sweep covers every claim so far.
@@ -99,22 +100,31 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
 - **A failed claim** leaves every payment in it unsettled. The facilitator splits a failed
   batch in halves until it finds the channel that cannot be claimed, so other payers still
   settle. It records the failure on that channel and tries again after a minute, then a minute
-  more per attempt, up to an hour.
+  more per attempt, up to an hour. A claim sent but not confirmed (`settlement_pending`) is not
+  split or resent: the next run reads the channel's claimed total from the chain first. After
+  three failures in a row, or any failure while the payer is withdrawing, it posts to
+  `ALERT_WEBHOOK_URL`. A sweep that fails three times in a row does the same.
+- **Money moved but not recorded.** If a deposit or refund lands on chain and the facilitator
+  then fails to record it, it logs and alerts with the transaction hash before it answers.
 - **The seller sees what is unsettled.** `GET /batch-settlement/unsettled?payTo=<seller>`
   lists each channel with unsettled payments, each payment (time, amount, running total) and
-  the last claim failure.
+  the last claim failure. The bearer token is the operator's: whoever holds it can read every
+  seller's list, so give it only to resource servers you run.
 - **Nothing settles twice.** A voucher signs for a running total, and the contract keeps each
   channel's claimed total, so a retried claim pays only the difference. A payment committed
   while a claim is in flight stays for the next claim. A repeated `/settle` of the same voucher
   is refused with `invalid_batch_settlement_evm_cumulative_amount_mismatch` and charges nothing.
-- **A payer's escape hatch.** A payer can start a timed withdrawal of unclaimed escrow. Every
-  channel commits to a one-day delay (`withdrawDelay` 86,400 s). While a withdrawal is
-  pending, the facilitator refuses new payments on that channel and claims what it owes at
-  once.
+- **A payer's escape hatch.** A payer can start a timed withdrawal of unclaimed escrow. The
+  facilitator refuses a channel that does not commit to a one-day delay (`withdrawDelay`
+  86,400 s), so every unsettled payment is claimed before a withdrawal can finish. When a
+  payment arrives on a channel with a withdrawal pending, the facilitator refuses it and claims
+  what the channel owes at once. Otherwise the time limit claims it, inside half the delay.
 - **Refunds.** A cooperative refund needs the seller's own refund key. The seller's 402 sets
   `extra.refundAuthorizer` and the payer packs it into the channel. The facilitator refuses a
   managed channel without one. It does not offer `delegatedRefund`, because one bearer token
-  cannot tell which seller opened a channel.
+  cannot tell which seller opened a channel. A refund's transaction claims the channel's
+  vouchers first, and the facilitator then sweeps them to the seller. A refund of the whole
+  balance closes the channel, and the facilitator drops its record.
 
 ### Choices the spec leaves open
 

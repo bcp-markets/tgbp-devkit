@@ -19,12 +19,14 @@ import type {
   SettleResponse,
   VerifyResponse,
 } from '@x402/core/types'
-import type {
-  AuthorizerSigner,
-  BatchSettlementFacilitatorEvmSigner,
-  BatchSettlementVoucherClaim,
-  ChannelConfig,
+import {
+  type AuthorizerSigner,
+  BATCH_SETTLEMENT_ADDRESS,
+  type BatchSettlementFacilitatorEvmSigner,
+  type BatchSettlementVoucherClaim,
+  type ChannelConfig,
 } from '@x402/evm'
+import { batchSettlementABI } from '@x402/evm/batch-settlement'
 import { BatchSettlementEvmScheme } from '@x402/evm/batch-settlement/facilitator'
 import { type Address, getAddress, type Hex, isAddress, parseUnits, slice } from 'viem'
 
@@ -52,6 +54,9 @@ export const MAX_CHARGES_PER_CHANNEL = 1_000
 /** A failed claim is tried again after this long, times the attempts so far, up to an hour. */
 export const CLAIM_RETRY_MS = 60_000
 
+/** A channel's claim failing this many times in a row, or a sweep, raises an alert. */
+export const CLAIM_ALERT_ATTEMPTS = 3
+
 const R = 'invalid_batch_settlement_evm_'
 /** The spec's error reasons this file returns. The library does not export them. */
 export const REASONS = {
@@ -61,6 +66,7 @@ export const REASONS = {
   amountMismatch: `${R}accepted_amount_mismatch`,
   chargeAboveAccepted: `${R}charge_exceeds_accepted`,
   refundAuthorizer: `${R}refund_authorizer_mismatch`,
+  withdrawDelay: `${R}withdraw_delay_mismatch`,
   withdrawalPending: `${R}withdrawal_pending`,
   cumulativeMismatch: `${R}cumulative_amount_mismatch`,
   channelBusy: `${R}channel_busy`,
@@ -123,6 +129,7 @@ export function parseLimits(
   for (const [key, value] of Object.entries(parsed)) {
     if (key === 'default') continue
     if (!isAddress(key)) throw new BadLimits(`${key} is not an address`)
+    if (sellers.has(getAddress(key))) throw new BadLimits(`${key} is listed twice`)
     sellers.set(getAddress(key), merge(start, value, key, decimals))
   }
   return (payTo) => (isAddress(payTo) ? sellers.get(getAddress(payTo)) : undefined) ?? start
@@ -181,7 +188,7 @@ export interface ChannelRecord {
   /** The ceiling the payer's latest voucher signs for, and its signature. */
   signedMaxClaimable: string
   signature: Hex
-  /** Mirrored from chain at the last verify or claim. */
+  /** Mirrored from chain at the last commit; a claim moves `totalClaimed` up to what it claimed. */
   balance: string
   totalClaimed: string
   withdrawRequestedAt: number
@@ -190,8 +197,17 @@ export interface ChannelRecord {
   charges: Charge[]
   /** Claim at the next run: a payment hit the cap, or the payer started a withdrawal. */
   claimNow?: boolean
-  /** The last claim that failed; cleared when one succeeds. */
-  lastClaimError?: { at: number; reason: string; attempts: number }
+  /**
+   * The last claim that failed; cleared when one succeeds. `transaction` is a
+   * claim that was sent but whose receipt never came; the next run reads it back.
+   */
+  lastClaimError?: {
+    at: number
+    reason: string
+    attempts: number
+    message?: string
+    transaction?: string
+  }
 }
 
 export interface ManagedOptions {
@@ -203,6 +219,8 @@ export interface ManagedOptions {
   limits: (payTo: string) => SellerLimits
   /** Asks to run `claimDue` at this time (ms), unless a run is already due sooner. */
   wake: (at: number) => Promise<void>
+  /** Posts a failure someone must act on, such as a claim that keeps failing. */
+  alert?: (text: string) => Promise<void>
   now?: () => number
 }
 
@@ -241,6 +259,7 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     { pendingId: string; voucher: string; until: number }
   >()
   private mutating: Promise<unknown> = Promise.resolve()
+  private readonly chain: BatchSettlementFacilitatorEvmSigner
 
   constructor(
     signer: BatchSettlementFacilitatorEvmSigner,
@@ -250,6 +269,7 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     // No delegatedRefund: one bearer token cannot tell which seller opened a channel,
     // so a refund needs the seller's own refundAuthorizer signature.
     super(signer, managed?.authorizer, { pendingSettlementStore })
+    this.chain = signer
     this.managed = managed
     this.now = managed?.now ?? Date.now
   }
@@ -270,7 +290,10 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     context?: FacilitatorContext,
     extensions?: Record<string, unknown>,
   ): Promise<VerifyResponse> {
-    if (!isManaged(requirements)) return super.verify(payload, requirements, context, extensions)
+    // A payload that is not an object is the library's to refuse.
+    if (!isManaged(requirements) || !isRecord(payload.payload)) {
+      return super.verify(payload, requirements, context, extensions)
+    }
     if (!this.managed) return { isValid: false, invalidReason: REASONS.voucherManager }
     const p = payload.payload as unknown as ManagedPayload
     if (p.pendingId !== undefined)
@@ -308,7 +331,11 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     context?: FacilitatorContext,
   ): Promise<SettleResponse> {
     const p = payload.payload as unknown as ManagedPayload
-    if (!isManaged(requirements) || !['deposit', 'voucher', 'refund'].includes(p.type)) {
+    if (
+      !isManaged(requirements) ||
+      !isRecord(payload.payload) ||
+      !['deposit', 'voucher', 'refund'].includes(p.type)
+    ) {
       return super.settle(payload, requirements, context)
     }
     const fail = (errorReason: string, extra?: Record<string, unknown>): SettleResponse => ({
@@ -338,32 +365,46 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     const accepted = p.type === 'refund' ? 0n : BigInt(payload.accepted?.amount as string)
     const actual = p.type === 'refund' ? 0n : BigInt(requirements.amount)
     if (actual > accepted) return fail(REASONS.chargeAboveAccepted)
-    const checked = await this.inspect(
-      payload,
-      { ...requirements, amount: accepted.toString() },
-      context,
-      accepted,
-    )
-    if (!checked.ok) {
-      const { invalidReason, extra } = checked.response
-      return fail(invalidReason ?? 'invalid_payload', extra)
-    }
-    const id = checked.snapshot.channelId
-    // Hold the channel through the chain write, so no voucher commits against escrow it moves.
+    // Hold the channel from here through the chain write, before any await, so no
+    // other verify or settle runs against it and no voucher commits against escrow it moves.
     const token = randomId()
-    this.reservations.set(id, { pendingId: token, voucher: voucherKey(p), until: Infinity })
+    if (channelId) {
+      this.reservations.set(channelId, {
+        pendingId: token,
+        voucher: voucherKey(p),
+        until: Infinity,
+      })
+    }
     try {
-      if (p.type === 'voucher') return await this.commitVoucher(p, checked, actual, requirements)
-      if (p.type === 'deposit') {
-        const result = await super.settle(payload, requirements, context)
-        if (!result.success) return result
-        return await this.commitDeposit(p, checked, actual, result)
+      const checked = await this.inspect(
+        payload,
+        { ...requirements, amount: accepted.toString() },
+        context,
+        accepted,
+      )
+      if (!checked.ok) {
+        const { invalidReason, extra } = checked.response
+        return fail(invalidReason ?? 'invalid_payload', extra)
       }
+      if (p.type === 'voucher') return await this.commitVoucher(p, checked, actual, requirements)
       const result = await super.settle(payload, requirements, context)
       if (!result.success) return result
-      return await this.commitRefund(checked, result)
+      // Money has moved on chain: a failure to record it must leave the transaction in the logs.
+      try {
+        return p.type === 'deposit'
+          ? await this.commitDeposit(p, checked, actual, result)
+          : await this.commitRefund(checked, result)
+      } catch (error) {
+        await this.raise(
+          `batch-settlement ${p.type} ${result.transaction} on ${checked.snapshot.channelId} ` +
+            `landed on chain but was not recorded: ${errorName(error)}`,
+        )
+        throw error
+      }
     } finally {
-      if (this.reservations.get(id)?.pendingId === token) this.reservations.delete(id)
+      if (channelId && this.reservations.get(channelId)?.pendingId === token) {
+        this.reservations.delete(channelId)
+      }
     }
   }
 
@@ -378,23 +419,40 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
   ): Promise<number | undefined> {
     const m = this.mustManage()
     const now = this.now()
-    for (const receiver of (await this.list('bs:receivers')) as Address[]) {
-      const records = await this.pending(receiver)
-      // Zero-price charges owe nothing on chain: there is no claim row to send for them.
-      const owing = records.filter(
-        (r) => BigInt(r.chargedCumulativeAmount) > BigInt(r.totalClaimed),
-      )
-      for (const r of records) if (!owing.includes(r)) await this.clear(receiver, r.channelId)
-      // A channel waiting out a failed claim neither triggers nor joins a claim until its retry.
-      const ready = owing.filter((r) => retryAt(r) <= now)
-      if (ready.length > 0 && this.due(receiver, ready, now)) {
-        for (let i = 0; i < ready.length; i += MAX_CLAIMS_PER_TX) {
-          await this.claim(receiver, ready.slice(i, i + MAX_CLAIMS_PER_TX), serialize, network)
-        }
+    // One seller's failure must not stop the others' claims and sweeps. A full
+    // settlement queue stops the whole run, so the alarm retries it.
+    const each = async (what: string, receiver: string, run: () => Promise<void>) => {
+      try {
+        await run()
+      } catch (error) {
+        if (isBusy(error)) throw error
+        console.error(
+          `batch-${what} failed`,
+          JSON.stringify({ payTo: receiver, error: errorName(error) }),
+        )
       }
     }
+    for (const receiver of (await this.list('bs:receivers')) as Address[]) {
+      await each('claim', receiver, async () => {
+        const records = await this.pending(receiver)
+        // Zero-price charges owe nothing on chain: there is no claim row to send for them.
+        const owing = records.filter(
+          (r) => BigInt(r.chargedCumulativeAmount) > BigInt(r.totalClaimed),
+        )
+        for (const r of records) if (!owing.includes(r)) await this.clear(receiver, r.channelId)
+        // A channel waiting out a failed claim neither triggers nor joins a claim until its retry.
+        const ready = owing.filter((r) => retryAt(r) <= now)
+        if (ready.length > 0 && this.due(receiver, ready, now)) {
+          for (let i = 0; i < ready.length; i += MAX_CLAIMS_PER_TX) {
+            await this.claim(receiver, ready.slice(i, i + MAX_CLAIMS_PER_TX), serialize, network)
+          }
+        }
+      })
+    }
     for (const receiver of await this.list('bs:sweep')) {
-      await this.sweep(receiver as Address, m.token, serialize, network)
+      await each('sweep', receiver, () =>
+        this.sweep(receiver as Address, m.token, serialize, network),
+      )
     }
     return this.nextRun()
   }
@@ -461,6 +519,9 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     ) {
       return refusal(REASONS.refundAuthorizer)
     }
+    // The claim interval is set inside this delay, so every channel must commit to it,
+    // whether or not the seller passed it back in its requirements.
+    if (p.channelConfig.withdrawDelay !== WITHDRAW_DELAY_SECS) return refusal(REASONS.withdrawDelay)
 
     const verified = await super.verify(payload, requirements, context)
     if (!verified.isValid) return { ok: false, response: verified }
@@ -530,11 +591,27 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     actual: bigint,
     result: SettleResponse,
   ): Promise<SettleResponse> {
+    if (!result.extra?.channelState) {
+      console.warn(
+        'batch-deposit returned no channel state',
+        JSON.stringify({ tx: result.transaction }),
+      )
+    }
     const after = (result.extra?.channelState ?? {}) as Partial<Snapshot>
     const snapshot = { ...checked.snapshot, ...definedOnly(after) }
     const record = await this.commit(p, checked, actual, snapshot)
     // The deposit landed but the charge did not: the escrow is the payer's, nothing is owed.
-    if ('errorReason' in record) return { ...result, ...record, transaction: result.transaction }
+    if ('errorReason' in record) {
+      console.error(
+        'batch-deposit landed without its charge',
+        JSON.stringify({
+          tx: result.transaction,
+          channelId: checked.snapshot.channelId,
+          reason: record.errorReason,
+        }),
+      )
+      return { ...result, ...record, transaction: result.transaction }
+    }
     return { ...result, extra: chargeExtra(record, actual) }
   }
 
@@ -546,16 +623,42 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     const record = await this.mutate(async () => {
       const r = await this.load(checked.snapshot.channelId)
       if (!r) return undefined
-      // The refund's transaction claims the vouchers first, so every charge is now paid.
-      const claimed = BigInt(after.totalClaimed ?? r.chargedCumulativeAmount)
+      const receiver = getAddress(r.config.receiver)
+      // The refund's transaction claims the vouchers first, into the seller's escrow
+      // balance, which a sweep then pays out.
+      await this.add('bs:sweep', receiver)
+      // A refund of the whole balance closes the channel and resets its totals on chain:
+      // its charges are paid, and its record would only block a reopened channel.
+      if (
+        after.balance !== undefined &&
+        BigInt(after.balance) === 0n &&
+        after.totalClaimed !== undefined &&
+        BigInt(after.totalClaimed) === 0n
+      ) {
+        console.log(
+          'batch-refund closed channel',
+          JSON.stringify({
+            channelId: r.channelId,
+            tx: result.transaction,
+            charged: r.chargedCumulativeAmount,
+          }),
+        )
+        await this.mustManage().storage.delete(`bs:ch:${r.channelId}`)
+        await this.unindex(receiver, r.channelId)
+        r.charges = []
+        return r
+      }
+      // Unknown totals keep the charges; the next claim reads the chain before it retries.
+      const claimed = BigInt(after.totalClaimed ?? r.totalClaimed)
       Object.assign(r, definedOnly(after), { totalClaimed: claimed.toString() })
       r.charges = r.charges.filter((c) => BigInt(c.cumulative) > claimed)
       r.claimNow = undefined
       r.lastClaimError = undefined
       await this.save(r)
-      if (r.charges.length === 0) await this.unindex(getAddress(r.config.receiver), r.channelId)
+      if (r.charges.length === 0) await this.unindex(receiver, r.channelId)
       return r
     })
+    await this.mustManage().wake(this.now())
     const charged = record?.chargedCumulativeAmount ?? checked.charged.toString()
     return {
       ...result,
@@ -587,7 +690,23 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
         // A repeated settle lands here: the charge was committed once and is not committed again.
         return { success: false as const, errorReason: REASONS.cumulativeMismatch, transaction: '' }
       }
+      // A claim may have landed since the check read the chain: never move the claimed total back.
+      const claimedBefore = existing ? BigInt(existing.totalClaimed) : 0n
+      const claimed =
+        claimedBefore > BigInt(snapshot.totalClaimed)
+          ? claimedBefore
+          : BigInt(snapshot.totalClaimed)
       const next = charged + actual
+      // The payer cap again, under the lock: two payments on two channels could both pass the check.
+      const receiver = getAddress(p.channelConfig.receiver)
+      const payer = getAddress(p.channelConfig.payer)
+      const owed = await this.owedBy(receiver, payer, snapshot.channelId)
+      if (
+        actual > 0n &&
+        owed + next - claimed > this.mustManage().limits(receiver).maxUnsettledPerPayer
+      ) {
+        return { success: false as const, errorReason: REASONS.unsettledCap, transaction: '' }
+      }
       const at = this.now()
       const record: ChannelRecord = {
         channelId: snapshot.channelId,
@@ -596,13 +715,14 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
         signedMaxClaimable: p.voucher.maxClaimableAmount,
         signature: p.voucher.signature,
         balance: snapshot.balance,
-        totalClaimed: snapshot.totalClaimed,
+        totalClaimed: claimed.toString(),
         withdrawRequestedAt: snapshot.withdrawRequestedAt,
         refundNonce: snapshot.refundNonce,
         charges: [
           ...(existing?.charges ?? []),
           { at, amount: actual.toString(), cumulative: next.toString() },
         ],
+        ...(existing?.claimNow ? { claimNow: true } : {}),
         ...(existing?.lastClaimError ? { lastClaimError: existing.lastClaimError } : {}),
       }
       await this.save(record)
@@ -614,13 +734,24 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     })
   }
 
-  /** Asks for a run when the seller's limits will next be reached. */
+  /**
+   * Asks for a run when the seller's limits will next be reached. The charge is
+   * already committed, so a failure here is logged, not returned: the next
+   * alarm or payment schedules the run.
+   */
   private async schedule(receiver: Address): Promise<void> {
-    const m = this.mustManage()
-    const records = await this.pending(receiver)
-    if (records.length === 0) return
-    const now = this.now()
-    await m.wake(this.due(receiver, records, now) ? now : this.dueAt(receiver, records))
+    try {
+      const m = this.mustManage()
+      const now = this.now()
+      const ready = (await this.pending(receiver)).filter((r) => retryAt(r) <= now)
+      if (ready.length === 0) return
+      await m.wake(this.due(receiver, ready, now) ? now : this.dueAt(receiver, ready))
+    } catch (error) {
+      console.error(
+        'batch-schedule failed',
+        JSON.stringify({ payTo: receiver, error: errorName(error) }),
+      )
+    }
   }
 
   private due(receiver: Address, records: ChannelRecord[], now: number): boolean {
@@ -661,7 +792,9 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
   /**
    * One `claimWithSignature` for these channels, signed by the authorizer. A
    * failed batch is split in halves until the channel that cannot be claimed
-   * is found, so one bad channel does not hold up the seller's others.
+   * is found, so one bad channel does not hold up the seller's others. Claims
+   * are cumulative on chain, so a claim sent twice never pays twice: the
+   * second one claims nothing more.
    */
   private async claim(
     receiver: Address,
@@ -670,8 +803,20 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     network: PaymentRequirements['network'],
   ): Promise<void> {
     const m = this.mustManage()
-    const targets = records.map((r) => ({ id: r.channelId, to: BigInt(r.chargedCumulativeAmount) }))
-    const claims: BatchSettlementVoucherClaim[] = records.map((r) => ({
+    // A claim sent before whose receipt never came may have landed: read it back first.
+    const unsent: ChannelRecord[] = []
+    for (const r of records) {
+      if (r.lastClaimError?.transaction && (await this.landed(r))) {
+        await this.markClaimed(receiver, [
+          { id: r.channelId, to: BigInt(r.chargedCumulativeAmount) },
+        ])
+      } else {
+        unsent.push(r)
+      }
+    }
+    if (unsent.length === 0) return
+    const targets = unsent.map((r) => ({ id: r.channelId, to: BigInt(r.chargedCumulativeAmount) }))
+    const claims: BatchSettlementVoucherClaim[] = unsent.map((r) => ({
       voucher: { channel: r.config, maxClaimableAmount: r.signedMaxClaimable },
       signature: r.signature,
       totalClaimed: r.chargedCumulativeAmount,
@@ -686,12 +831,20 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
         ),
       )
     } catch (error) {
+      // A full queue is not this claim failing: the run stops and the alarm tries again.
+      if (isBusy(error)) throw error
       result = { success: false, errorReason: errorName(error), transaction: '', network }
     }
+    // A failed claim may still have landed. Retrying it would fail on chain for
+    // good, so a single channel's claimed total is read back before it counts as failed.
+    if (!result.success && unsent.length === 1 && unsent[0] && (await this.landed(unsent[0]))) {
+      result = { ...result, success: true, errorReason: undefined }
+    }
     const amount = targets.reduce(
-      (sum, t, i) => sum + t.to - BigInt(records[i]?.totalClaimed ?? 0),
+      (sum, t, i) => sum + t.to - BigInt(unsent[i]?.totalClaimed ?? 0),
       0n,
     )
+    const message = clip(result.errorMessage)
     console.log(
       'batch-claim',
       JSON.stringify({
@@ -702,31 +855,60 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
         amount: amount.toString(),
         transaction: result.transaction,
         errorReason: result.errorReason,
+        errorMessage: message,
       }),
     )
-    if (!result.success) {
-      if (records.length > 1) {
-        const half = Math.ceil(records.length / 2)
-        await this.claim(receiver, records.slice(0, half), serialize, network)
-        await this.claim(receiver, records.slice(half), serialize, network)
-        return
-      }
-      await this.mutate(async () => {
-        const r = await this.load(targets[0]?.id as Hex)
-        if (!r) return
+    if (result.success) {
+      await this.markClaimed(receiver, targets)
+      return
+    }
+    // Sent, receipt unknown: splitting would send the same claims again before
+    // this one is mined. Wait, then read it back.
+    const pending = result.errorReason === 'settlement_pending' && result.transaction !== ''
+    if (!pending && unsent.length > 1) {
+      const half = Math.ceil(unsent.length / 2)
+      await this.claim(receiver, unsent.slice(0, half), serialize, network)
+      await this.claim(receiver, unsent.slice(half), serialize, network)
+      return
+    }
+    const failed = await this.mutate(async () => {
+      const out: ChannelRecord[] = []
+      for (const { id } of targets) {
+        const r = await this.load(id)
+        if (!r) continue
+        const attempts = r.lastClaimError?.attempts ?? 0
         r.lastClaimError = {
           at: this.now(),
           reason: result.errorReason ?? 'claim failed',
-          attempts: (r.lastClaimError?.attempts ?? 0) + 1,
+          attempts: pending ? Math.max(attempts, 1) : attempts + 1,
+          ...(message ? { message } : {}),
+          ...(pending ? { transaction: result.transaction } : {}),
         }
         await this.save(r)
-      })
-      return
+        out.push(r)
+      }
+      return out
+    })
+    for (const r of failed) {
+      const attempts = r.lastClaimError?.attempts ?? 0
+      if (!pending && (attempts === CLAIM_ALERT_ATTEMPTS || r.withdrawRequestedAt !== 0)) {
+        await this.raise(
+          `batch-settlement claim for ${r.channelId} to ${receiver} failed ${attempts} times` +
+            `${r.withdrawRequestedAt !== 0 ? ' while the payer is withdrawing' : ''}: ${r.lastClaimError?.reason}`,
+        )
+      }
     }
+  }
+
+  /** Records a landed claim: the claimed total moves up, and the charges it covered go. */
+  private async markClaimed(receiver: Address, targets: Array<{ id: Hex; to: bigint }>) {
     await this.mutate(async () => {
       for (const { id, to } of targets) {
         const r = await this.load(id)
-        if (!r) continue
+        if (!r) {
+          console.error('batch-claim landed for a channel with no record', JSON.stringify({ id }))
+          continue
+        }
         const claimed = BigInt(r.totalClaimed) > to ? BigInt(r.totalClaimed) : to
         r.totalClaimed = claimed.toString()
         // Charges committed while the claim was in flight stay for the next one.
@@ -738,6 +920,41 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
       }
       await this.add('bs:sweep', receiver)
     })
+  }
+
+  /** Whether the chain already holds a claim up to the channel's charged total. */
+  private async landed(r: ChannelRecord): Promise<boolean> {
+    const onChain = await this.claimedOnChain(r.channelId)
+    return onChain !== undefined && onChain >= BigInt(r.chargedCumulativeAmount)
+  }
+
+  /** Logs a failure someone must act on, and posts it to the alert webhook when one is set. */
+  private async raise(text: string): Promise<void> {
+    console.error('batch-alert', text)
+    try {
+      await this.managed?.alert?.(text)
+    } catch (error) {
+      console.error('batch-alert not sent', errorName(error))
+    }
+  }
+
+  /** The channel's claimed total on chain, or undefined when the read fails. */
+  private async claimedOnChain(channelId: Hex): Promise<bigint | undefined> {
+    try {
+      const [, totalClaimed] = (await this.chain.readContract({
+        address: BATCH_SETTLEMENT_ADDRESS,
+        abi: batchSettlementABI,
+        functionName: 'channels',
+        args: [channelId],
+      })) as readonly [bigint, bigint]
+      return totalClaimed
+    } catch (error) {
+      console.error(
+        'batch-claim read-back failed',
+        JSON.stringify({ channelId, error: errorName(error) }),
+      )
+      return undefined
+    }
   }
 
   /** Drops a channel that owes nothing from the seller's claim list. */
@@ -781,7 +998,7 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     } catch (error) {
       result = { success: false, errorReason: errorName(error), transaction: '', network }
     }
-    const nothing = !result.success && /nothing_to_settle/.test(result.errorReason ?? '')
+    const nothing = !result.success && result.errorReason === `${R}nothing_to_settle`
     console.log(
       'batch-sweep',
       JSON.stringify({
@@ -791,10 +1008,23 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
         amount: result.amount,
         transaction: result.transaction,
         errorReason: result.errorReason,
+        errorMessage: clip(result.errorMessage),
       }),
     )
+    const failures = `bs:sweepfail:${receiver}`
     if (result.success || nothing) {
-      await this.mutate(() => this.remove('bs:sweep', receiver))
+      await this.mutate(async () => {
+        await this.remove('bs:sweep', receiver)
+        await this.mustManage().storage.delete(failures)
+      })
+      return
+    }
+    const attempts = ((await this.mustManage().storage.get<number>(failures)) ?? 0) + 1
+    await this.mustManage().storage.put(failures, attempts)
+    if (attempts === CLAIM_ALERT_ATTEMPTS) {
+      await this.raise(
+        `batch-settlement sweep to ${receiver} failed ${attempts} times: ${result.errorReason}`,
+      )
     }
   }
 
@@ -831,7 +1061,7 @@ export class TgbpBatchSettlementScheme extends BatchSettlementEvmScheme {
     return owed
   }
 
-  /** The seller's channels with charges above their claimed total; drops the rest from its index. */
+  /** The seller's indexed channels that still hold charges; `claimDue` unindexes the rest. */
   private async pending(receiver: string): Promise<ChannelRecord[]> {
     const out: ChannelRecord[] = []
     for (const id of await this.list(`bs:recv:${receiver}`)) {
@@ -955,10 +1185,20 @@ function randomId(): string {
   return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`
 }
 
+/** A library error message fit to log: no URLs (an RPC URL can carry a key), and short. */
+function clip(message: string | undefined): string | undefined {
+  return message?.replace(/https?:\/\/\S+/g, '<url>').slice(0, 300)
+}
+
 function errorName(error: unknown): string {
   return error instanceof Error
     ? `${error.name}: ${error.message.replace(/https?:\/\/\S+/g, '<url>')}`
     : String(error)
+}
+
+/** The settlement queue's `Busy`, matched by name: facilitator.ts imports this file. */
+function isBusy(error: unknown): boolean {
+  return error instanceof Error && error.name === 'Busy'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
