@@ -50,7 +50,7 @@ import { Mppx } from 'mppx/client'
 import { createPublicClient, createWalletClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { baseSepolia } from 'viem/chains'
-import { tgbpMppClientMethod } from './examples/x402-seller/mpp.ts'
+import { retryPendingMpp, tgbpMppClientMethod } from './examples/x402-seller/mpp.ts'
 import { getEvmToken } from './src/registry/index.ts'
 
 const transport = http('https://sepolia.base.org')
@@ -67,13 +67,14 @@ const { fetch } = Mppx.create({
       maxAmount: 5n * 10n ** 16n, // 5p: tGBP has 18 decimals
     }),
   ],
+  fetch: retryPendingMpp(), // resend the same credential while settlement is pending
   polyfill: false,
 })
 const response = await fetch('http://127.0.0.1:4021/quote')
 console.log(response.status, response.headers.get('Payment-Receipt'), await response.json())
 ```
 
-The `tgbp` client method has no spend policy. An agent should pay through its own limits, or through the kit's x402 client, which runs behind one.
+While the settlement is pending the seller answers 503. `retryPendingMpp` sends the same credential again; calling `fetch` again instead would sign a second payment. The `tgbp` client method has no spend policy. An agent should pay through its own limits, or through the kit's x402 client, which runs behind one.
 
 ## Community
 

@@ -28,7 +28,7 @@ import type { ClientEvmSigner } from '@x402/evm'
 import { ExactEvmScheme } from '@x402/evm/exact/client'
 import { declareEip2612GasSponsoringExtension } from '@x402/extensions'
 import type { Request as ExpressRequest, NextFunction, RequestHandler, Response } from 'express'
-import { Credential, Errors, Method, Receipt, z } from 'mppx'
+import { Credential, Errors, Expires, Method, Receipt, z } from 'mppx'
 import { Mppx } from 'mppx/server'
 import { getAddress, isAddressEqual, type PublicClient, type WalletClient } from 'viem'
 
@@ -37,6 +37,7 @@ import {
   PAYMENT_ALREADY_SETTLED,
   SETTLEMENT_PENDING,
   SETTLEMENT_RETRY_AFTER_SECONDS,
+  settleOnce,
 } from '../../src/x402/settlement.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
@@ -106,18 +107,22 @@ export function toRequirements(request: TgbpChargeRequest): PaymentRequirements 
  * here and the middleware answers 503 instead: a 402 asks the buyer to pay
  * again while the first payment may still land.
  */
-const settlementState = new AsyncLocalStorage<{ pending: boolean }>()
+const settlementState = new AsyncLocalStorage<{ pending: boolean; transaction: string }>()
+
+// A challenge outlives its payment window by this much, as settleOnce keeps its
+// record, so a buyer can still retry a pending payment with the same credential.
+const CHALLENGE_GRACE_SECONDS = 600
 
 /**
  * The server side of `tgbp`: verifies a credential with the facilitator, then
- * settles it, before the route runs.
+ * settles it, before the route runs. Only `mppAlongsideX402` uses it, because
+ * only that middleware turns a pending settlement into 503.
  *
- * Pass the same `settleOnce` facilitator the x402 middleware uses, so a
- * payment that bought a response over one protocol is refused over the other.
- * A pending settlement is refused here too; `mppAlongsideX402` answers it
- * with 503 and `Retry-After`, and the buyer retries with the same credential.
+ * A payment that already bought a response is refused as a replayed
+ * credential, which the mppx client treats as final; any other refusal is a
+ * failed verification, which the mppx client answers with a new payment.
  */
-export function tgbpMppServerMethod(facilitator: FacilitatorClient) {
+function tgbpMppServerMethod(facilitator: FacilitatorClient) {
   return Method.toServer(tgbpCharge, {
     async verify({ credential }) {
       const requirements = toRequirements(credential.challenge.request)
@@ -131,6 +136,9 @@ export function tgbpMppServerMethod(facilitator: FacilitatorClient) {
           : { extensions: credential.payload.extensions }),
       }
       const verified = await facilitator.verify(payment, requirements)
+      if (!verified.isValid && verified.invalidReason === PAYMENT_ALREADY_SETTLED) {
+        throw new Errors.CredentialReplayedError({ reason: PAYMENT_ALREADY_SETTLED })
+      }
       if (!verified.isValid) {
         throw new Errors.VerificationFailedError({
           reason: verified.invalidReason ?? verified.invalidMessage ?? 'payment refused',
@@ -139,8 +147,15 @@ export function tgbpMppServerMethod(facilitator: FacilitatorClient) {
       const settled = await facilitator.settle(payment, requirements)
       if (!settled.success && settled.errorReason === SETTLEMENT_PENDING) {
         const state = settlementState.getStore()
-        if (state !== undefined) state.pending = true
+        // Outside the middleware a pending payment would go out as a 402, which asks for a second payment.
+        if (state === undefined)
+          throw new Error('a tgbp settlement is pending outside mppAlongsideX402')
+        state.pending = true
+        state.transaction = settled.transaction
         throw new Errors.VerificationFailedError({ reason: SETTLEMENT_PENDING })
+      }
+      if (!settled.success && settled.errorReason === PAYMENT_ALREADY_SETTLED) {
+        throw new Errors.CredentialReplayedError({ reason: PAYMENT_ALREADY_SETTLED })
       }
       if (!settled.success) {
         throw new Errors.VerificationFailedError({
@@ -168,7 +183,11 @@ export interface TgbpMppRoute {
 
 export interface MppAlongsideX402Options {
   token: EvmTokenDeployment
-  /** The `settleOnce` facilitator the x402 middleware also uses. */
+  /**
+   * Verifies and settles payments. The middleware wraps it with `settleOnce`;
+   * pass the x402 middleware the same wrapped facilitator, so a payment that
+   * bought a response over one protocol is refused over the other.
+   */
   facilitator: FacilitatorClient
   /** Paid routes, keyed like `'GET /quote'`, priced as the x402 routes are. */
   routes: Record<string, TgbpMppRoute>
@@ -178,8 +197,9 @@ export interface MppAlongsideX402Options {
   x402: RequestHandler
 }
 
-function routeKey(req: ExpressRequest): string {
-  return `${req.method.toUpperCase()} ${req.path}`
+/** `METHOD /path`, matched the way Express matches by default: any case, trailing slash optional. */
+function routeKey(method: string, path: string): string {
+  return `${method.toUpperCase()} ${path.toLowerCase().replace(/\/+$/, '') || '/'}`
 }
 
 function toFetchRequest(req: ExpressRequest): globalThis.Request {
@@ -210,6 +230,10 @@ async function sendFetchResponse(res: Response, response: globalThis.Response): 
  *   `Payment-Receipt`. A refused or replayed credential gets 402 and a fresh
  *   challenge; a pending settlement gets 503 with `Retry-After`.
  * - Anything else goes to the x402 middleware, unchanged.
+ *
+ * Over MPP the buyer has paid before the route runs, so a route that fails
+ * afterwards keeps the payment and sends no response, and a retry of the
+ * credential is refused. Keep paid routes simple enough not to fail.
  */
 export function mppAlongsideX402({
   token,
@@ -218,11 +242,15 @@ export function mppAlongsideX402({
   secretKey = randomBytes(32).toString('hex'),
   x402,
 }: MppAlongsideX402Options): RequestHandler {
-  const mppx = Mppx.create({ methods: [tgbpMppServerMethod(facilitator)], secretKey })
-  const charges = new Map<string, ReturnType<typeof mppx.charge>>()
+  const mppx = Mppx.create({ methods: [tgbpMppServerMethod(settleOnce(facilitator))], secretKey })
+  const charges = new Map<string, () => ReturnType<typeof mppx.charge>>()
   for (const [route, { amount, payTo, description, maxTimeoutSeconds = 300 }] of Object.entries(
     routes,
   )) {
+    const [method, path] = route.split(' ')
+    if (method === undefined || path === undefined) {
+      throw new TypeError(`${route}: key routes like 'GET /quote'`)
+    }
     if (
       !Number.isInteger(maxTimeoutSeconds) ||
       maxTimeoutSeconds <= 0 ||
@@ -233,8 +261,8 @@ export function mppAlongsideX402({
       )
     }
     if (amount <= 0n) throw new RangeError(`${route}: amount must be greater than zero`)
-    charges.set(
-      route,
+    // Built per request: the challenge's expiry is a fixed time, counted from when it is issued.
+    charges.set(routeKey(method, path), () =>
       mppx.charge({
         amount: amount.toString(),
         currency: token.address,
@@ -246,28 +274,37 @@ export function mppAlongsideX402({
           ...TGBP_EIP712_DOMAIN,
           maxTimeoutSeconds,
         },
+        expires: Expires.seconds(maxTimeoutSeconds + CHALLENGE_GRACE_SECONDS),
       }),
     )
   }
+  // The x402 middleware is async; a rejection goes to Express, not to the process.
+  const toX402 = (req: ExpressRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(x402(req, res, next)).catch(next)
+  }
 
   return (req, res, next: NextFunction) => {
-    const charge = charges.get(routeKey(req))
+    const charge = charges.get(routeKey(req.method, req.path))
     if (charge === undefined) {
-      x402(req, res, next)
+      toX402(req, res, next)
       return
     }
     const authorization = req.get('authorization')
     const paysOverMpp = authorization !== undefined && /^payment\s/i.test(authorization)
     if (!paysOverMpp && req.get('payment-signature') !== undefined) {
-      x402(req, res, next)
+      toX402(req, res, next)
       return
     }
-    const state = { pending: false }
+    const state = { pending: false, transaction: '' }
     settlementState
-      .run(state, () => charge(toFetchRequest(req)))
+      .run(state, () => charge()(toFetchRequest(req)))
       .then(async (result) => {
         if (result.status === 402) {
           if (state.pending) {
+            console.error('tGBP MPP: settlement pending; the buyer should retry', {
+              route: routeKey(req.method, req.path),
+              transaction: state.transaction,
+            })
             res
               .status(503)
               .set('Retry-After', String(SETTLEMENT_RETRY_AFTER_SECONDS))
@@ -281,7 +318,7 @@ export function mppAlongsideX402({
           // Unpaid: offer MPP next to the x402 terms in one 402.
           const challenge = result.challenge.headers.get('www-authenticate')
           if (challenge !== null) res.setHeader('WWW-Authenticate', challenge)
-          x402(req, res, next)
+          toX402(req, res, next)
           return
         }
         const receipt = result.withReceipt(new globalThis.Response(null)).headers
@@ -343,9 +380,10 @@ export function tgbpMppClientMethod({
       if (BigInt(requirements.amount) > maxAmount) {
         throw new Error(`the challenge asks ${requirements.amount} base units, above ${maxAmount}`)
       }
-      if (requirements.maxTimeoutSeconds > MAX_PAYMENT_WINDOW_SECONDS) {
+      const window = requirements.maxTimeoutSeconds
+      if (!Number.isInteger(window) || window <= 0 || window > MAX_PAYMENT_WINDOW_SECONDS) {
         throw new Error(
-          `the challenge asks for a ${requirements.maxTimeoutSeconds}s payment window`,
+          `the challenge asks for a ${window}s payment window; the limit is ${MAX_PAYMENT_WINDOW_SECONDS}s`,
         )
       }
       const paymentRequired: PaymentRequired = {
@@ -367,4 +405,27 @@ export function tgbpMppClientMethod({
   })
 }
 
-export { PAYMENT_ALREADY_SETTLED }
+/**
+ * Wraps a fetch so a paid MPP request answered 503 with `Retry-After` is sent
+ * again with the same credential, until the settlement confirms or fails.
+ * Pass it to `Mppx.create({ fetch })`: calling the mppx fetch again instead
+ * starts over, and signs a second payment while the first may still land.
+ */
+export function retryPendingMpp(
+  fetchFn: typeof globalThis.fetch = globalThis.fetch,
+  attempts = 30,
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const request = new globalThis.Request(input, init)
+    const paid = /^payment\s/i.test(request.headers.get('authorization') ?? '')
+    let response = await fetchFn(request.clone())
+    for (let attempt = 1; paid && response.status === 503 && attempt < attempts; attempt++) {
+      const wait = Number(response.headers.get('retry-after'))
+      if (!Number.isFinite(wait) || wait < 0) break
+      await response.body?.cancel()
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000))
+      response = await fetchFn(request.clone())
+    }
+    return response
+  }
+}

@@ -17,7 +17,7 @@ import {
 import { foundry } from 'viem/chains'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { tgbpCharge, tgbpMppClientMethod } from '../examples/x402-seller/mpp.js'
+import { retryPendingMpp, tgbpCharge, tgbpMppClientMethod } from '../examples/x402-seller/mpp.js'
 import { sellerApp } from '../examples/x402-seller/seller.js'
 import type { EvmTokenDeployment } from '../src/evm/index.js'
 import { TGBP_BASE_SEPOLIA } from '../src/x402/server.js'
@@ -161,14 +161,55 @@ describe('the seller example over MPP and x402', () => {
     expect(await response.text()).not.toContain('GBP is the currency')
   })
 
-  it('refuses a replayed credential that already bought a quote', async () => {
+  it('refuses a replayed credential that already bought a quote, as final', async () => {
     const authorization = await credential()
     expect((await payWith(authorization)).status).toBe(200)
 
     const replay = await payWith(authorization)
     expect(replay.status).toBe(402)
-    expect(await replay.text()).not.toContain('GBP is the currency')
+    const body = await replay.text()
+    expect(body).not.toContain('GBP is the currency')
+    // invalid-challenge, not verification-failed: the mppx client does not pay again.
+    expect(body).toContain('invalid-challenge')
     expect(fake.calls.settle).toHaveLength(1)
+  })
+
+  it('offers MPP on the paths Express matches to the route', async () => {
+    for (const path of ['/quote/', '/Quote']) {
+      const unpaid = await fetch(`${seller.url}${path}`)
+      expect(unpaid.status).toBe(402)
+      expect(unpaid.headers.get('WWW-Authenticate')).toMatch(/method="tgbp"/)
+    }
+  })
+
+  it('keeps a challenge valid for the payment window plus the retry grace', async () => {
+    const unpaid = await fetch(`${seller.url}/quote`)
+    const challenge = Challenge.fromResponse(unpaid, { methods: [tgbpCharge] })
+    const seconds = (Date.parse(challenge.expires ?? '') - Date.now()) / 1000
+    expect(seconds).toBeGreaterThan(890)
+    expect(seconds).toBeLessThanOrEqual(900)
+  })
+
+  it('resends the same credential while settlement is pending, and pays once', async () => {
+    fake.pend()
+    const { fetch: mppFetch } = Mppx.create({
+      methods: [clientMethod()],
+      fetch: retryPendingMpp(),
+      polyfill: false,
+    })
+    setTimeout(() => fake.pend(false), 1_000)
+    const response = await mppFetch(`${seller.url}/quote`)
+    expect(response.status).toBe(200)
+    expect(Receipt.fromResponse(response)).toMatchObject({ reference: SETTLE_HASH })
+    const nonces = new Set(
+      fake.calls.settle.map(
+        (payment) =>
+          (payment.payload as { permit2Authorization: { nonce: string } }).permit2Authorization
+            .nonce,
+      ),
+    )
+    expect(fake.calls.settle.length).toBeGreaterThan(1)
+    expect(nonces.size).toBe(1)
   })
 
   it('refuses the same signed payment over x402 once it bought a quote over MPP', async () => {

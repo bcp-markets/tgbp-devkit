@@ -86,6 +86,9 @@ function pending(
   }
 }
 
+// The facilitators settleOnce made, so wrapping one again returns it.
+const wrapped = new WeakSet<FacilitatorClient>()
+
 /**
  * Wraps a facilitator so each payment settles at most once and buys at most
  * one response.
@@ -264,8 +267,6 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
   wrapped.add(once)
   return once
 }
-
-const wrapped = new WeakSet<FacilitatorClient>()
 
 /**
  * The x402 HTTP server, with a pending settlement answered as HTTP 503 and

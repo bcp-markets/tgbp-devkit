@@ -48,7 +48,7 @@ import { createTgbpMcpServer } from '../../src/mcp/server.js'
 import { getEvmToken } from '../../src/registry/index.js'
 import { createTgbpPaymentFetch } from '../../src/x402/client.js'
 import { penceToBaseUnits } from '../../src/x402/server.js'
-import { tgbpMppClientMethod } from '../x402-seller/mpp.js'
+import { retryPendingMpp, tgbpMppClientMethod } from '../x402-seller/mpp.js'
 import { QUOTE_PENCE, sellerApp } from '../x402-seller/seller.js'
 
 const { values } = parseArgs({
@@ -194,6 +194,8 @@ async function payFor(url: string, policy: SpendPolicy, ledgerPath: string): Pro
   if (values.mpp) {
     const { fetch: mppFetch } = Mppx.create({
       methods: [tgbpMppClientMethod({ publicClient, walletClient, token, maxAmount: price })],
+      // A pending settlement answers 503: resend the same credential, never pay again.
+      fetch: retryPendingMpp(),
       polyfill: false,
     })
     const response = await mppFetch(url)
