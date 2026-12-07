@@ -1245,17 +1245,28 @@ describe('tgbp_x402_pay', () => {
     expect(await ledger()).toBe('')
   })
 
-  it('names the time limit when a payment runs out of time while the owner decides, and records nothing', async () => {
-    // The tool's 45-second limit, ended by the test once the owner has been asked.
+  /** Runs `fn` with the tool's 45-second limit replaced by one the test ends through `endLimit`. */
+  const withToolLimit = async (fn: (endLimit: () => void) => Promise<void>) => {
     const limit = new AbortController()
     const timeout = AbortSignal.timeout.bind(AbortSignal)
     const spy = vi
       .spyOn(AbortSignal, 'timeout')
       .mockImplementation((ms) => (ms === 45_000 ? limit.signal : timeout(ms)))
     try {
+      await fn(() =>
+        limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')),
+      )
+    } finally {
+      spy.mockRestore()
+    }
+  }
+
+  it('names the time limit when a payment runs out of time while the owner decides, and records nothing', () =>
+    withToolLimit(async (endLimit) => {
       const client = await connectX402(x402Policy(), 'never')
+      // The limit ends once the owner has been asked, and the owner never answers.
       client.setRequestHandler('elicitation/create', () => {
-        limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+        endLimit()
         return new Promise(() => {})
       })
       const { isError, body } = await call(client, 'tgbp_x402_pay', {
@@ -1269,23 +1280,14 @@ describe('tgbp_x402_pay', () => {
       expect(body.message).toContain('nothing was paid')
       expect(signTypedData).not.toHaveBeenCalled()
       expect(await ledger()).toBe('')
-    } finally {
-      spy.mockRestore()
-    }
-  })
+    }))
 
-  it('signs and records nothing when the owner approves after the tool has run out of time', async () => {
-    // The tool's 45-second limit, ended by the test once the owner has been asked.
-    const limit = new AbortController()
-    const timeout = AbortSignal.timeout.bind(AbortSignal)
-    const spy = vi
-      .spyOn(AbortSignal, 'timeout')
-      .mockImplementation((ms) => (ms === 45_000 ? limit.signal : timeout(ms)))
-    try {
+  it('signs and records nothing when the owner approves after the tool has run out of time', () =>
+    withToolLimit(async (endLimit) => {
       const client = await connectX402(x402Policy(), 'never')
       // The owner approves, but only after the limit has passed.
       client.setRequestHandler('elicitation/create', async () => {
-        limit.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+        endLimit()
         await new Promise((resolve) => setImmediate(resolve))
         return { action: 'accept', content: { approve: true } }
       })
@@ -1301,10 +1303,7 @@ describe('tgbp_x402_pay', () => {
       await new Promise((resolve) => setImmediate(resolve))
       expect(signTypedData).not.toHaveBeenCalled()
       expect(await ledger()).toBe('')
-    } finally {
-      spy.mockRestore()
-    }
-  })
+    }))
 
   it('asks only before the first payment to a service', async () => {
     const quote = { url: `${paid.url}/quote`, maxPence: 5, reason: 'a quote for the user' }
