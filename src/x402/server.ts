@@ -1,6 +1,11 @@
 import type { FacilitatorClient, RouteConfig } from '@x402/core/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
-import type { AssetAmount } from '@x402/core/types'
+import type {
+  AssetAmount,
+  PaymentRequirements,
+  SchemeNetworkServer,
+  SupportedKind,
+} from '@x402/core/types'
 import { ExactEvmScheme } from '@x402/evm/exact/server'
 import { paymentMiddlewareFromHTTPServer } from '@x402/express'
 import { declareEip2612GasSponsoringExtension } from '@x402/extensions'
@@ -17,12 +22,6 @@ import {
   X402_ORG_FACILITATOR_URL,
   x402Network,
 } from './token.js'
-
-// `@x402/svm` and `@solana/kit` are optional peers that only a Solana seller installs.
-const svm = await import('@x402/svm/exact/server').catch((cause: unknown) => {
-  if (isMissingPackage(cause)) return undefined
-  throw cause
-})
 
 export {
   PAYMENT_ALREADY_SETTLED,
@@ -76,7 +75,7 @@ export interface TgbpPaymentMiddlewareOptions {
   routes: Record<string, TgbpRoutePrice>
   /**
    * Defaults to tGBP on Base Sepolia. `TGBP_SOLANA_DEVNET` charges on Solana
-   * devnet, and needs the `@x402/svm` and `@solana/kit` packages.
+   * devnet.
    */
   token?: TokenDeployment
   /**
@@ -121,11 +120,6 @@ export function tgbpPaymentMiddleware({
   if (facilitator === undefined && token.network !== 'testnet') {
     throw new TypeError(`tGBP on ${token.chain} is a mainnet token; pass a mainnet facilitator`)
   }
-  if (token.family === 'solana' && svm === undefined) {
-    throw new Error(
-      `x402 on ${token.chain} needs the @x402/svm and @solana/kit packages; install them`,
-    )
-  }
   const network = x402Network(token)
   const config: Record<string, RouteConfig> = {}
   for (const [route, { pence, payTo, description, mimeType, maxTimeoutSeconds }] of Object.entries(
@@ -153,10 +147,7 @@ export function tgbpPaymentMiddleware({
   }
   const server = new x402ResourceServer(
     settleOnce(facilitator ?? new HTTPFacilitatorClient({ url: X402_ORG_FACILITATOR_URL })),
-  ).register(
-    network,
-    token.family === 'evm' || svm === undefined ? new ExactEvmScheme() : new svm.ExactSvmScheme(),
-  )
+  ).register(network, token.family === 'evm' ? new ExactEvmScheme() : exactSolanaServerScheme())
   return paymentMiddlewareFromHTTPServer(
     new TgbpHTTPResourceServer(server, config),
     undefined,
@@ -182,12 +173,31 @@ function payee(route: string, payTo: string, token: TokenDeployment): string {
   return payTo
 }
 
-/** True when `cause` is a failed import of `@x402/svm` or `@solana/kit`, which a seller may leave out. */
-function isMissingPackage(cause: unknown): boolean {
-  return (
-    (cause as { code?: unknown }).code === 'ERR_MODULE_NOT_FOUND' &&
-    /Cannot find package '(@x402\/svm|@solana\/)/.test(
-      String((cause as { message?: unknown }).message),
-    )
-  )
+/**
+ * The x402 exact scheme on Solana, seller side. A route's price is always an
+ * explicit tGBP amount, so the scheme passes it through, and it adds the
+ * facilitator's fee payer from the facilitator's supported kinds to the
+ * terms. It needs no Solana package: the facilitator verifies and submits
+ * the transaction.
+ */
+function exactSolanaServerScheme(): SchemeNetworkServer {
+  return {
+    scheme: 'exact',
+    defaultAssetTransferMethod: 'default',
+    paymentFlows: {
+      default: { supported: ['authorization', 'upfront'], default: 'authorization' },
+    },
+    async parsePrice(price) {
+      if (typeof price !== 'object' || price === null || !('asset' in price)) {
+        throw new TypeError('a Solana tGBP price must be an explicit token amount')
+      }
+      return { amount: price.amount, asset: price.asset, extra: price.extra ?? {} }
+    },
+    async enhancePaymentRequirements(
+      requirements: PaymentRequirements,
+      kind: SupportedKind,
+    ): Promise<PaymentRequirements> {
+      return { ...requirements, extra: { ...requirements.extra, feePayer: kind.extra?.feePayer } }
+    },
+  }
 }

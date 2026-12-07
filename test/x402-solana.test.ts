@@ -50,6 +50,7 @@ const FIVE_PENCE = 50_000_000n
 const BLOCKHASH = 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N'
 const LAST_VALID_BLOCK_HEIGHT = 1_000n
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111'
+const PAYER_EVM = '0x2222222222222222222222222222222222222222'
 
 let accounts: Map<Address, Uint8Array>
 let payer: KeyPairSigner
@@ -204,23 +205,45 @@ describe('tgbpPaymentMiddleware on Solana', () => {
 })
 
 describe('paymentKey on Solana', () => {
-  const payment = (transaction: string): PaymentPayload =>
+  const payment = (transaction: string, extra: Record<string, unknown> = {}): PaymentPayload =>
     ({
       x402Version: 2,
       accepted: { network: NETWORK },
-      payload: { transaction },
+      payload: { transaction, ...extra },
     }) as unknown as PaymentPayload
-  // One signature slot, then a message.
-  const wire = (signature: number, message: number[]) =>
-    Buffer.from([1, ...new Array(64).fill(signature), ...message])
+  /** A wire transaction: the fee payer's slot, the payer's signature, then the message. */
+  const wire = (feePayerSlot: number, payerSignature: number, tail: number[] = [7, 8, 9]) =>
+    Buffer.from([
+      2,
+      ...new Array(64).fill(feePayerSlot),
+      ...new Array(64).fill(payerSignature),
+      ...tail,
+    ])
 
-  it('keys a payment by its transaction message, whatever its signatures or base64 spelling', () => {
-    const key = paymentKey(payment(wire(0, [7, 8, 9]).toString('base64')))
-    expect(paymentKey(payment(wire(1, [7, 8, 9]).toString('base64')))).toBe(key)
+  it("keys a payment by its payer's signature, whatever fills the fee payer's slot or follows the message", () => {
+    const key = paymentKey(payment(wire(0, 5).toString('base64')))
+    expect(paymentKey(payment(wire(1, 5).toString('base64')))).toBe(key)
+    expect(paymentKey(payment(wire(0, 5, [7, 8, 9, 0, 0]).toString('base64')))).toBe(key)
     // Base64 without its padding decodes to the same bytes.
-    expect(paymentKey(payment(wire(0, [7, 8, 9]).toString('base64').replace(/=+$/, '')))).toBe(key)
-    expect(paymentKey(payment(wire(0, [7, 8, 10]).toString('base64')))).not.toBe(key)
+    expect(paymentKey(payment(wire(0, 5).toString('base64').replace(/=+$/, '')))).toBe(key)
+    // A signature count spelt in two bytes is the same count.
+    const long = wire(0, 5)
+    expect(
+      paymentKey(
+        payment(Buffer.concat([Buffer.from([0x82, 0x00]), long.subarray(1)]).toString('base64')),
+      ),
+    ).toBe(key)
+    expect(paymentKey(payment(wire(0, 6).toString('base64')))).not.toBe(key)
     expect(key.startsWith(`svm:${NETWORK}:`)).toBe(true)
+  })
+
+  it('ignores a Permit2 authorization on a Solana payment, so a fake nonce cannot make a new key', () => {
+    const transaction = wire(0, 5).toString('base64')
+    const key = paymentKey(payment(transaction))
+    for (const nonce of ['1', '2']) {
+      const forged = payment(transaction, { permit2Authorization: { from: PAYER_EVM, nonce } })
+      expect(paymentKey(forged)).toBe(key)
+    }
   })
 })
 
@@ -340,6 +363,16 @@ describe('createTgbpSolanaPaymentFetch', () => {
     const signature = tx.signatures[payer.address]
     if (!signature) throw new Error('the payer did not sign')
     expect(await verifySignature(payer.keyPair.publicKey, signature, tx.messageBytes)).toBe(true)
+  })
+
+  it('signs two equal payments on one blockhash as two transactions', async () => {
+    await pay()(`${server.url}/quote`)
+    await pay()(`${server.url}/quote`)
+    const [first, second] = fake.calls.settle.map(
+      (payload) => (payload.payload as { transaction: string }).transaction,
+    )
+    expect(first).toBeDefined()
+    expect(second).not.toBe(first)
   })
 
   it("builds a payment x402's own Solana facilitator verifies", async () => {

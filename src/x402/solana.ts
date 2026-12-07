@@ -30,7 +30,7 @@ import {
 } from '../solana/accounts.js'
 
 const COMPUTE_BUDGET_PROGRAM = address('ComputeBudget111111111111111111111111111111')
-/** The compute unit limit and price x402's own Solana client sets. */
+/** The compute unit price x402's own Solana client sets, and the floor of the limit it sets. */
 const COMPUTE_UNIT_LIMIT = 20_000
 const COMPUTE_UNIT_PRICE_MICROLAMPORTS = 1n
 const COMMITMENT: Commitment = 'confirmed'
@@ -85,6 +85,10 @@ export async function assertCanPay(
  * named in `extra.feePayer` pays the fee and signs last; the payer signs only
  * the transfer. The blockhash comes from `rpc`, never from the server's terms.
  *
+ * x402's client makes each transaction unique with a random memo. Here a
+ * random compute unit limit above 20,000 does it instead, so two equal
+ * payments built on one blockhash are still two transactions.
+ *
  * `signed()` returns the last payment the scheme built. One payment fetch
  * builds one payment at a time, so it is the one just signed.
  */
@@ -105,7 +109,7 @@ export function exactSolanaScheme(
         associatedTokenAccount(token, address(requirements.payTo)),
       ])
       const instructions: Instruction[] = [
-        computeBudget(2, u32(COMPUTE_UNIT_LIMIT)),
+        computeBudget(2, u32(COMPUTE_UNIT_LIMIT + randomU16())),
         computeBudget(3, u64(COMPUTE_UNIT_PRICE_MICROLAMPORTS)),
         getTransferCheckedInstruction({
           source,
@@ -134,6 +138,10 @@ export function exactSolanaScheme(
 
 function computeBudget(discriminator: number, value: Uint8Array): Instruction {
   return { programAddress: COMPUTE_BUDGET_PROGRAM, data: new Uint8Array([discriminator, ...value]) }
+}
+
+function randomU16(): number {
+  return crypto.getRandomValues(new Uint16Array(1))[0] ?? 0
 }
 
 function u32(value: number): Uint8Array {

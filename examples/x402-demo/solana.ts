@@ -149,14 +149,14 @@ async function main(): Promise<void> {
       guard: createSpendGuard({ policy, ledgerPath, approver: async () => true }),
     })
     const { response, settlement } = await pay(url, undefined, { reason: 'a sterling quote' })
-    const signature = settlement?.transaction as Signature | undefined
-    console.log(`Settlement: https://explorer.solana.com/tx/${signature}?cluster=devnet`)
     console.log(`API response ${response.status}:`, await response.text())
     check(response.status === 200, 'the paid request got the API response')
-    if (!signature) {
+    if (!settlement?.transaction) {
       check(false, 'the facilitator reported a transaction signature')
       return
     }
+    const signature = settlement.transaction as Signature
+    console.log(`Settlement: https://explorer.solana.com/tx/${signature}?cluster=devnet`)
 
     const tx = await settled(signature)
     check(tx?.ok === true, 'the settlement transaction succeeded on Solana devnet')

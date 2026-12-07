@@ -566,12 +566,11 @@ method is example code, not part of the published kit, and its client side has n
 ### x402 on Solana devnet
 
 Pass `TGBP_SOLANA_DEVNET` as the token to charge in the tGBP SPL mint, which has 9 decimals, so
-5p is 50,000,000 base units. The server needs `@x402/svm` and `@solana/kit` as well, and the
-client needs `@solana/kit` and `@solana-program/token`:
+5p is 50,000,000 base units. The server needs no Solana package. The client needs
+`@solana/kit` and `@solana-program/token` as well:
 
 ```sh
-npm install @bcptechnologies/tgbp-kit viem @x402/core @x402/evm @x402/extensions @x402/express @x402/svm @solana/kit express  # server
-npm install @bcptechnologies/tgbp-kit viem @x402/core @x402/evm @solana/kit @solana-program/token                           # client
+npm install @bcptechnologies/tgbp-kit viem @x402/core @x402/evm @solana/kit @solana-program/token  # client
 ```
 
 ```ts
@@ -607,7 +606,8 @@ ledger entry, the redirect checks and the errors. What differs:
 - **The payment is one token transfer.** The client signs a transaction of exactly three
   instructions: a compute unit limit, a compute unit price, and one tGBP `transferChecked`. It
   adds no Memo, unlike x402's own Solana client. A wallet policy that reads a single SPL
-  transfer can then check the amount and the payee.
+  transfer can then check the amount and the payee. A random compute unit limit keeps two equal
+  payments on one blockhash apart, as the memo would.
 - **The payer needs no SOL.** The facilitator's fee payer, named in the offer's `extra.feePayer`,
   pays the fee and signs last. The client refuses an offer that names the payer as fee payer, or
   that asks for a memo.
@@ -616,11 +616,11 @@ ledger entry, the redirect checks and the errors. What differs:
   `ADDRESS_BANNED` when either token account is frozen, and `INSUFFICIENT_BALANCE`.
 - **A payment expires with its blockhash.** The client takes the blockhash from its own RPC,
   never from the server's terms. A signed payment can land until `error.details.lastValidBlockHeight`,
-  about a minute after signing, so check the payer's balance or wait past that block height before
-  you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
+  about a minute after signing, so check the payer's balance or wait until the `confirmed` block
+  height passes it before you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
 
-The middleware identifies a Solana payment by its transaction message, so each one settles at most
-once, however its signatures or base64 are spelt. `quoteTgbpPayment(url, undefined, { token:
+The middleware identifies a Solana payment by its payer's signatures, so each one settles at most
+once, however its transaction or base64 is spelt. `quoteTgbpPayment(url, undefined, { token:
 TGBP_SOLANA_DEVNET })` reads a Solana route's price.
 
 `pnpm x402:solana-demo --pay-to <wallet>` runs the whole flow on Solana devnet: a fresh payer

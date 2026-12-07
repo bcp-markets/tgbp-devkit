@@ -280,8 +280,10 @@ export interface TgbpSolanaPaymentFetchOptions {
  *
  * A signed transaction can land until its blockhash expires, about a minute
  * after signing: `details.lastValidBlockHeight` is the last block height it
- * can land in. Check the payer's balance or wait past that height before
- * retrying a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
+ * can land in. Check the payer's balance, or wait until the block height at
+ * `confirmed` commitment passes that height, before retrying a
+ * `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment. An offer's
+ * `maxTimeoutSeconds` cannot outlast the blockhash.
  *
  * It needs the `@solana/kit` and `@solana-program/token` packages, and loads
  * them on the first payment.
@@ -304,10 +306,14 @@ export function createTgbpSolanaPaymentFetch({
   const limit = penceToBaseUnits(maxPencePerRequest, token)
   let solana: Promise<{ scheme: SolanaScheme; module: typeof import('./solana.js') }> | undefined
   const load = () => {
-    solana ??= loadSolana().then((module) => ({
-      module,
-      scheme: module.exactSolanaScheme(rpc, signer, token),
-    }))
+    solana ??= loadSolana().then(
+      (module) => ({ module, scheme: module.exactSolanaScheme(rpc, signer, token) }),
+      (error: unknown) => {
+        // The next payment tries again, so installing the packages needs no new fetch.
+        solana = undefined
+        throw error
+      },
+    )
     return solana
   }
   let signing: x402HTTPClient | undefined
@@ -365,7 +371,7 @@ async function loadSolana(): Promise<typeof import('./solana.js')> {
   } catch (cause) {
     const missing =
       (cause as { code?: unknown }).code === 'ERR_MODULE_NOT_FOUND' &&
-      /Cannot find package '@solana(-program)?\//.test(
+      /Cannot find package '(@solana\/kit|@solana-program\/token)'/.test(
         String((cause as { message?: unknown }).message),
       )
     if (!missing) throw cause
@@ -681,15 +687,15 @@ function paymentFetch<Payee extends string>(
   }
 }
 
-export interface TgbpPaymentQuoteOptions {
+export interface TgbpPaymentQuoteOptions<Token extends TokenDeployment = EvmTokenDeployment> {
   /** Defaults to tGBP on Base Sepolia; a Solana token reads the route's Solana offer. */
-  token?: TokenDeployment
+  token?: Token
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch
 }
 
 /** What an x402 route asks for, from `quoteTgbpPayment`. */
-export type TgbpPaymentQuote =
+export type TgbpPaymentQuote<Payee extends string = Address> =
   | { free: true; url: string; status: number }
   | {
       free: false
@@ -697,8 +703,8 @@ export type TgbpPaymentQuote =
       url: string
       /** The price, in tGBP base units. */
       amount: bigint
-      /** An EVM address, checksummed, or a Solana wallet address. */
-      payTo: string
+      /** A checksummed EVM address, or a Solana wallet address. */
+      payTo: Payee
       network: string
     }
 
@@ -712,8 +718,21 @@ export type TgbpPaymentQuote =
 export async function quoteTgbpPayment(
   input: string | URL | Request,
   init?: RequestInit,
-  { token = TGBP_BASE_SEPOLIA, fetch: fetchFn = globalThis.fetch }: TgbpPaymentQuoteOptions = {},
-): Promise<TgbpPaymentQuote> {
+  options?: TgbpPaymentQuoteOptions<EvmTokenDeployment>,
+): Promise<TgbpPaymentQuote>
+export async function quoteTgbpPayment(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  options: TgbpPaymentQuoteOptions<SolanaTokenDeployment> & { token: SolanaTokenDeployment },
+): Promise<TgbpPaymentQuote<string>>
+export async function quoteTgbpPayment(
+  input: string | URL | Request,
+  init?: RequestInit,
+  {
+    token = TGBP_BASE_SEPOLIA,
+    fetch: fetchFn = globalThis.fetch,
+  }: TgbpPaymentQuoteOptions<TokenDeployment> = {},
+): Promise<TgbpPaymentQuote<string>> {
   const request = new Request(input, init)
   const first = await fetchFn(request)
   if (first.status !== 402) {
