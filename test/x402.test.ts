@@ -3,7 +3,7 @@
  * on a local anvil chain with MockTgbp, so pause, ban and balance checks read
  * real contract state.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
@@ -24,7 +24,14 @@ import { foundry } from 'viem/chains'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { sellerApp } from '../examples/x402-seller/seller.js'
-import { createSpendGuard, type SpendGuard, type SpendPolicy } from '../src/agent/index.js'
+import {
+  createSpendGuard,
+  ReceiptLedger,
+  type SpendGuard,
+  type SpendPolicy,
+  spendPolicyHash,
+  verifyLedger,
+} from '../src/agent/index.js'
 import { isTgbpKitError } from '../src/errors.js'
 import type { EvmTokenDeployment } from '../src/evm/index.js'
 import { createTgbpPaymentFetch, quoteTgbpPayment } from '../src/x402/client.js'
@@ -581,6 +588,169 @@ describe('createTgbpPaymentFetch', () => {
       signature: permit.signature as `0x${string}`,
     })
     expect(valid).toBe(true)
+  })
+
+  describe('receipts', () => {
+    let receipts: ReceiptLedger
+
+    beforeEach(() => {
+      receipts = new ReceiptLedger({
+        path: join(dir, 'receipts.jsonl'),
+        keyPath: join(dir, 'receipt-key.pem'),
+      })
+    })
+
+    /** A payment fetch that writes receipts to `ledger`. */
+    const payWithReceipts = (spendGuard = guard, ledger = receipts) => {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard: spendGuard,
+        receipts: ledger,
+      })
+      return (input: string) => fetchPaid(input, undefined, REASON)
+    }
+
+    /** Every field a receipt for a 5p quote carries, whatever its outcome. */
+    const quoteReceipt = (spendGuard: SpendGuard, rule: string) => ({
+      v: 1,
+      type: 'receipt',
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      iat: expect.any(Number),
+      agent: `eip155:${foundry.id}:${payer}`,
+      authority: { policy_hash: spendPolicyHash(spendGuard.policy), rule, mandate: null },
+      payee: { id: PAY_TO },
+      asset: token.address,
+      network: `eip155:${foundry.id}`,
+      payment_amount: { amount: '5', currency: 'GBP' },
+      url: `${server.url}/quote`,
+      reason: REASON.reason,
+      kid: expect.stringMatching(/^[\w-]{43}$/),
+      sig: expect.stringMatching(/^[\w-]{86}$/),
+    })
+
+    it('writes a settled receipt with the transaction, and returns its id and signature', async () => {
+      const first = await payWithReceipts()(`${server.url}/quote`)
+      const second = await payWithReceipts()(`${server.url}/quote`)
+      const [firstReceipt, secondReceipt] = await receipts.receipts()
+      expect(firstReceipt).toEqual({
+        ...quoteReceipt(guard, 'firstPayment'),
+        outcome: 'settled',
+        transaction_id: SETTLE_HASH,
+        prev_hash: null,
+        outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
+      })
+      expect(first.receipt).toEqual({
+        id: firstReceipt?.id,
+        sig: firstReceipt?.sig,
+        outcomeSig: firstReceipt?.outcome_sig,
+      })
+      // A service paid before is allowed by its listing and budgets, with no approval.
+      expect(secondReceipt).toEqual({
+        ...quoteReceipt(guard, 'services'),
+        outcome: 'settled',
+        transaction_id: SETTLE_HASH,
+        prev_hash: expect.stringMatching(/^[\w-]{43}$/),
+        outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
+      })
+      expect(second.receipt?.id).toBe(secondReceipt?.id)
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+        records: 4,
+      })
+    })
+
+    it('writes a refused receipt naming the rule, and puts its id and signature in the error', async () => {
+      const elsewhere = createSpendGuard({
+        policy: { ...policy(), destinations: ['0x9999999999999999999999999999999999999999'] },
+        ledgerPath,
+      })
+      const error = await payWithReceipts(elsewhere)(`${server.url}/quote`).catch((e: unknown) => e)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toEqual({
+        ...quoteReceipt(elsewhere, 'destinations'),
+        outcome: 'refused',
+        prev_hash: null,
+      })
+      expect(error).toMatchObject({
+        code: 'SPEND_POLICY_DENIED',
+        details: { rule: 'destinations', receipt: { id: receipt?.id, sig: receipt?.sig } },
+      })
+      expect(await receipts.records()).toHaveLength(1)
+      expect(fake.calls.verify).toHaveLength(0)
+    })
+
+    it('records a failed settlement as a second record, and the daily total still counts it', async () => {
+      fake.failSettleWith('invalid_exact_evm_transaction_failed')
+      const error = await payWithReceipts()(`${server.url}/quote`).catch((e: unknown) => e)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toEqual({
+        ...quoteReceipt(guard, 'firstPayment'),
+        outcome: 'failed',
+        error: 'PAYMENT_REFUSED',
+        // The signed payment stays valid until then, so it may still settle.
+        deadline: expect.any(Number),
+        prev_hash: null,
+        outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
+      })
+      const [allowed, outcome] = await receipts.records()
+      expect(allowed).toMatchObject({ type: 'receipt', outcome: 'authorized' })
+      expect(outcome).toMatchObject({ type: 'outcome', receipt: allowed?.id, outcome: 'failed' })
+      expect(error).toMatchObject({
+        code: 'PAYMENT_REFUSED',
+        details: { receipt: { id: receipt?.id, sig: receipt?.sig, outcomeSig: outcome?.sig } },
+      })
+      expect((await guard.budget()).spent).toBe('0.05')
+    })
+
+    it('records a payment sent without a settlement as unconfirmed, with its deadline', async () => {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard,
+        receipts,
+      })
+      const error = await fetchPaid(`${server.url}/broken`, undefined, REASON).catch(
+        (e: unknown) => e,
+      )
+      expect(error).toMatchObject({ code: 'PAYMENT_UNCONFIRMED' })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({
+        url: `${server.url}/broken`,
+        outcome: 'unconfirmed',
+        error: 'PAYMENT_UNCONFIRMED',
+      })
+      const [, outcome] = await receipts.records()
+      expect(outcome).toMatchObject({
+        deadline: (error as { details: { deadline: number } }).details.deadline,
+      })
+    })
+
+    it('refuses before the guard, reserving nothing, when the receipt ledger is corrupt', async () => {
+      await writeFile(receipts.path, '{"v":1,"ty\n')
+      const error = await payWithReceipts()(`${server.url}/quote`).catch((e: unknown) => e)
+      expect(error).toMatchObject({ code: 'SPEND_POLICY_DENIED', details: { rule: 'receipts' } })
+      expect(fake.calls.verify).toHaveLength(0)
+      expect((await guard.budget()).spent).toBe('0')
+    })
+
+    it('refuses before the guard, reserving nothing, when the receipt ledger cannot be opened', async () => {
+      const broken = new ReceiptLedger({
+        path: join(dir, 'missing', 'receipts.jsonl'),
+        keyPath: join(dir, 'receipt-key.pem'),
+      })
+      const error = await payWithReceipts(
+        guard,
+        broken,
+      )(`${server.url}/quote`).catch((e: unknown) => e)
+      expect(error).toMatchObject({ code: 'SPEND_POLICY_DENIED', details: { rule: 'receipts' } })
+      expect(fake.calls.verify).toHaveLength(0)
+      expect((await guard.budget()).spent).toBe('0')
+    })
   })
 
   it('passes a free route through without paying', async () => {
@@ -1153,8 +1323,9 @@ describe('createTgbpPaymentFetch', () => {
     const recording: SpendGuard = {
       ...guard,
       authorize: async (request, signal) => {
-        await guard.authorize(request, signal)
+        const entry = await guard.authorize(request, signal)
         caller.abort()
+        return entry
       },
     }
     const fetchPaid = createTgbpPaymentFetch({

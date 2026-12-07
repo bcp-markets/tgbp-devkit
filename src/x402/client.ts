@@ -17,10 +17,18 @@ import {
 } from 'viem'
 
 import type { SpendGuard } from '../agent/guard.js'
+import type { LedgerEntry } from '../agent/ledger.js'
 import { matchService, type X402Service } from '../agent/policy.js'
+import {
+  type OutcomeFields,
+  type ReceiptAuthority,
+  type ReceiptLedger,
+  type ReceiptRecord,
+  spendPolicyHash,
+} from '../agent/receipts.js'
 import { formatAmount } from '../amount.js'
 import { readCapped } from '../body.js'
-import { TgbpKitError } from '../errors.js'
+import { isTgbpKitError, TgbpKitError } from '../errors.js'
 import { tgbpAbi } from '../evm/abi.js'
 import { assertCanTransfer } from '../evm/checks.js'
 import type { EvmTokenDeployment } from '../registry/index.js'
@@ -52,6 +60,11 @@ export interface TgbpPaymentFetchOptions {
    * daily cap counts x402 payments with every other action it guards.
    */
   guard: SpendGuard
+  /**
+   * Where to write a signed receipt for every payment the guard decides, and
+   * the outcome of each one it allows. Without it, no receipts are written.
+   */
+  receipts?: ReceiptLedger
   /** Defaults to tGBP on Base Sepolia. */
   token?: EvmTokenDeployment
   /** Defaults to the global `fetch`. */
@@ -81,6 +94,20 @@ export interface TgbpPaidResponse {
   amount?: bigint
   /** Who was paid. Undefined when the route was free. */
   payTo?: Address
+  /** The payment's signed receipt, when the fetch has a receipt ledger and the client paid. */
+  receipt?: TgbpPaymentReceipt
+}
+
+/** Where to find a payment's records in the receipt ledger. */
+export interface TgbpPaymentReceipt {
+  /** The receipt's id. */
+  id: string
+  /** The receipt's Ed25519 signature, base64url. */
+  sig: string
+  /** The `settled` outcome record's signature. Undefined when `outcomeError` is set. */
+  outcomeSig?: string
+  /** Why the outcome could not be recorded. The payment still settled. */
+  outcomeError?: string
 }
 
 /**
@@ -127,6 +154,7 @@ export function createTgbpPaymentFetch({
   maxPencePerRequest,
   token = TGBP_BASE_SEPOLIA,
   guard,
+  receipts,
   fetch: fetchFn = globalThis.fetch,
 }: TgbpPaymentFetchOptions): (
   input: string | URL | Request,
@@ -142,6 +170,8 @@ export function createTgbpPaymentFetch({
   const payer = account.address
   const network = x402Network(token)
   const limit = penceToBaseUnits(maxPencePerRequest, token)
+  // The policy cannot change under a guard, so its hash is taken once.
+  const policyHash = receipts ? spendPolicyHash(guard.policy) : ''
 
   const signer: ClientEvmSigner = {
     address: account.address,
@@ -211,18 +241,122 @@ export function createTgbpPaymentFetch({
 
     // A caller that gave up during the checks gets nothing signed and no ledger entry.
     request.signal.throwIfAborted()
-    // Last, so the ledger never records a payment that the checks above refused.
-    await guard.authorize(
-      {
-        action: 'x402',
-        chain: token.chain,
-        destination: payTo,
-        amount: formatAmount(amount, token.decimals),
-        url: ledgerUrl(url),
-        reason: payment.reason,
+    const decision = {
+      agent: `${network}:${payer}`,
+      payee: { id: payTo },
+      asset: token.address,
+      network,
+      payment_amount: {
+        amount: formatAmount(amount, token.decimals - 2),
+        currency: 'GBP' as const,
       },
-      request.signal,
-    )
+      url: ledgerUrl(url),
+      reason: payment.reason,
+    }
+    if (receipts) {
+      try {
+        // Before the guard, so a ledger that cannot take a receipt spends nothing from the caps.
+        await receipts.ready()
+      } catch (cause) {
+        throw receiptsDenied(receipts, decision.url, 'nothing was reserved or signed', cause)
+      }
+    }
+    let entry: LedgerEntry | undefined
+    try {
+      // Last, so the ledger never records a payment that the checks above refused.
+      entry = await guard.authorize(
+        {
+          action: 'x402',
+          chain: token.chain,
+          destination: payTo,
+          amount: formatAmount(amount, token.decimals),
+          url: decision.url,
+          reason: payment.reason,
+        },
+        request.signal,
+      )
+    } catch (error) {
+      // A refusal is a decision, so it gets a receipt. A cancel or a malformed request is not.
+      if (receipts && isTgbpKitError(error, 'SPEND_POLICY_DENIED')) {
+        const rule = error.details.rule
+        await receipts
+          .recordReceipt({
+            ...decision,
+            authority: authority(policyHash, typeof rule === 'string' ? rule : 'unknown'),
+            outcome: 'refused',
+          })
+          .then(
+            (receipt) => annotate(error, { receipt: { id: receipt.id, sig: receipt.sig } }),
+            (cause) => annotate(error, { receiptError: errorMessage(cause) }),
+          )
+      }
+      throw error
+    }
+    let receipt: ReceiptRecord | undefined
+    if (receipts) {
+      try {
+        receipt = await receipts.recordReceipt({
+          ...decision,
+          // A custom guard that returns no entry cannot say whether the owner approved it.
+          authority: authority(
+            policyHash,
+            entry === undefined ? 'unknown' : entry.firstPayment ? 'firstPayment' : 'services',
+          ),
+          outcome: 'authorized',
+        })
+      } catch (cause) {
+        // Nothing is signed without a receipt. The guard's entry stays: the ledger may overstate.
+        throw receiptsDenied(receipts, decision.url, 'the payment was not signed', cause)
+      }
+    }
+
+    let paid: TgbpPaidResponse
+    try {
+      paid = await send(request, first, url, paymentRequired, offer, amount, payTo)
+    } catch (error) {
+      if (receipts && receipt) {
+        // A failure to record the outcome must not hide why the payment failed.
+        await receipts.recordOutcome(failedOutcome(receipt.id, error, request.signal)).then(
+          (outcome) =>
+            annotate(error, {
+              receipt: { id: receipt.id, sig: receipt.sig, outcomeSig: outcome.sig },
+            }),
+          (cause) =>
+            annotate(error, {
+              receipt: { id: receipt.id, sig: receipt.sig },
+              receiptError: errorMessage(cause),
+            }),
+        )
+      }
+      throw error
+    }
+    if (!receipts || !receipt) return paid
+    try {
+      const outcome = await receipts.recordOutcome({
+        receipt: receipt.id,
+        outcome: 'settled',
+        ...(paid.settlement ? { transaction_id: paid.settlement.transaction } : {}),
+      })
+      return { ...paid, receipt: { id: receipt.id, sig: receipt.sig, outcomeSig: outcome.sig } }
+    } catch (cause) {
+      // The payment settled: report it, or the caller would pay again.
+      return {
+        ...paid,
+        receipt: { id: receipt.id, sig: receipt.sig, outcomeError: errorMessage(cause) },
+      }
+    }
+  }
+
+  /** Signs the payment and sends the priced request with it. */
+  async function send(
+    request: Request,
+    first: FirstAnswer,
+    url: string,
+    paymentRequired: PaymentRequired,
+    offer: PaymentRequirements,
+    amount: bigint,
+    payTo: Address,
+  ): Promise<TgbpPaidResponse> {
     // A cancel after the guard recorded the payment signs nothing, and the entry stays: the ledger
     // may overstate, never understate.
     request.signal.throwIfAborted()
@@ -587,6 +721,70 @@ function withoutFragment(url: string): string {
   const parsed = new URL(url)
   parsed.hash = ''
   return parsed.href
+}
+
+/** The authority a receipt records. Mandates are not accepted yet, so `mandate` is null. */
+function authority(policyHash: string, rule: string): ReceiptAuthority {
+  return { policy_hash: policyHash, rule, mandate: null }
+}
+
+/** Adds what the receipt ledger recorded to a kit error's details; other errors carry none. */
+function annotate(error: unknown, extra: Record<string, unknown>): void {
+  if (isTgbpKitError(error)) Object.assign(error.details as Record<string, unknown>, extra)
+}
+
+/**
+ * The outcome of a payment that threw once allowed. `PAYMENT_UNCONFIRMED` was sent and may have
+ * settled, so it is `unconfirmed`; everything else is `failed`. A cancel or timeout before the
+ * paid request is sent throws the signal's reason, recorded as `CANCELLED`; once sent, the kit
+ * reports it as `PAYMENT_UNCONFIRMED`.
+ */
+function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): OutcomeFields {
+  let code = 'ERROR'
+  let deadline: unknown
+  if (isTgbpKitError(error)) {
+    code = error.code
+    deadline = error.details.deadline
+  } else if (signal.aborted && error === signal.reason) {
+    // The caller's own reason, whatever it is: a cancel names no error of the kit's.
+    code = 'CANCELLED'
+  } else {
+    const name = (error as { name?: unknown } | null)?.name
+    if (name === 'AbortError' || name === 'TimeoutError') code = 'CANCELLED'
+  }
+  return {
+    receipt,
+    outcome: code === 'PAYMENT_UNCONFIRMED' ? 'unconfirmed' : 'failed',
+    error: code,
+    ...(typeof deadline === 'number' ? { deadline } : {}),
+  }
+}
+
+/** Refuses a payment whose receipt cannot be written. */
+function receiptsDenied(
+  receipts: ReceiptLedger,
+  url: string,
+  consequence: string,
+  cause: unknown,
+): TgbpKitError {
+  return new TgbpKitError(
+    'SPEND_POLICY_DENIED',
+    `Spend policy refused x402: the receipt ledger ${receipts.path} cannot be written, so ${consequence}`,
+    {
+      cause,
+      details: {
+        action: 'x402',
+        url,
+        rule: 'receipts',
+        receiptsPath: receipts.path,
+        receiptError: errorMessage(cause),
+      },
+    },
+  )
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /** The URL as the ledger records it: credentials, query and fragment may carry secrets. */

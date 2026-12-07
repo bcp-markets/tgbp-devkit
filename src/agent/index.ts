@@ -14,6 +14,23 @@ export {
   type X402Service,
 } from './policy.js'
 export {
+  type LedgerVerification,
+  type OutcomeFields,
+  type OutcomeRecord,
+  RECEIPT_VERSION,
+  type Receipt,
+  type ReceiptAuthority,
+  type ReceiptFields,
+  ReceiptLedger,
+  type ReceiptLedgerOptions,
+  type ReceiptLedgerRecord,
+  type ReceiptOutcome,
+  type ReceiptRecord,
+  receiptKeyId,
+  spendPolicyHash,
+  verifyLedger,
+} from './receipts.js'
+export {
   type Submission,
   type SubmissionEntry,
   SubmissionJournal,

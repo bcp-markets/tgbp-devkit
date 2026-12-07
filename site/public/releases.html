@@ -67,6 +67,12 @@
         x402 payments run through the spend policy. The <code>x402</code> action, the caps and the
         daily spend ledger now cover them.
       </li>
+      <li>
+        A signed, hash-chained receipt for every x402 payment the spend policy decides, and
+        <code>verifyLedger</code> to check a receipt ledger: see
+        <a href="/receipts">signed payment receipts</a>. <code>SpendGuard.authorize</code> now
+        resolves with the ledger entry it recorded; a custom guard should return it too.
+      </li>
     </ul>
 
     <h2>tgbp-kit 0.1.0 for Python, 27 October 2026</h2>

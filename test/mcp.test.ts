@@ -18,7 +18,7 @@ import express from 'express'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
-import type { SpendPolicy } from '../src/agent/index.js'
+import { ReceiptLedger, type SpendPolicy, verifyLedger } from '../src/agent/index.js'
 import type { TgbpClient } from '../src/api/client.js'
 import type { TgbpSwapClient } from '../src/api/swap.js'
 import { TgbpKitError } from '../src/errors.js'
@@ -1016,6 +1016,57 @@ describe('tgbp_x402_pay', () => {
       amount: '0.05',
       reason: 'a quote for the user',
     })
+  })
+
+  /** The receipt ledger the server writes beside the spend ledger, on the same key. */
+  const receipts = () =>
+    new ReceiptLedger({
+      path: join(dir, 'ledger.jsonl.receipts.jsonl'),
+      keyPath: join(dir, 'ledger.jsonl.receipt-key.pem'),
+    })
+
+  it('returns the receipt id and signature of a payment, and the ledger verifies', async () => {
+    const { body } = await call(await connectX402(), 'tgbp_x402_pay', {
+      url: `${paid.url}/quote`,
+      maxPence: 5,
+      reason: 'a quote for the user',
+    })
+    const ledger = receipts()
+    const [receipt] = await ledger.receipts()
+    expect(body.receipt).toEqual({
+      id: receipt?.id,
+      sig: receipt?.sig,
+      outcomeSig: receipt?.outcome_sig,
+    })
+    expect(receipt).toMatchObject({
+      agent: `${x402Network(TGBP_BASE_SEPOLIA)}:${AGENT}`,
+      authority: { rule: 'firstPayment', mandate: null },
+      outcome: 'settled',
+      transaction_id: SETTLE_HASH,
+    })
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: true,
+      records: 2,
+    })
+  })
+
+  it('returns the receipt id and signature of a refusal in its details', async () => {
+    const { isError, body } = await call(
+      await connectX402(x402Policy(), 'decline'),
+      'tgbp_x402_pay',
+      {
+        url: `${paid.url}/quote`,
+        maxPence: 5,
+        reason: 'a quote for the user',
+      },
+    )
+    expect(isError).toBe(true)
+    const [receipt] = await receipts().receipts()
+    expect(body.details).toMatchObject({
+      rule: 'firstPayment',
+      receipt: { id: receipt?.id, sig: receipt?.sig },
+    })
+    expect(receipt).toMatchObject({ outcome: 'refused', authority: { rule: 'firstPayment' } })
   })
 
   it('returns the first 20 kB of a large paid response, with the settlement', async () => {
