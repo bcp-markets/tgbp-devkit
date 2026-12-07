@@ -44,6 +44,7 @@ import {
   penceToBaseUnits,
   SETTLEMENT_PENDING,
   SETTLEMENT_RETRY_AFTER_SECONDS,
+  SOLANA_SEND_FAILED,
   TGBP_BASE_SEPOLIA,
   TGBP_EIP712_DOMAIN,
   TGBP_SOLANA_DEVNET,
@@ -371,14 +372,21 @@ export function createTgbpSolanaPaymentFetch({
           throw new Error('the Solana payment was not built by the kit')
         }
         const height = signed.lastValidBlockHeight
+        const signedAt = Date.now() / 1000
         return {
           payload,
           expiry: { lastValidBlockHeight: height },
           until: `its blockhash expires after block height ${height}`,
           // The chain refuses the transaction once the confirmed block height passes `height`.
-          secondsLeft: async () => {
-            const current = await rpc.getBlockHeight({ commitment: 'confirmed' }).send()
-            return Number(height - current) * SOLANA_SECONDS_PER_BLOCK
+          // A stalled or lagging RPC may never report that, so the payment window bounds it too.
+          secondsLeft: async (abortSignal) => {
+            const current = await rpc
+              .getBlockHeight({ commitment: 'confirmed' })
+              .send({ abortSignal })
+            return Math.min(
+              Number(height - current) * SOLANA_SECONDS_PER_BLOCK,
+              signedAt + MAX_PAYMENT_WINDOW_SECONDS - Date.now() / 1000,
+            )
           },
         }
       },
@@ -452,7 +460,7 @@ interface PaymentRail<Payee extends string> {
     payload: PaymentPayload
     expiry: Record<string, unknown>
     until: string
-    secondsLeft: () => Promise<number>
+    secondsLeft: (signal: AbortSignal) => Promise<number>
   }>
   /**
    * `value` when it has the shape of a transaction id on this chain, else ''.
@@ -675,7 +683,7 @@ function paymentFetch<Payee extends string>(
       transaction = pendingAnswer.transaction || transaction
       let left: number
       try {
-        left = await secondsLeft()
+        left = await secondsLeft(request.signal)
       } catch (cause) {
         throw unconfirmed(
           `${url} reports the payment settling, and the time it can still land could not be read`,
@@ -693,7 +701,12 @@ function paymentFetch<Payee extends string>(
           undefined,
         )
       }
-      const wait = Math.min(retryAfterSeconds(response.headers.get('Retry-After')), left)
+      // Capped at the payment window, which also keeps it within what setTimeout can wait.
+      const wait = Math.min(
+        retryAfterSeconds(response.headers.get('Retry-After')),
+        left,
+        MAX_PAYMENT_WINDOW_SECONDS,
+      )
       // The response carries nothing the client uses, so a failure to cancel it changes nothing.
       await response.body?.cancel().catch(() => undefined)
       try {
@@ -737,8 +750,14 @@ function paymentFetch<Payee extends string>(
           { cause, details: { ...withTransaction(signed, transaction), reason, response } },
         )
       }
-      // A refusal of a payment that was pending, or one that names its transaction, does not prove nothing moved.
-      if (pending || reason === SETTLEMENT_PENDING || transaction !== '') {
+      // A refusal of a payment that was pending, or one that names its transaction, does not prove
+      // nothing moved. Nor does a Solana send that failed: the cluster may have taken it anyway.
+      if (
+        pending ||
+        reason === SETTLEMENT_PENDING ||
+        reason === SOLANA_SEND_FAILED ||
+        transaction !== ''
+      ) {
         throw unconfirmed(
           `${url} answered 402 (${clip(reason) ?? 'no reason given'}) for a payment that may still land`,
           until,

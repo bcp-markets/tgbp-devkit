@@ -286,6 +286,21 @@ describe('paymentKey on Solana', () => {
     expect(facilitator.calls).toEqual({ verify: [], settle: [] })
   })
 
+  it('refuses a malformed transaction for a Solana route even when the payload names another network', async () => {
+    const facilitator = fakeFacilitator(NETWORK, { feePayer })
+    const once = settleOnce(facilitator.facilitator)
+    const requirements = { network: NETWORK } as unknown as PaymentRequirements
+    const relabelled = {
+      ...payment(Buffer.from([0x81, 1, 2]).toString('base64')),
+      accepted: { network: 'eip155:84532' },
+    } as unknown as PaymentPayload
+    expect(await once.settle(relabelled, requirements)).toMatchObject({
+      success: false,
+      errorReason: 'invalid_exact_svm_payload_transaction',
+    })
+    expect(facilitator.calls.settle).toEqual([])
+  })
+
   it('refuses a Solana payment with no transaction without asking the facilitator', async () => {
     const facilitator = fakeFacilitator(NETWORK, { feePayer })
     const once = settleOnce(facilitator.facilitator)
@@ -723,15 +738,47 @@ describe('createTgbpSolanaPaymentFetch', () => {
   const settleHeader = (settlement: Record<string, unknown>) =>
     Buffer.from(JSON.stringify({ network: NETWORK, ...settlement })).toString('base64')
 
-  /** A paid request answered 402 with a failed settlement naming `transaction`. */
-  const refusedNaming = (transaction: string) => (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(input, init)
-    if (!request.headers.has('PAYMENT-SIGNATURE')) return fetch(request)
-    const header = settleHeader({ success: false, errorReason: 'transaction_failed', transaction })
-    return Promise.resolve(
-      new Response('{}', { status: 402, headers: { 'PAYMENT-RESPONSE': header } }),
+  it('stops resending once the payment window passes, even while the RPC reports blocks left', async () => {
+    fake.pend()
+    const realNow = Date.now
+    let skew = 0
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + skew)
+    const { signatures, pay: payPending } = payRecording(async (request) => {
+      const response = await fetch(request)
+      // A stalled cluster: the height never moves, but the clock passes the 600-second window.
+      if (response.status === 503) skew = 601_000
+      return response
+    })
+    const error = await payPending(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { transaction: SIGNATURE, reason: 'settlement_pending' },
+    })
+    expect(signatures).toHaveLength(1)
+  })
+
+  it('throws PAYMENT_UNCONFIRMED for a refusal that says the Solana send failed', async () => {
+    const { pay: payRefused } = payRecording(
+      refusedNaming('', 'invalid_exact_svm_transaction_failed'),
     )
-  }
+    const error = await payRefused(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { reason: 'invalid_exact_svm_transaction_failed' },
+    })
+  })
+
+  /** A paid request answered 402 with a failed settlement naming `transaction`. */
+  const refusedNaming =
+    (transaction: string, errorReason = 'transaction_failed') =>
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (!request.headers.has('PAYMENT-SIGNATURE')) return fetch(request)
+      const header = settleHeader({ success: false, errorReason, transaction })
+      return Promise.resolve(
+        new Response('{}', { status: 402, headers: { 'PAYMENT-RESPONSE': header } }),
+      )
+    }
 
   it('throws PAYMENT_UNCONFIRMED for a refusal that names a Solana signature, and records when it may still land', async () => {
     const receipts = new ReceiptLedger({

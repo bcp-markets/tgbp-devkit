@@ -41,6 +41,9 @@ export const PAYMENT_ALREADY_SETTLED = 'payment_already_settled'
 /** How long a buyer waits before it retries a pending payment, in seconds. */
 export const SETTLEMENT_RETRY_AFTER_SECONDS = 2
 
+/** x402's Solana facilitator answers this when sending the transaction throws, naming no transaction. */
+export const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
+
 /** CAIP-2 references of the Solana clusters: the first 32 characters of each genesis hash. */
 const SOLANA_GENESIS = {
   'mainnet-beta': '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',

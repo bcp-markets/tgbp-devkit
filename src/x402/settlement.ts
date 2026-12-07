@@ -15,6 +15,7 @@ import {
   PAYMENT_ALREADY_SETTLED,
   SETTLEMENT_PENDING,
   SETTLEMENT_RETRY_AFTER_SECONDS,
+  SOLANA_SEND_FAILED,
 } from './token.js'
 
 export {
@@ -26,8 +27,6 @@ export {
 // A record outlives its payment's deadline by this much. Permit2 refuses a
 // transfer after its deadline, so by then a pending settlement has landed or
 // failed, and the grace covers the facilitator learning which.
-/** x402's Solana facilitator answers this when sending the transaction throws, naming no transaction. */
-const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
 const RECORD_GRACE_SECONDS = 600
 
 interface PaymentRecord {
@@ -90,8 +89,15 @@ const SOLANA_PAYLOAD_INVALID = 'invalid_exact_svm_payload_transaction'
  * hold it to, and it refuses the payload before the facilitator sees it.
  * Undefined when the payment is not on Solana.
  */
-function solanaMessageOf(payment: PaymentPayload): Buffer | null | undefined {
-  if (!payment.accepted?.network?.startsWith('solana:')) return undefined
+function solanaMessageOf(
+  payment: PaymentPayload,
+  requirements?: PaymentRequirements,
+): Buffer | null | undefined {
+  // Either label makes it a Solana payment, so a payload cannot skip the check by naming another network.
+  const solana = [payment.accepted?.network, requirements?.network].some((network) =>
+    network?.startsWith('solana:'),
+  )
+  if (!solana) return undefined
   const transaction = (payment.payload as { transaction?: unknown } | undefined)?.transaction
   if (typeof transaction !== 'string') return null
   const bytes = Buffer.from(transaction, 'base64')
@@ -266,7 +272,7 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async verify(payment, requirements): Promise<VerifyResponse> {
       sweep()
-      if (solanaMessageOf(payment) === null) {
+      if (solanaMessageOf(payment, requirements) === null) {
         return { isValid: false, invalidReason: SOLANA_PAYLOAD_INVALID }
       }
       const record = records.get(paymentKey(payment))
@@ -285,7 +291,7 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async settle(payment, requirements): Promise<SettleResponse> {
       sweep()
-      if (solanaMessageOf(payment) === null) {
+      if (solanaMessageOf(payment, requirements) === null) {
         // Nothing reaches the facilitator, so nothing can land.
         return {
           success: false,
