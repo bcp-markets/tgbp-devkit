@@ -1,11 +1,14 @@
 /**
- * tGBP's x402 facilitator: the x402 reference facilitator's `exact` and
- * `upto` EVM schemes, with EIP-2612 gas sponsoring, for tGBP on one chain.
- * It pays the gas for each settlement from a gas-only key that holds ETH and
- * never tGBP; the payer's signed permit moves the tGBP straight to the payee.
+ * tGBP's x402 facilitator: the x402 reference facilitator's `exact`, `upto`
+ * and `batch-settlement` EVM schemes, with EIP-2612 gas sponsoring, for tGBP
+ * on one chain. It pays the gas for each settlement from a gas-only key that
+ * holds ETH and never tGBP; the payer's signed permit moves the tGBP straight
+ * to the payee, or into the batch-settlement escrow.
  *
- * GET /supported is public. POST /verify and POST /settle need the bearer
- * token. A cron trigger checks the gas key's ETH balance (`checkGas`).
+ * GET /supported is public. POST /verify, POST /settle and
+ * GET /batch-settlement/unsettled need the bearer token. A cron trigger checks
+ * the gas key's ETH balance (`checkGas`); a Durable Object alarm claims
+ * batch-settlement vouchers when a seller's limits are reached.
  */
 import { toFacilitatorEvmSigner } from '@x402/evm'
 import {
@@ -22,6 +25,8 @@ import { base } from 'viem/chains'
 
 import { assertClientChain } from '../../src/evm/checks.js'
 import { type EvmTokenDeployment, getEvmToken } from '../../src/registry/index.js'
+import { x402Network } from '../../src/x402/token.js'
+import { BadLimits, parseLimits, TgbpBatchSettlementScheme } from './batch.js'
 import {
   Busy,
   checkGas,
@@ -33,6 +38,7 @@ import {
   NotConfigured,
   StoragePendingSettlements,
   StorageSettledPayments,
+  UNSETTLED_PATH,
 } from './facilitator.js'
 
 // The few runtime types this Worker touches, so it needs no workers-types package.
@@ -44,7 +50,10 @@ interface DurableObjectNamespace {
   get(id: unknown): Fetcher
 }
 interface DurableObjectState {
-  storage: FacilitatorStorage
+  storage: FacilitatorStorage & {
+    getAlarm(): Promise<number | null>
+    setAlarm(scheduledTime: number): Promise<void>
+  }
 }
 interface ExecutionContext {
   waitUntil(promise: Promise<unknown>): void
@@ -64,6 +73,14 @@ export interface Env {
   ALERT_WEBHOOK_URL?: string
   /** The low-gas alert threshold in ETH, a wrangler.jsonc var. */
   MIN_GAS_ETH?: string
+  /**
+   * Signs batch-settlement claims as each managed channel's receiverAuthorizer,
+   * a Worker secret. It holds nothing and must not be the gas key. Unset, the
+   * facilitator keeps no vouchers and serves self-managed sellers only.
+   */
+  FACILITATOR_AUTHORIZER_KEY?: string
+  /** Per-seller claim limits and payer caps as JSON, a wrangler.jsonc var; see batch.ts `parseLimits`. */
+  BATCH_SETTLEMENT_LIMITS?: string
 }
 
 const CHAINS = ['base', 'base-sepolia'] as const
@@ -73,7 +90,7 @@ const MAX_PENDING_SETTLEMENTS = 20
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url)
-    if (!['/supported', '/verify', '/settle'].includes(pathname)) {
+    if (!['/supported', '/verify', '/settle', UNSETTLED_PATH].includes(pathname)) {
       return Response.json({ error: 'not found' }, { status: 404 })
     }
     // Buffer the body: a streamed body the Durable Object answers without reading, a 401 say, throws.
@@ -113,7 +130,12 @@ export class TgbpFacilitator {
   private pending = 0
   private checking?: Promise<{ status: number; body: unknown }>
   private readonly settledPayments: StorageSettledPayments
-  private built?: Promise<{ facilitator: Facilitator; publicClient: PublicClient; address: Hex }>
+  private built?: Promise<{
+    facilitator: Facilitator
+    publicClient: PublicClient
+    address: Hex
+    batch?: TgbpBatchSettlementScheme
+  }>
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state
@@ -137,7 +159,37 @@ export class TgbpFacilitator {
       token,
       serialize: (run) => this.serialize(run),
       settled: this.settledPayments,
+      unsettled: this.env.FACILITATOR_AUTHORIZER_KEY
+        ? async (payTo) => {
+            const { batch } = await this.build()
+            if (!batch) throw new NotConfigured('FACILITATOR_AUTHORIZER_KEY is not set')
+            return batch.unsettled(payTo)
+          }
+        : undefined,
     })
+  }
+
+  /**
+   * Claims the batch-settlement vouchers of every seller whose limits are
+   * reached, then sets the next alarm. A failed run tries again in a minute.
+   */
+  async alarm(): Promise<void> {
+    let next: number | undefined
+    try {
+      const { batch } = await this.build()
+      if (!batch) return
+      next = await batch.claimDue((run) => this.serialize(run), x402Network(this.token()))
+    } catch (error) {
+      console.error('batch claim run failed', describeError(error))
+      next = Date.now() + 60_000
+    }
+    if (next !== undefined) await this.state.storage.setAlarm(next)
+  }
+
+  /** Sets the alarm for `at`, unless one is already set sooner. */
+  private async wake(at: number): Promise<void> {
+    const current = await this.state.storage.getAlarm()
+    if (current === null || at < current) await this.state.storage.setAlarm(at)
   }
 
   private async serialize<T>(run: () => Promise<T>): Promise<T> {
@@ -266,11 +318,47 @@ export class TgbpFacilitator {
       waitForTransactionReceipt: (args) => publicClient.waitForTransactionReceipt(args),
       getCode: (args) => publicClient.getCode(args),
     })
-    const facilitator = createTgbpFacilitator(
+    const pending = new StoragePendingSettlements(this.state.storage)
+    const batch = new TgbpBatchSettlementScheme(
       signer,
-      token,
-      new StoragePendingSettlements(this.state.storage),
+      pending,
+      this.managed(token, account.address),
     )
-    return { facilitator, publicClient: publicClient as PublicClient, address: account.address }
+    const facilitator = createTgbpFacilitator(signer, token, pending, batch)
+    return {
+      facilitator,
+      publicClient: publicClient as PublicClient,
+      address: account.address,
+      batch: this.env.FACILITATOR_AUTHORIZER_KEY ? batch : undefined,
+    }
+  }
+
+  /** The managed voucher store's options, or undefined without an authorizer key. */
+  private managed(token: EvmTokenDeployment, gasKey: Hex) {
+    const key = this.env.FACILITATOR_AUTHORIZER_KEY
+    if (!key) return undefined
+    let authorizer: ReturnType<typeof privateKeyToAccount>
+    try {
+      authorizer = privateKeyToAccount(key as Hex)
+    } catch {
+      throw new NotConfigured('FACILITATOR_AUTHORIZER_KEY is not a private key')
+    }
+    if (authorizer.address === gasKey) {
+      throw new NotConfigured('FACILITATOR_AUTHORIZER_KEY must not be the gas key')
+    }
+    let limits: ReturnType<typeof parseLimits>
+    try {
+      limits = parseLimits(this.env.BATCH_SETTLEMENT_LIMITS, token.decimals)
+    } catch (error) {
+      if (error instanceof BadLimits) throw new NotConfigured(error.message)
+      throw error
+    }
+    return {
+      authorizer,
+      storage: this.state.storage,
+      token: token.address,
+      limits,
+      wake: (at: number) => this.wake(at),
+    }
   }
 }

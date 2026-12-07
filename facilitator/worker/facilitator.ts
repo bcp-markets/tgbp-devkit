@@ -17,6 +17,7 @@ import { type Address, bytesToHex, formatEther, getAddress, isAddress } from 'vi
 
 import type { EvmTokenDeployment } from '../../src/registry/index.js'
 import { x402Network } from '../../src/x402/token.js'
+import { BATCH_SCHEME, TgbpBatchSettlementScheme } from './batch.js'
 
 /**
  * `@x402/extensions`' `EIP2612_GAS_SPONSORING`. Importing that package pulls
@@ -25,7 +26,10 @@ import { x402Network } from '../../src/x402/token.js'
 export const EIP2612_GAS_SPONSORING = { key: 'eip2612GasSponsoring' } as const
 
 /** The schemes the facilitator registers. */
-export const SCHEMES = ['exact', 'upto'] as const
+export const SCHEMES = ['exact', 'upto', BATCH_SCHEME] as const
+
+/** Where a seller lists its batch-settlement payments not yet settled on chain. */
+export const UNSETTLED_PATH = '/batch-settlement/unsettled'
 
 /**
  * A pending settlement is retried by its tx hash for this long, and a settled
@@ -64,16 +68,22 @@ export class Busy extends Error {
 export type Facilitator = Pick<x402Facilitator, 'getSupported' | 'verify' | 'settle'>
 
 /**
- * The x402 reference facilitator with the `exact` and `upto` schemes on the
- * token's chain only, and the `eip2612GasSponsoring` extension, which lets a
- * payer with no ETH sign a permit that the settlement submits for them.
- * `exact` simulates before it broadcasts, so a retry of a settled payment,
- * whose Permit2 nonce is used, fails before it spends gas.
+ * The x402 reference facilitator with the `exact`, `upto` and
+ * `batch-settlement` schemes on the token's chain only, and the
+ * `eip2612GasSponsoring` extension, which lets a payer with no ETH sign a
+ * permit that the settlement submits for them. `exact` simulates before it
+ * broadcasts, so a retry of a settled payment, whose Permit2 nonce is used,
+ * fails before it spends gas. `batch` keeps vouchers for sellers when it was
+ * built with an authorizer; the default serves self-managed sellers only.
  */
 export function createTgbpFacilitator(
   signer: FacilitatorEvmSigner,
   token: EvmTokenDeployment,
   pendingSettlementStore: PendingSettlementStore,
+  batch: TgbpBatchSettlementScheme = new TgbpBatchSettlementScheme(
+    signer as ConstructorParameters<typeof TgbpBatchSettlementScheme>[0],
+    pendingSettlementStore,
+  ),
 ): x402Facilitator {
   const network = x402Network(token)
   return new x402Facilitator()
@@ -82,6 +92,7 @@ export function createTgbpFacilitator(
       new ExactEvmScheme(signer, { pendingSettlementStore, simulateInSettle: true }),
     )
     .register(network, new UptoEvmScheme(signer, { pendingSettlementStore }))
+    .register(network, batch)
     .registerExtension(EIP2612_GAS_SPONSORING)
 }
 
@@ -95,6 +106,8 @@ export interface HandleDeps {
   serialize: <T>(run: () => Promise<T>) => Promise<T>
   /** Successful settlements, so a retry of a settled payment gets the same success back. */
   settled: SettledPayments
+  /** A seller's unsettled batch-settlement payments; unset when the facilitator keeps no vouchers. */
+  unsettled?: (payTo: string) => Promise<unknown>
 }
 
 /** Successful settlements by payment, the hex SHA-256 of the payment payload's JSON. */
@@ -109,8 +122,10 @@ export interface SettledPayments {
  * no one else can spend the gas key's ETH. It takes tGBP on its own chain only.
  */
 export async function handle(request: Request, deps: HandleDeps): Promise<Response> {
-  const { pathname } = new URL(request.url)
+  const url = new URL(request.url)
+  const { pathname } = url
   const action = pathname === '/verify' ? 'verify' : pathname === '/settle' ? 'settle' : undefined
+  if (pathname === UNSETTLED_PATH) return unsettled(request, url, deps)
   if (pathname === '/supported') {
     if (request.method !== 'GET') return json(405, { error: 'use GET' }, { allow: 'GET' })
   } else if (action === undefined) {
@@ -146,6 +161,14 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
         network: paymentRequirements.network,
       })
     }
+    if (paymentRequirements.scheme === BATCH_SCHEME) {
+      // No settled-payment cache: the voucher watermark refuses a repeat, as the spec requires.
+      // Only a chain write waits in the queue; a voucher commit touches storage alone.
+      const run = () => facilitator.settle(paymentPayload, paymentRequirements)
+      const result = writesChain(paymentPayload) ? await deps.serialize(run) : await run()
+      logSettlement(paymentRequirements, result, false)
+      return json(200, redact(result))
+    }
     const key = bytesToHex(await digest(JSON.stringify(paymentPayload)))
     const { result, cached } = await deps.serialize(async () => {
       const done = await deps.settled.get(key)
@@ -166,6 +189,32 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
     }
     console.error(`facilitator ${action ?? 'supported'} failed`, describeError(error))
     return json(500, { error: `${action ?? 'supported'} failed` })
+  }
+}
+
+/** A batch-settlement settle that sends a transaction: anything but a voucher commit or a cancel. */
+function writesChain(paymentPayload: PaymentPayload): boolean {
+  const inner = (paymentPayload.payload ?? {}) as { type?: unknown; cancel?: unknown }
+  return inner.type !== 'voucher' && inner.cancel !== true
+}
+
+/** `GET /batch-settlement/unsettled?payTo=0x…`: the seller's payments not yet settled, for the bearer token only. */
+async function unsettled(request: Request, url: URL, deps: HandleDeps): Promise<Response> {
+  if (request.method !== 'GET') return json(405, { error: 'use GET' }, { allow: 'GET' })
+  if (deps.authToken === undefined || deps.authToken === '') {
+    return json(503, { error: 'the facilitator is not configured' })
+  }
+  if (!(await authorized(request, deps.authToken))) {
+    return json(401, { error: 'unauthorized' }, { 'www-authenticate': 'Bearer' })
+  }
+  if (!deps.unsettled) return json(404, { error: 'this facilitator keeps no vouchers' })
+  const payTo = url.searchParams.get('payTo') ?? ''
+  if (!isAddress(payTo)) return json(400, { error: 'send ?payTo=<seller address>' })
+  try {
+    return json(200, await deps.unsettled(payTo))
+  } catch (error) {
+    console.error('unsettled failed', describeError(error))
+    return json(500, { error: 'unsettled failed' })
   }
 }
 
