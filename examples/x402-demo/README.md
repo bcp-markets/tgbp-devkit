@@ -32,6 +32,8 @@ faucet on the payer address the demo prints.
 pnpm install
 pnpm x402:demo --fund-from <foundry keystore account>   # cast sends the payer 5p from it
 pnpm x402:demo --pay-to <address>                       # or fund the printed payer yourself
+pnpm x402:demo --pay-to <address> --faucet              # the test tGBP faucet funds the payer
+pnpm x402:demo --pay-to <address> --mpp                 # pay over MPP instead of x402
 ```
 
 With `--fund-from`, the keystore needs a little Base Sepolia ETH for that one transfer, and the

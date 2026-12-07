@@ -86,6 +86,9 @@ function pending(
   }
 }
 
+// The facilitators settleOnce made, so wrapping one again returns it.
+const wrapped = new WeakSet<FacilitatorClient>()
+
 /**
  * Wraps a facilitator so each payment settles at most once and buys at most
  * one response.
@@ -108,8 +111,13 @@ function pending(
  * Payments are remembered in this process only, until ten minutes after
  * their deadline. A payment forgotten unconfirmed is logged for the seller to
  * reconcile against its transaction.
+ *
+ * A facilitator this already wraps is returned as it is, so a seller can pass
+ * one wrapped facilitator to every protocol it serves and they share its
+ * records.
  */
 export function settleOnce(facilitator: FacilitatorClient, now = Date.now): FacilitatorClient {
+  if (wrapped.has(facilitator)) return facilitator
   const records = new Map<string, PaymentRecord>()
 
   const sweep = () => {
@@ -206,7 +214,7 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
     return result
   }
 
-  return {
+  const once: FacilitatorClient = {
     getSupported: () => facilitator.getSupported(),
 
     async verify(payment, requirements): Promise<VerifyResponse> {
@@ -256,6 +264,8 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       }
     },
   }
+  wrapped.add(once)
+  return once
 }
 
 /**

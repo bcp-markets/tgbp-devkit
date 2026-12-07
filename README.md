@@ -526,6 +526,18 @@ is what the facilitator reported, so read its transaction receipt before you tre
 [`examples/x402-demo`](examples/x402-demo) runs the whole flow on Base Sepolia: an agent pays that
 seller 5p for an API call from a wallet that holds no ETH.
 
+### MPP payments
+
+The example seller also answers the [Machine Payments Protocol](https://mpp.dev) (MPP). Its
+unpaid 402 offers x402 terms in `PAYMENT-REQUIRED` and an MPP challenge in
+`WWW-Authenticate: Payment`. MPP's stock `evm` method signs an EIP-3009 authorization, which tGBP
+does not support, so the seller defines a custom MPP method, `tgbp`, in
+[`examples/x402-seller/mpp.ts`](examples/x402-seller/mpp.ts). Its credential carries the same
+Permit2 payment and EIP-2612 permit as x402, and the same facilitator settles it. Both protocols
+share one record of payments, so a payment that bought a response over one is refused over the
+other. `pnpm x402:demo --pay-to <address> --mpp` pays the seller over MPP on Base Sepolia. The
+method is example code, not part of the published kit, and its client side has no spend policy.
+
 ## Test tGBP faucet (Base Sepolia)
 
 The faucet sends 10 test tGBP on Base Sepolia, once every 24 hours per address and per network

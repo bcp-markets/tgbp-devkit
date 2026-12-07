@@ -39,6 +39,43 @@ The policy runs inside the server's process. Give the agent the MCP server, neve
 
 The [README](https://github.com/bcp-markets/tgbp-devkit#x402-payments-base-sepolia) covers both sides. The [x402 demo](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-demo) runs the whole flow: an agent pays the [example seller](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-seller) 5p for an API call.
 
+### MPP payments
+
+The example seller also answers the [Machine Payments Protocol](https://mpp.dev) (MPP), the HTTP 402 standard from Stripe and Tempo. One 402 offers both: x402 terms in `PAYMENT-REQUIRED`, and an MPP challenge in `WWW-Authenticate: Payment`. MPP's stock EVM method needs EIP-3009, which tGBP does not have, so the seller defines a custom MPP method, `tgbp`. Its credential carries the same Permit2 payment as x402, and the same facilitator settles it, so the payer still needs no ETH. A paid request gets the quote and a `Payment-Receipt` naming the settlement transaction. The method lives in the example, in [examples/x402-seller/mpp.ts](https://github.com/bcp-markets/tgbp-devkit/blob/main/examples/x402-seller/mpp.ts).
+
+To pay the seller over MPP from a clone of the devkit, with a payer key that holds test tGBP, run this with `npx tsx` from the repository root:
+
+```
+import { Mppx } from 'mppx/client'
+import { createPublicClient, createWalletClient, http } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import { baseSepolia } from 'viem/chains'
+import { retryPendingMpp, tgbpMppClientMethod } from './examples/x402-seller/mpp.ts'
+import { getEvmToken } from './src/registry/index.ts'
+
+const transport = http('https://sepolia.base.org')
+const { fetch } = Mppx.create({
+  methods: [
+    tgbpMppClientMethod({
+      publicClient: createPublicClient({ transport }),
+      walletClient: createWalletClient({
+        chain: baseSepolia,
+        transport,
+        account: privateKeyToAccount(process.env.PAYER_KEY as `0x${string}`),
+      }),
+      token: getEvmToken('base-sepolia'),
+      maxAmount: 5n * 10n ** 16n, // 5p: tGBP has 18 decimals
+    }),
+  ],
+  fetch: retryPendingMpp(), // resend the same credential while settlement is pending
+  polyfill: false,
+})
+const response = await fetch('http://127.0.0.1:4021/quote')
+console.log(response.status, response.headers.get('Payment-Receipt'), await response.json())
+```
+
+While the settlement is pending the seller answers 503. `retryPendingMpp` sends the same credential again; calling `fetch` again instead would sign a second payment. The `tgbp` client method has no spend policy. An agent should pay through its own limits, or through the kit's x402 client, which runs behind one.
+
 ## Community
 
 Ask questions in the [tGBP developers Telegram group](https://t.me/tgbpdevs). For test tGBP, use the [faucet](https://dev.tokenisedgbp.com/quickstart.md).
