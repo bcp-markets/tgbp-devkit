@@ -27,7 +27,7 @@ import {
   type SpendRecord,
   type SpendRequest,
 } from '../agent/guard.js'
-import type { LedgerEntry } from '../agent/ledger.js'
+import type { LedgerEntry, PayeeScreening } from '../agent/ledger.js'
 import type { MandateRef } from '../agent/mandates.js'
 import {
   matchService,
@@ -56,6 +56,7 @@ import type {
   TokenDeployment,
 } from '../registry/index.js'
 import { isSolanaAddress } from './address.js'
+import { type PayeeScreener, refusePayee, screenPayee } from './screening.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
   PAYMENT_ALREADY_SETTLED,
@@ -70,6 +71,8 @@ import {
   x402Network,
 } from './token.js'
 
+export type { PayeeScreening } from '../agent/ledger.js'
+export type { PayeeScreener } from './screening.js'
 export {
   MAX_PAYMENT_WINDOW_SECONDS,
   penceToBaseUnits,
@@ -97,6 +100,13 @@ export interface TgbpPaymentFetchOptions {
    * the outcome of each one it allows. Without it, no receipts are written.
    */
   receipts?: ReceiptLedger
+  /**
+   * The tGBP API client that screens each mainnet payee before signing, such
+   * as `createTgbpClient(...)`. Without it, a mainnet payee counts as
+   * unscreened, and the payment is refused unless the policy sets
+   * `x402.allowUnscreenedPayee`. A testnet payee is never screened.
+   */
+  api?: PayeeScreener
   /** Defaults to tGBP on Base Sepolia. */
   token?: EvmTokenDeployment
   /** Defaults to the global `fetch`. */
@@ -166,6 +176,8 @@ export interface TgbpPaidResponse<Payee extends string = Address> {
    * payment settled. The payment still settled.
    */
   recordError?: string
+  /** What the payee screen found before the client signed. Undefined when the route was free. */
+  screening?: PayeeScreening
 }
 
 /** Where to find a payment's records in the receipt ledger. */
@@ -205,6 +217,15 @@ export type TgbpPaymentFetch<Payee extends string = Address> = (
  * before the facilitator settles. It refuses a price above
  * `maxPencePerRequest` or the call's `payment.maxPence`, and an offer whose signature would stay valid longer
  * than `MAX_PAYMENT_WINDOW_SECONDS`.
+ *
+ * Then it screens the payee through `api`, the tGBP API. A verdict at or
+ * above the policy's `x402.payeeRiskThreshold` (default `high`, so `high` and
+ * `ofac`) throws `PAYEE_HIGH_RISK`. A payee that could not be screened throws
+ * `PAYEE_UNSCREENED`, unless the policy sets `x402.allowUnscreenedPayee`.
+ * Neither signs anything or reserves anything from the caps, and each writes a
+ * refused receipt carrying the screen. A testnet payee is not screened: its
+ * screen is recorded as `skipped`. The spend ledger entry and the receipt of a
+ * payment that goes ahead record the screen too.
  *
  * Last before signing, it asks `guard`, which refuses with
  * `SPEND_POLICY_DENIED` or records the payment in the spend ledger with its
@@ -261,6 +282,7 @@ export function createTgbpPaymentFetch({
   token = TGBP_BASE_SEPOLIA,
   guard,
   receipts,
+  api,
   fetch: fetchFn = globalThis.fetch,
   usdcSwap,
 }: TgbpPaymentFetchOptions): TgbpPaymentFetch {
@@ -359,6 +381,7 @@ export function createTgbpPaymentFetch({
     },
     guard,
     receipts,
+    api,
     fetchFn,
   )
 }
@@ -1038,6 +1061,13 @@ export interface TgbpSolanaPaymentFetchOptions {
   receipts?: ReceiptLedger
   /** Defaults to tGBP on Solana devnet. */
   token?: SolanaTokenDeployment
+  /**
+   * The tGBP API client that screens each mainnet payee before signing, as for
+   * `createTgbpPaymentFetch`. Without it a mainnet payee is unscreened, and the
+   * payment is refused unless the policy sets `x402.allowUnscreenedPayee`. A
+   * devnet payee is never screened.
+   */
+  api?: PayeeScreener
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch
 }
@@ -1045,7 +1075,9 @@ export interface TgbpSolanaPaymentFetchOptions {
 /**
  * Returns a `fetch` that pays x402 routes in tGBP on Solana, by the same rules
  * as `createTgbpPaymentFetch`: the same redirect checks, limits, spend guard,
- * ledger entry, cancel handling and errors.
+ * ledger entry, payee screening, cancel handling and errors. The payee
+ * screened is the offer's `payTo`, the wallet the tGBP goes to, on the
+ * API's `solana` chain; a devnet payee is recorded as `skipped`.
  *
  * On a 402 it picks the server's tGBP offer for the SPL mint and signs a
  * transaction of exactly three instructions: a compute unit limit, a compute
@@ -1079,6 +1111,7 @@ export function createTgbpSolanaPaymentFetch({
   token = TGBP_SOLANA_DEVNET,
   guard,
   receipts,
+  api,
   fetch: fetchFn = globalThis.fetch,
 }: TgbpSolanaPaymentFetchOptions): TgbpPaymentFetch<string> {
   if (!isSolanaAddress(signer?.address)) {
@@ -1151,6 +1184,7 @@ export function createTgbpSolanaPaymentFetch({
     },
     guard,
     receipts,
+    api,
     fetchFn,
   )
 }
@@ -1275,6 +1309,7 @@ function paymentFetch<Payee extends string>(
   rail: PaymentRail<Payee>,
   guard: SpendGuard,
   receipts: ReceiptLedger | undefined,
+  api: PayeeScreener | undefined,
   fetchFn: typeof fetch,
 ): TgbpPaymentFetch<Payee> {
   const { token, network, payer, limit, http } = rail
@@ -1348,7 +1383,7 @@ function paymentFetch<Payee extends string>(
 
     // A caller that gave up during the checks gets nothing signed and no ledger entry.
     request.signal.throwIfAborted()
-    const decision = {
+    const decision = await screenOrRefuse(request, payTo, {
       agent: `${network}:${payer}`,
       payee: { id: payTo },
       asset: token.address,
@@ -1359,7 +1394,8 @@ function paymentFetch<Payee extends string>(
       },
       url: ledgerUrl(url),
       reason: payment.reason,
-    }
+    })
+    const { screening } = decision
     return authorizeAndSend(
       request,
       decision,
@@ -1371,9 +1407,47 @@ function paymentFetch<Payee extends string>(
         url: decision.url,
         reason: payment.reason,
         ...(payment.mandate === undefined ? {} : { mandate: payment.mandate }),
+        screening,
       },
-      () => send(request, first, url, paymentRequired, offer, amount, payTo),
+      async () => ({
+        ...(await send(request, first, url, paymentRequired, offer, amount, payTo)),
+        screening,
+      }),
     )
+  }
+
+  /**
+   * Screens `payTo` through the tGBP API and returns `decision` with the screen. A payee the policy
+   * refuses throws `PAYEE_HIGH_RISK` or `PAYEE_UNSCREENED`, with a refused receipt carrying the
+   * screen. It runs before the guard, so a refused payee reserves nothing from the caps, and
+   * nothing is swapped, deposited or signed for it.
+   */
+  async function screenOrRefuse(
+    request: Request,
+    payTo: string,
+    decision: Decision,
+  ): Promise<Decision & { screening: PayeeScreening }> {
+    const rules = guard.policy.x402
+    const screening = await untilAborted(screenPayee(api, token, payTo, rules), request.signal)
+    const screened = { ...decision, screening }
+    const refusal = refusePayee(screening, rules, screened.url, payTo)
+    if (!refusal) return screened
+    // A refusal is a decision, so it gets a receipt, as a guard's refusal does.
+    if (receipts) {
+      const rule = refusal.details.rule as string
+      await receipts
+        .recordReceipt({
+          ...screened,
+          // Refused before the guard, so no mandate verified and none was used.
+          authority: authority(policyHash, rule, null),
+          outcome: 'refused',
+        })
+        .then(
+          (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
+          (cause) => annotate(refusal, { receiptError: errorMessage(cause) }),
+        )
+    }
+    throw refusal
   }
 
   /**
@@ -1710,7 +1784,9 @@ function paymentFetch<Payee extends string>(
 
     request.signal.throwIfAborted()
     const pounds = formatAmount(quote.cost, token.decimals)
-    const decision: Decision = {
+    // The quote is only read. The screen comes before the guard and the swap, so a refused payee
+    // reserves nothing, and no tGBP is deposited for it.
+    const decision = await screenOrRefuse(request, payTo, {
       agent: `${network}:${payer}`,
       payee: { id: payTo },
       asset: USDC_BASE.address,
@@ -1718,7 +1794,8 @@ function paymentFetch<Payee extends string>(
       payment_amount: { amount: formatAmount(quote.cost, token.decimals - 2), currency: 'GBP' },
       url: ledgerUrl(url),
       reason: payment.reason,
-    }
+    })
+    const { screening } = decision
     const priced = { asset: 'USDC' as const, usdc, rate: quote.rate }
     return authorizeAndSend(
       request,
@@ -1731,6 +1808,7 @@ function paymentFetch<Payee extends string>(
         url: decision.url,
         reason: payment.reason,
         ...priced,
+        screening,
       },
       async () => {
         const held = await usdcRail.hold({
@@ -1759,12 +1837,13 @@ function paymentFetch<Payee extends string>(
             ...(swapIntentId === undefined ? {} : { swapIntentId }),
             ...(transaction === '' ? {} : { transaction }),
           })
-          return { ...paid, asset: 'USDC', ...recordNote(held.recordError) }
+          return { ...paid, asset: 'USDC', screening, ...recordNote(held.recordError) }
         } catch (cause) {
           // The payment settled: report it, or the caller would pay again.
           return {
             ...paid,
             asset: 'USDC',
+            screening,
             recordError: joinErrors(held.recordError, errorMessage(cause)),
           }
         }
@@ -2100,7 +2179,7 @@ type SwapStatus = SwapIntent['status']
 /** What a receipt records about a payment before the guard decides it. */
 type Decision = Pick<
   ReceiptRecord,
-  'agent' | 'payee' | 'asset' | 'network' | 'payment_amount' | 'url' | 'reason'
+  'agent' | 'payee' | 'asset' | 'network' | 'payment_amount' | 'url' | 'reason' | 'screening'
 >
 
 /** A swap quote for buying USDC with tGBP. */
@@ -2834,6 +2913,19 @@ function retryAfterSeconds(header: string | null, now = Date.now()): number {
     if (Number.isFinite(date)) seconds = (date - now) / 1000
   }
   return Math.max(1, seconds)
+}
+
+/** Settles as `promise` does, or rejects with the signal's reason when it aborts first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }
 
 /** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */

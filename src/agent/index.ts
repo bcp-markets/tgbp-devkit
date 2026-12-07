@@ -3,7 +3,13 @@
 export { isTgbpKitError, type TgbpErrorCode, TgbpKitError } from '../errors.js'
 export * from './actions.js'
 export * from './guard.js'
-export { type LedgerEntry, type LedgerRecord, SpendLedger, utcDay } from './ledger.js'
+export {
+  type LedgerEntry,
+  type LedgerRecord,
+  type PayeeScreening,
+  SpendLedger,
+  utcDay,
+} from './ledger.js'
 export {
   MAX_MANDATE_LENGTH,
   MAX_MANDATES,
@@ -14,6 +20,8 @@ export {
 export {
   loadSpendPolicy,
   type MandateRules,
+  PAYEE_RISK_THRESHOLDS,
+  type PayeeRiskThreshold,
   parseSpendPolicy,
   SPEND_ACTIONS,
   type SpendAction,

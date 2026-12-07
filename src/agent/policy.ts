@@ -68,7 +68,21 @@ export interface X402Rules {
    * Each swap is a `swap` action, so `actions` must allow it.
    */
   swapToUsdc?: boolean
+  /**
+   * The lowest payee screening verdict that refuses a payment. `high`, the
+   * default, refuses `high` and `ofac`; `medium` refuses `medium` too.
+   */
+  payeeRiskThreshold?: PayeeRiskThreshold
+  /**
+   * Pays a mainnet payee the tGBP API could not screen. Default false: such a
+   * payment is refused, and the screen is never skipped silently.
+   */
+  allowUnscreenedPayee?: boolean
 }
+
+export const PAYEE_RISK_THRESHOLDS = ['high', 'medium'] as const
+export type PayeeRiskThreshold = (typeof PAYEE_RISK_THRESHOLDS)[number]
+export const DEFAULT_PAYEE_RISK_THRESHOLD: PayeeRiskThreshold = 'high'
 
 export interface X402Service {
   /**
@@ -94,7 +108,7 @@ const FIELDS = [
 ] as const
 const OPTIONAL_FIELDS = ['x402', 'mandates'] as const
 const X402_FIELDS = ['services', 'categoryBudgets', 'paymentsPerMinute'] as const
-const X402_OPTIONAL_FIELDS = ['swapToUsdc'] as const
+const X402_OPTIONAL_FIELDS = ['swapToUsdc', 'payeeRiskThreshold', 'allowUnscreenedPayee'] as const
 
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/
 
@@ -242,7 +256,14 @@ function parseX402Rules(value: unknown): X402Rules {
   for (const key of X402_FIELDS) {
     if (value[key] === undefined) throw invalid(`missing field "x402.${key}"`)
   }
-  const { services, categoryBudgets, paymentsPerMinute, swapToUsdc } = value
+  const {
+    services,
+    categoryBudgets,
+    paymentsPerMinute,
+    swapToUsdc,
+    payeeRiskThreshold,
+    allowUnscreenedPayee,
+  } = value
   if (!Array.isArray(services)) throw invalid('"x402.services" must be a list')
   const seen = new Set<string>()
   const parsed = services.map((service): X402Service => {
@@ -284,12 +305,29 @@ function parseX402Rules(value: unknown): X402Rules {
   if (swapToUsdc !== undefined && typeof swapToUsdc !== 'boolean') {
     throw invalid('"x402.swapToUsdc" must be true or false')
   }
-  return {
+  const rules: X402Rules = {
     services: parsed,
     categoryBudgets: budgets,
     paymentsPerMinute,
     ...(swapToUsdc === undefined ? {} : { swapToUsdc }),
   }
+  // Set only when given and not the default, so a policy without them, or that
+  // spells out their defaults, keeps its hash.
+  if (payeeRiskThreshold !== undefined) {
+    if (!(PAYEE_RISK_THRESHOLDS as readonly unknown[]).includes(payeeRiskThreshold)) {
+      throw invalid(`"x402.payeeRiskThreshold" must be ${PAYEE_RISK_THRESHOLDS.join(' or ')}`)
+    }
+    if (payeeRiskThreshold !== DEFAULT_PAYEE_RISK_THRESHOLD) {
+      rules.payeeRiskThreshold = payeeRiskThreshold as PayeeRiskThreshold
+    }
+  }
+  if (allowUnscreenedPayee !== undefined) {
+    if (typeof allowUnscreenedPayee !== 'boolean') {
+      throw invalid('"x402.allowUnscreenedPayee" must be true or false')
+    }
+    if (allowUnscreenedPayee) rules.allowUnscreenedPayee = true
+  }
+  return rules
 }
 
 function parseMandateRules(value: unknown): MandateRules {

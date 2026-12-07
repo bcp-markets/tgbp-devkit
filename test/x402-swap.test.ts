@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getAddress, type PublicClient, type WalletClient } from 'viem'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   createSpendGuard,
@@ -37,6 +37,23 @@ const PAID_URL = 'https://api.example.com/quote'
 const REASON = { reason: 'a quote for the user' }
 /** The seller's price: 0.05 USDC. */
 const PRICE = 50_000n
+
+/** The tGBP API's screen of PAY_TO on Base, with the verdict given. */
+const screen = (verdict: string) => ({
+  chain: 'base',
+  address: PAY_TO,
+  verdict,
+  riskScore: 4.5,
+  directHit: verdict === 'ofac',
+  sanctionsDesignations: verdict === 'ofac' ? ['SDN'] : [],
+  screenedAt: '2026-12-07T12:00:00.000Z',
+  fromCache: false,
+})
+
+/** An API client whose payee screen answers with `verdict`. */
+const screener = (verdict = 'low') => ({
+  screenAddress: vi.fn(async () => ({ success: true as const, data: screen(verdict) as never })),
+})
 
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64')
 const decode = (value: string) => JSON.parse(Buffer.from(value, 'base64').toString('utf8'))
@@ -284,6 +301,8 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
   let chain: Chain
   let seller: ReturnType<typeof fakeSeller>
   let swapApi: ReturnType<typeof fakeSwap>
+  /** The tGBP API's payee screen: low risk unless a test swaps it. */
+  let api: ReturnType<typeof screener>
 
   /** Pays x402 to PAY_TO on Base, swapping to USDC, up to 10p a payment and a day. */
   const policy = (
@@ -320,6 +339,7 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
       guard,
       fetch: seller.fetch,
       usdcSwap: { swap: swapApi.swap, pollIntervalMs: 20 },
+      api,
     })
     return (init?: RequestInit) => fetchPaid(PAID_URL, init, REASON)
   }
@@ -342,6 +362,7 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     chain = fakeChain()
     seller = fakeSeller(chain)
     swapApi = fakeSwap(chain)
+    api = screener()
   })
 
   afterEach(() => rm(dir, { recursive: true, force: true }))
@@ -449,6 +470,76 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     expect(chain.state.deposits).toHaveLength(0)
     expect(seller.paid).toHaveLength(0)
     await expect(readFile(ledgerPath)).rejects.toThrow()
+  })
+
+  describe('screening the payee', () => {
+    /** Pays with a receipt ledger, screening through `screenApi`, or through no API when undefined. */
+    const payScreened = async (screenApi: typeof api | undefined) => {
+      const receipts = new ReceiptLedger({
+        path: join(dir, 'receipts.jsonl'),
+        keyPath: join(dir, 'receipt-key.pem'),
+      })
+      const signs = vi.spyOn(chain.walletClient, 'signTypedData')
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient: chain.publicClient,
+        walletClient: chain.walletClient,
+        maxPencePerRequest: 10,
+        token: TGBP,
+        guard: guardFor(),
+        fetch: seller.fetch,
+        receipts,
+        usdcSwap: { swap: swapApi.swap, pollIntervalMs: 20 },
+        ...(screenApi ? { api: screenApi } : {}),
+      })
+      const outcome = await failure(fetchPaid(PAID_URL, undefined, REASON))
+      return { receipts, signs, outcome }
+    }
+
+    it('screens the USDC seller on Base and pays a low-risk one, recording the screen', async () => {
+      const { receipts, outcome } = await payScreened(api)
+      expect(api.screenAddress).toHaveBeenCalledWith(
+        { chain: 'base', address: PAY_TO },
+        { retry: false },
+      )
+      expect(outcome).toBeUndefined()
+      expect(seller.paid).toHaveLength(1)
+      expect(chain.state.deposits).toHaveLength(1)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({
+        outcome: 'settled',
+        asset: USDC_BASE.address,
+        screening: { verdict: 'low', chain: 'base' },
+      })
+      expect(
+        (await ledger()).find((entry) => entry.action === 'x402' && !entry.record),
+      ).toMatchObject({ asset: 'USDC', screening: { verdict: 'low' } })
+    })
+
+    it.each([
+      ['a high-risk', 'PAYEE_HIGH_RISK', 'payeeRiskThreshold', () => screener('high')],
+      ['an unscreened mainnet', 'PAYEE_UNSCREENED', 'allowUnscreenedPayee', () => undefined],
+    ])(
+      'refuses %s USDC seller before any swap, deposit, reserve or signature',
+      async (_, code, rule, makeApi) => {
+        const { receipts, signs, outcome } = await payScreened(makeApi())
+        expect(outcome).toMatchObject({ code, details: { rule, payTo: PAY_TO } })
+        // The quote is only read: no intent is registered and nothing moves.
+        expect(swapApi.calls.created).toHaveLength(0)
+        expect(chain.state.deposits).toHaveLength(0)
+        expect(signs).not.toHaveBeenCalled()
+        expect(seller.paid).toHaveLength(0)
+        await expect(readFile(ledgerPath)).rejects.toThrow()
+        const [receipt, ...rest] = await receipts.receipts()
+        expect(rest).toEqual([])
+        expect(receipt).toMatchObject({
+          outcome: 'refused',
+          asset: USDC_BASE.address,
+          authority: { rule },
+          screening: (outcome as { details: { screening: unknown } }).details.screening,
+        })
+        expect(outcome).toMatchObject({ details: { receipt: { id: receipt?.id } } })
+      },
+    )
   })
 
   it.each([
@@ -1093,6 +1184,7 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
         keyPath: join(dir, 'receipt-key.pem'),
       }),
       usdcSwap: { swap: swapApi.swap, pollIntervalMs: 20 },
+      api,
     })
     const error = await failure(fetchPaid(PAID_URL, { signal: caller.signal }, REASON))
     expect(error).toBe(reason)

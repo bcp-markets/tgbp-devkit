@@ -26,7 +26,13 @@ import {
 import { link, open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-import { appendSynced, LOCK_WAIT_MS, syncDirectory, withFileLock } from './ledger.js'
+import {
+  appendSynced,
+  LOCK_WAIT_MS,
+  type PayeeScreening,
+  syncDirectory,
+  withFileLock,
+} from './ledger.js'
 import type { MandateRef } from './mandates.js'
 import type { SpendPolicy } from './policy.js'
 
@@ -79,6 +85,8 @@ export interface ReceiptRecord {
   url: string
   /** Why the agent said it was paying. */
   reason: string
+  /** The payee screen the x402 client ran before the decision. Absent on receipts written before it screened. */
+  screening?: PayeeScreening
   /** `authorized` until an outcome record follows; `refused` is final. */
   outcome: 'authorized' | 'refused'
   /** The signing key's id, from `receiptKeyId`. */

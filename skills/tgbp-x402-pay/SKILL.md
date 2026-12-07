@@ -100,6 +100,11 @@ the user can change the policy.
 - `PAYMENT_NOT_OFFERED`: the URL offers no payment the kit will sign, such as another token or a
   payment valid for too long, or it answered an estimate with a redirect. Nothing was signed.
 - `INSUFFICIENT_BALANCE`, `TOKEN_PAUSED`, `ADDRESS_BANNED`: nothing was signed.
+- `PAYEE_HIGH_RISK`: the tGBP API screened the payee as risky or sanctioned
+  (`details.screening.verdict`), at or above the policy's `x402.payeeRiskThreshold`. Nothing was
+  signed. Tell the user the verdict and stop; never pay the service another way.
+- `PAYEE_UNSCREENED`: the payee could not be screened (`details.screening.error`), and the policy
+  does not set `x402.allowUnscreenedPayee`. Nothing was signed. Tell the user and stop.
 - `PAYMENT_UNCONFIRMED` or `PAYMENT_REFUSED`: the payment was signed and **may still settle**
   until `details.deadline` (Unix seconds). Do not pay again before then: a retry may pay twice.
   Check the balance with `tgbp_balance` on `base-sepolia` and tell the user.
@@ -107,4 +112,6 @@ the user can change the policy.
 
 ## Mainnet
 
-`tgbp_x402_pay` pays on Base Sepolia only. It does not pay on any mainnet.
+`tgbp_x402_pay` pays on Base Sepolia only. It does not pay on any mainnet. A Base Sepolia payee
+is not screened, so a paid result's `screening` is `{ "verdict": "skipped", "reason": "testnet" }`.
+The kit's x402 client screens every mainnet payee through the tGBP API before it signs.

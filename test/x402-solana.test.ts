@@ -34,6 +34,7 @@ import express from 'express'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSpendGuard, type SpendGuard, type SpendPolicy } from '../src/agent/index.js'
 import { ReceiptLedger, verifyLedger } from '../src/agent/receipts.js'
+import type { SolanaTokenDeployment } from '../src/registry/index.js'
 import {
   createTgbpSolanaPaymentFetch,
   quoteTgbpPayment,
@@ -825,5 +826,243 @@ describe('createTgbpSolanaPaymentFetch', () => {
         guard: {} as never,
       }),
     ).toThrow('spend guard')
+  })
+})
+
+describe('createTgbpSolanaPaymentFetch payee screening', () => {
+  /** Solana mainnet's CAIP-2 id. */
+  const MAINNET_NETWORK = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'
+  /** The devnet mint on Solana mainnet's cluster, so the in-memory RPC still serves it. */
+  const mainnet = (): SolanaTokenDeployment => ({
+    ...token,
+    chain: 'solana',
+    cluster: 'mainnet-beta',
+    network: 'mainnet',
+  })
+
+  let fake: ReturnType<typeof fakeFacilitator>
+  let server: Awaited<ReturnType<typeof serve>>
+  let dir: string
+  let ledgerPath: string
+  let receipts: ReceiptLedger
+  let signTransactions: ReturnType<typeof vi.fn>
+
+  /** Serves `GET /quote` for 5p on `paymentToken`'s cluster, paid to `payTo`. */
+  async function serveQuote(paymentToken: SolanaTokenDeployment) {
+    fake = fakeFacilitator(x402Network(paymentToken), { feePayer }, SIGNATURE)
+    const app = express()
+    app.use(
+      tgbpPaymentMiddleware({
+        routes: { 'GET /quote': { pence: 5, payTo } },
+        token: paymentToken,
+        facilitator: fake.facilitator,
+      }),
+    )
+    app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
+    server = await serve(app)
+  }
+
+  /** A guard that pays `payTo` on `chain`, with the payee screening rules given. */
+  const screeningGuard = (
+    chain: string,
+    rules: Partial<NonNullable<SpendPolicy['x402']>> = {},
+  ): SpendGuard =>
+    createSpendGuard({
+      policy: {
+        version: 1,
+        expiresAt: '2099-01-01T00:00:00Z',
+        actions: ['x402'],
+        chains: [chain],
+        destinations: [payTo],
+        perTransferCap: '0.10',
+        dailyCap: '0.15',
+        redemptionApprovalAbove: '0',
+        x402: {
+          services: [{ match: server.url, category: 'quotes' }],
+          categoryBudgets: { quotes: '0.15' },
+          paymentsPerMinute: 10,
+          ...rules,
+        },
+      },
+      ledgerPath,
+      approver: async () => true,
+    })
+
+  /** The API's answer for the payee on `solana`, with the verdict given. */
+  const screen = (verdict: string, extra: Record<string, unknown> = {}) => ({
+    chain: 'solana',
+    address: payTo,
+    verdict,
+    riskScore: verdict === 'unavailable' ? null : 4.5,
+    directHit: verdict === 'ofac',
+    sanctionsDesignations: verdict === 'ofac' ? ['SDN'] : [],
+    screenedAt: '2026-12-07T12:00:00.000Z',
+    fromCache: false,
+    ...extra,
+  })
+
+  /** An API client whose screen answers `data`. */
+  const screener = (data: unknown) => ({
+    screenAddress: vi.fn(async () => ({ success: true as const, data: data as never })),
+  })
+
+  const payScreened = (
+    api: Parameters<typeof createTgbpSolanaPaymentFetch>[0]['api'],
+    spendGuard: SpendGuard,
+    paymentToken: SolanaTokenDeployment,
+  ) => {
+    const fetchPaid = createTgbpSolanaPaymentFetch({
+      rpc,
+      signer: { address: payer.address, signTransactions } as never,
+      maxPencePerRequest: 10,
+      token: paymentToken,
+      guard: spendGuard,
+      receipts,
+      ...(api ? { api } : {}),
+    })
+    return fetchPaid(`${server.url}/quote`, undefined, { reason: 'a quote for the user' })
+  }
+
+  const spendLedger = async () =>
+    (await readFile(ledgerPath, 'utf8').catch(() => ''))
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+
+  /** Nothing was signed, settled or reserved, and the one receipt is a refusal carrying the screen. */
+  async function expectRefusedUnsigned(error: unknown, code: string, rule: string) {
+    expect(error).toMatchObject({ code, details: { rule } })
+    expect(signTransactions).not.toHaveBeenCalled()
+    expect(fake.calls.verify).toHaveLength(0)
+    expect(fake.calls.settle).toHaveLength(0)
+    expect(await spendLedger()).toEqual([])
+    const [receipt, ...rest] = await receipts.receipts()
+    expect(rest).toEqual([])
+    expect(receipt).toMatchObject({
+      outcome: 'refused',
+      network: MAINNET_NETWORK,
+      payee: { id: payTo },
+      authority: { rule },
+      screening: (error as { details: { screening: unknown } }).details.screening,
+    })
+  }
+
+  beforeEach(async () => {
+    await fund(payer.address, 10n * FIVE_PENCE)
+    await fund(payTo, 0n)
+    signTransactions = vi.fn(payer.signTransactions)
+    dir = await mkdtemp(join(tmpdir(), 'tgbp-x402-solana-screen-'))
+    ledgerPath = join(dir, 'policy.ledger.jsonl')
+    receipts = new ReceiptLedger({
+      path: join(dir, 'receipts.jsonl'),
+      keyPath: join(dir, 'receipt-key.pem'),
+    })
+  })
+
+  afterEach(async () => {
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('screens the Solana payee on the solana chain, its base58 case intact, and pays a low-risk payee', async () => {
+    await serveQuote(mainnet())
+    const api = screener(screen('low'))
+    const paid = await payScreened(api, screeningGuard('solana'), mainnet())
+    expect(api.screenAddress).toHaveBeenCalledWith(
+      { chain: 'solana', address: payTo },
+      { retry: false },
+    )
+    expect(paid.settlement).toMatchObject({ success: true, network: MAINNET_NETWORK })
+    expect(signTransactions).toHaveBeenCalledOnce()
+    const recorded = {
+      verdict: 'low',
+      chain: 'solana',
+      riskScore: 4.5,
+      directHit: false,
+      sanctionsDesignations: [],
+      screenedAt: '2026-12-07T12:00:00.000Z',
+      fromCache: false,
+    }
+    expect(paid.screening).toEqual(recorded)
+    const [entry] = await spendLedger()
+    expect(entry).toMatchObject({
+      action: 'x402',
+      chain: 'solana',
+      destination: payTo,
+      screening: recorded,
+    })
+    const [receipt] = await receipts.receipts()
+    expect(receipt).toMatchObject({ outcome: 'settled', screening: recorded })
+  })
+
+  it.each(['high', 'ofac'])(
+    'refuses a %s-risk Solana payee with PAYEE_HIGH_RISK, signing nothing',
+    async (verdict) => {
+      await serveQuote(mainnet())
+      const error = await payScreened(
+        screener(screen(verdict)),
+        screeningGuard('solana', { allowUnscreenedPayee: true }),
+        mainnet(),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(error).toMatchObject({
+        details: { payTo, threshold: 'high', screening: { verdict, chain: 'solana' } },
+      })
+    },
+  )
+
+  it('refuses with PAYEE_UNSCREENED when no API client is configured on Solana mainnet', async () => {
+    await serveQuote(mainnet())
+    const error = await payScreened(undefined, screeningGuard('solana'), mainnet()).catch(
+      (e: unknown) => e,
+    )
+    await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+    expect(error).toMatchObject({ details: { screening: { verdict: 'unavailable' } } })
+  })
+
+  it('refuses a screen that echoes the payee in another case, even when the policy allows unscreened payees', async () => {
+    await serveQuote(mainnet())
+    const swapped = [...payTo]
+      .map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()))
+      .join('')
+    const error = await payScreened(
+      screener(screen('low', { address: swapped })),
+      screeningGuard('solana', { allowUnscreenedPayee: true }),
+      mainnet(),
+    ).catch((e: unknown) => e)
+    await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'payeeRiskThreshold')
+    expect(error).toMatchObject({ details: { screening: { unreadable: true } } })
+  })
+
+  it('skips the screen on devnet, records it as skipped, and pays', async () => {
+    await serveQuote(token)
+    const api = screener(screen('ofac'))
+    const paid = await payScreened(api, screeningGuard('solana-devnet'), token)
+    expect(api.screenAddress).not.toHaveBeenCalled()
+    expect(paid.settlement).toMatchObject({ success: true, network: NETWORK })
+    expect(paid.screening).toEqual({ verdict: 'skipped', reason: 'testnet' })
+    const [entry] = await spendLedger()
+    expect(entry).toMatchObject({ screening: { verdict: 'skipped', reason: 'testnet' } })
+  })
+
+  it('takes testnet from the cluster, not the label: devnet labelled mainnet skips, mainnet labelled testnet is screened', async () => {
+    await serveQuote(token)
+    const skipApi = screener(screen('ofac'))
+    const skipped = await payScreened(skipApi, screeningGuard('solana-devnet'), {
+      ...token,
+      network: 'mainnet',
+    })
+    expect(skipApi.screenAddress).not.toHaveBeenCalled()
+    expect(skipped.screening).toEqual({ verdict: 'skipped', reason: 'testnet' })
+    await server.close()
+
+    await serveQuote(mainnet())
+    const screenApi = screener(screen('high'))
+    const error = await payScreened(screenApi, screeningGuard('solana'), {
+      ...mainnet(),
+      network: 'testnet',
+    }).catch((e: unknown) => e)
+    expect(screenApi.screenAddress).toHaveBeenCalledOnce()
+    expect(error).toMatchObject({ code: 'PAYEE_HIGH_RISK' })
   })
 })

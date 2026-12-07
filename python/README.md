@@ -51,6 +51,7 @@ and `base_url=` takes any other host.
 | `redemptions.create`, `redemptions.get`, `redemptions.list`, `redemptions.cancel` | Create, read, list and cancel redemptions |
 | `redemptions.quote` | Screen the address that will send the burn, before you burn |
 | `redemptions.confirm_burn` | Report the burn when it is not detected on its own |
+| `screen_address` | Screen an address on a mainnet before you send it tGBP: its `verdict` is `low`, `medium`, `high`, `ofac` or `unavailable`. Its models are written by hand in `tgbp_kit.client` until the published spec carries the endpoint |
 
 A request body is a model from `tgbp_kit.models`, such as `MintCreateRequest`, or a dict the
 client validates against that model. A list takes its query as a model:

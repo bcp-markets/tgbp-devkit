@@ -132,7 +132,12 @@ const redemption = await tgbp.redemptions.create({
 ```
 
 `environment: 'production'` calls `https://api.tgbp.io`; `baseUrl` takes any other host. Each
-method's argument and result types come from the API's OpenAPI spec.
+method's argument and result types come from the API's OpenAPI spec, except `screenAddress`.
+
+`tgbp.screenAddress({ chain: 'base', address: '0x…' })` screens an address before you send it
+tGBP, and returns its `verdict` (`low`, `medium`, `high`, `ofac` or `unavailable`) with its risk
+score and any sanctions designations. It takes mainnets only: a testnet answers 422
+`unsupported_network`. Its types are written by hand until the published spec carries the endpoint.
 
 The swap client converts between USDC and tGBP:
 
@@ -227,9 +232,10 @@ does not allow. The [x402 client](#x402-payments) runs behind the same policy.
 }
 ```
 
-Every field is required, and an unknown field is an error, so a misspelt cap never leaves an
-agent uncapped. `x402` is required only when `actions` allows `x402`. Amounts are pounds; tGBP is
-worth £1 on every chain. A USDC swap amount counts as the same number of pounds.
+Every field shown is required, and an unknown field is an error, so a misspelt cap never leaves an
+agent uncapped. `x402` is required only when `actions` allows `x402`. `x402.swapToUsdc`,
+`x402.payeeRiskThreshold` and `x402.allowUnscreenedPayee` are optional. Amounts are pounds; tGBP
+is worth £1 on every chain. A USDC swap amount counts as the same number of pounds.
 
 | Field | What it refuses (`details.rule`) |
 |---|---|
@@ -245,14 +251,18 @@ worth £1 on every chain. A USDC swap amount counts as the same number of pounds
 | `x402.paymentsPerMinute` | An x402 payment after this many in any rolling minute, whatever the service. |
 | `x402.swapToUsdc` | Optional, off when absent. `true` lets the x402 client [pay a seller priced in USDC](#paying-usdc-priced-sellers) by swapping tGBP. A policy that sets it without `swap` in `actions` does not load. |
 | (`firstPayment`) | The first x402 payment to a service, unless a human approves it. |
+| `x402.payeeRiskThreshold` | Optional. An x402 payment to a mainnet payee the tGBP API screens at this risk or above: `high` (the default) refuses `high` and `ofac`, and `medium` refuses `medium` too. Throws `PAYEE_HIGH_RISK`. |
+| `x402.allowUnscreenedPayee` | Optional, default `false`. An x402 payment to a mainnet payee the tGBP API could not screen is refused with `PAYEE_UNSCREENED`, unless this is `true`. |
 
 A refused action returns `SPEND_POLICY_DENIED` with the rule, before anything is signed or sent.
+The payee screen refuses with its own codes, `PAYEE_HIGH_RISK` and `PAYEE_UNSCREENED`, also
+before anything is signed, and its `details.rule` names the field.
 
 **Daily spend ledger.** The kit records every allowed transfer, mint, redemption, swap and x402
 payment in an append-only JSON Lines file, before it signs or sends. Each entry records the time, the
 action, the chain, the destination and the amount. An x402 entry also records the URL, without its
-credentials or query string, the price in pence, the agent's reason, and the service and category
-it was filed under. `guard.budget()` reads the
+credentials or query string, the price in pence, the agent's reason, the service and category
+it was filed under, and the payee screen (`screening`). `guard.budget()` reads the
 day's spend and what is left under the daily cap. The other rules can still refuse an action within
 it. An action that then fails stays counted, so
 the ledger may overstate the day's spend but never understate it. If the ledger cannot be read or
@@ -264,7 +274,8 @@ on its own: if a process dies holding `<ledger>.lock`, actions are refused until
 decides, to `<ledger file>.receipts.jsonl`, and a second record with each allowed payment's outcome.
 Each line is signed with an Ed25519 key the server makes on the first payment, kept in
 `<policy file>.receipt-key.pem` (keep it as private as the wallet key), and carries the hash of
-the line before. `verifyLedger` finds an
+the line before. Each receipt carries the payee screen, so a payment refused for its payee's
+risk is recorded with the verdict. `verifyLedger` finds an
 edited, deleted or reordered line. A paid call returns `receipt.id` and `receipt.sig`. The fields,
 and how they map to Mastercard Verifiable Intent, are on the
 [receipts page](https://dev.tokenisedgbp.com/receipts).
@@ -384,7 +395,9 @@ of its response with the settlement. A URL that does not ask for payment returns
 only, and a call that takes longer than 45 seconds fails. A price above `maxPence` is refused before
 anything is signed. With `estimate: true` it returns the price and whether it fits `maxPence`,
 signs nothing and records nothing; a payment needs a `reason`, which the spend ledger records.
-The policy must allow `x402` on `base-sepolia`, the payee, and the URL's service in
+The tool screens the payee as the [x402 client](#payee-screening) does, through the API client
+`TGBP_API_KEY` configures; a Base Sepolia payee is not screened, and the result's `screening`
+says `skipped`. The policy must allow `x402` on `base-sepolia`, the payee, and the URL's service in
 `x402.services`. The tool checks the service before it sends any request: a URL that no listed
 service matches is refused with `SPEND_POLICY_DENIED`. An estimate also refuses a redirect, and
 a payment follows one only to a URL on a listed service. The tool needs
@@ -492,6 +505,43 @@ payment the guard decides; a payment whose receipt cannot be written is refused 
 `rule: 'receipts'`. Pass `mandate` in the call's context to pay only within an
 [AP2 mandate](https://dev.tokenisedgbp.com/mandates).
 
+### Payee screening
+
+Before it asks the guard, the client screens the offer's `payTo` through the tGBP API's address
+screening endpoint, with the API client you pass as `api`. It screens every x402 payment: in tGBP
+on EVM or Solana, and in USDC to a [USDC-priced seller](#paying-usdc-priced-sellers).
+
+```ts
+import { createTgbpClient } from '@bcptechnologies/tgbp-kit/api'
+
+const api = createTgbpClient({ apiKey: process.env.TGBP_API_KEY, environment: 'production' })
+const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequest: 10, guard, api, token })
+```
+
+| Screen | What the client does |
+|---|---|
+| `low` | Pays. |
+| `medium` | Pays, unless the policy sets `x402.payeeRiskThreshold: "medium"`. |
+| `high`, `ofac` | Throws `PAYEE_HIGH_RISK`. |
+| `unavailable` | Throws `PAYEE_UNSCREENED`, unless the policy sets `x402.allowUnscreenedPayee: true`. |
+| `skipped` | The token's chain is a testnet, so the payee is not screened. Pays. |
+
+A screen is `unavailable` when the API could not screen the payee, answered an error (a 422
+`unsupported_network`, a 429 or a 5xx), or gave no answer, and when no `api` is passed on a
+mainnet. **So a client with no `api` refuses every mainnet payment unless the policy allows
+unscreened payees.** An answer the kit cannot read, or one for another address or chain, is
+`unavailable` with `unreadable: true` and refused with `PAYEE_UNSCREENED` even when the policy
+allows unscreened payees; a `high` or `ofac` verdict refuses with `PAYEE_HIGH_RISK` however the
+rest of the answer reads. Whether the chain is a testnet, and which chain the API screens, come
+from the registry entry for the token's `chainId` (its `cluster` on Solana), not its `chain` or
+`network` labels, and a chain the registry does not know is screened as a mainnet. A refusal signs nothing and
+reserves nothing from the caps, and `error.details.screening` carries the screen. With no
+`receipts`, a payee refusal is recorded only in the thrown error. The spend ledger entry, the receipt (a refusal
+included) and the paid result's `screening` all record it: the verdict with the risk score, direct
+hit, sanctions designations and screen time; `skipped` with `reason: "testnet"`; or `unavailable`
+with the error and whether the policy `allowed` the payment. The API answers the same address
+from a one-hour cache.
+
 tGBP supports EIP-2612 `permit` but not EIP-3009, so payments use the x402 exact scheme's
 Permit2 method. The route also offers the `eip2612GasSponsoring` extension. With it, the payer
 signs two messages: an EIP-2612 permit that lets Permit2 move the price, and the Permit2 transfer
@@ -570,10 +620,12 @@ the seller in USDC. It is off by default. To turn it on:
 - allow the `swap` action and the `base` chain, and list the payer's own address in
   `destinations`, because the swap pays the USDC to the payer
 - pass tGBP on Base mainnet as `token`, and a swap client as `usdcSwap`
+- pass an API client as `api`, so the client can [screen the seller](#payee-screening): on Base
+  mainnet a client with no `api` refuses every seller unless the policy allows unscreened payees
 
 ```ts
 import { getEvmToken } from '@bcptechnologies/tgbp-kit'
-import { createTgbpSwapClient } from '@bcptechnologies/tgbp-kit/api'
+import { createTgbpClient, createTgbpSwapClient } from '@bcptechnologies/tgbp-kit/api'
 
 const pay = createTgbpPaymentFetch({
   publicClient, // both clients on Base mainnet
@@ -581,6 +633,7 @@ const pay = createTgbpPaymentFetch({
   maxPencePerRequest: 10,
   token: getEvmToken('base'),
   guard,
+  api: createTgbpClient({ apiKey: process.env.TGBP_API_KEY, environment: 'production' }),
   usdcSwap: { swap: createTgbpSwapClient({ apiKey: process.env.TGBP_API_KEY }) },
 })
 ```
@@ -592,8 +645,10 @@ USDC instead. A refused USDC offer sets `error.details.usdcRefusedBecause` on
 `PAYMENT_NOT_OFFERED`. A payment made under an AP2 `mandate` never pays a USDC price: mandates are
 denominated in GBP, so the client refuses it before any quote or swap.
 
-For each payment the client takes a swap quote first, and the spend guard checks the price's pound
-value at that rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
+For each payment the client takes a swap quote first, then [screens the seller](#payee-screening)
+as it screens a tGBP payee: a seller it refuses gets no swap, no deposit, no reserve from the caps
+and no signature, and its refused receipt carries the screen. Then the spend guard checks the
+price's pound value at the quote's rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
 rules. A price over any of them is refused before any swap. **Each USDC payment counts against
 the daily cap at its pound value, on the day it is paid**, so USDC from anywhere, swapped by the
 kit or not, meets the daily cap.
@@ -695,7 +750,9 @@ console.log(settlement?.transaction) // the Solana devnet transaction signature
 ```
 
 The Solana client follows the same rules as the Base one: the spend policy, the limits, the
-ledger entry, the redirect checks and the errors. What differs:
+ledger entry, the redirect checks, [payee screening](#payee-screening) and the errors. On
+mainnet, pass `api` to screen the payee: the offer's `payTo` wallet, on the API's `solana`
+chain, its base58 compared exactly. A devnet payee is recorded as `skipped`. What differs:
 
 - **The payment is one token transfer.** The client signs a transaction of exactly three
   instructions: a compute unit limit, a compute unit price, and one tGBP `transferChecked`. It
@@ -771,6 +828,8 @@ Failures the kit can explain throw a `TgbpKitError` with a `code`:
 | `PAYMENT_ALREADY_SETTLED` | The x402 seller reports the payment already settled, but this call got no response for it. |
 | `SWAP_NOT_READY` | The swap of tGBP to USDC for a USDC-priced seller had not converted when the seller's payment window closed, or ended without converting, so nothing was paid. `details` has `swapIntentId`, `depositTransaction` and `status`. |
 | `SWAP_FAILED` | The swap API's quote, deposit session or swap intent for a USDC-priced seller was unusable. No tGBP was deposited and nothing was paid. |
+| `PAYEE_HIGH_RISK` | The tGBP API screened the x402 payee at or above the policy's `x402.payeeRiskThreshold`. Nothing was signed. |
+| `PAYEE_UNSCREENED` | The x402 payee could not be screened, and the policy does not set `x402.allowUnscreenedPayee`. Nothing was signed. |
 | `FAUCET_REFUSED` | The test tGBP faucet sent nothing. `details.reason` says why. |
 
 After a 5xx or `API_UNREACHABLE`, a create may have taken effect. Retry it only with
