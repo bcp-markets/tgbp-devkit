@@ -30,6 +30,7 @@ import {
 } from '../src/mcp/index.js'
 import { SKILL_FILES } from '../src/mcp/skills.generated.js'
 import { TGBP_BASE_SEPOLIA, tgbpPaymentMiddleware, x402Network } from '../src/x402/server.js'
+import { closedPayment, mandateHash, rootMandate, testKey } from './ap2-fakes.js'
 import { fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
 
 const chain = vi.hoisted(() => ({
@@ -1067,6 +1068,51 @@ describe('tgbp_x402_pay', () => {
       receipt: { id: receipt?.id, sig: receipt?.sig },
     })
     expect(receipt).toMatchObject({ outcome: 'refused', authority: { rule: 'firstPayment' } })
+  })
+
+  describe('under an AP2 mandate', () => {
+    const user = testKey()
+    const policy = () => ({ ...x402Policy(), mandates: { keys: [user.jwk] } })
+
+    it('pays inside the mandate, and its receipt names the mandate', async () => {
+      const mandate = rootMandate(closedPayment(PAY_TO, 5), user)
+      const { isError, body } = await call(await connectX402(policy()), 'tgbp_x402_pay', {
+        url: `${paid.url}/quote`,
+        maxPence: 5,
+        reason: 'a quote for the user',
+        mandate,
+      })
+      expect(isError).toBe(false)
+      expect(body).toMatchObject({ paid: { amount: '0.05', payTo: PAY_TO } })
+      const [receipt] = await receipts().receipts()
+      expect(receipt?.authority.mandate).toEqual({
+        id: 'NivWhuqfzcvZNapvIEJ2-3tsdQLkiuIcye2g46WVgX8',
+        type: 'payment',
+        stage: 'closed',
+        hash: mandateHash(mandate),
+      })
+    })
+
+    it('refuses a payment the mandate does not allow, and signs nothing', async () => {
+      const { isError, body } = await call(await connectX402(policy()), 'tgbp_x402_pay', {
+        url: `${paid.url}/quote`,
+        maxPence: 5,
+        reason: 'a quote for the user',
+        mandate: [rootMandate(closedPayment(PAY_TO, 7), user)],
+      })
+      expect(isError).toBe(true)
+      expect(body.details).toMatchObject({
+        rule: 'mandate',
+        constraint: 'payment_amount',
+        mandate: { type: 'payment', stage: 'closed' },
+      })
+      expect(fake.calls.settle).toHaveLength(0)
+      const [receipt] = await receipts().receipts()
+      expect(receipt).toMatchObject({
+        outcome: 'refused',
+        authority: { rule: 'mandate', mandate: { type: 'payment', stage: 'closed' } },
+      })
+    })
   })
 
   it('returns the first 20 kB of a large paid response, with the settlement', async () => {

@@ -27,6 +27,7 @@ import { link, open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 import { appendSynced, LOCK_WAIT_MS, syncDirectory, withFileLock } from './ledger.js'
+import type { MandateRef } from './mandates.js'
 import type { SpendPolicy } from './policy.js'
 
 export const RECEIPT_VERSION = 1
@@ -47,8 +48,13 @@ export interface ReceiptAuthority {
    * before, inside its budgets.
    */
   rule: string
-  /** The mandate the payment was made under. Null until the kit accepts mandates. */
-  mandate: null
+  /**
+   * The AP2 mandate the payment was made under: its id, type, stage and hash.
+   * With a Payment Mandate and a Checkout Mandate, the Payment Mandate. Null
+   * for a payment made under the spend policy alone, or refused before its
+   * mandate verified.
+   */
+  mandate: MandateRef | null
 }
 
 /** What the kit decided about one payment, written before anything is signed. */

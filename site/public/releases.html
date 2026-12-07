@@ -73,6 +73,12 @@
         <a href="/receipts">signed payment receipts</a>. <code>SpendGuard.authorize</code> now
         resolves with the ledger entry it recorded; a custom guard should return it too.
       </li>
+      <li>
+        x402 payments under an AP2 v0.2 Checkout or Payment Mandate: pass <code>mandate</code>, and
+        the spend guard refuses a payment the mandate does not allow. The policy's new
+        <code>mandates.keys</code> lists whose mandates it accepts, and the receipt names the
+        mandate. See <a href="/mandates">pay under an AP2 mandate</a>.
+      </li>
     </ul>
 
     <h2>tgbp-kit 0.1.0 for Python, 27 October 2026</h2>
