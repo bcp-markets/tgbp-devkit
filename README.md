@@ -895,6 +895,36 @@ holding no SOL pays the example seller 5p, and the demo checks the transaction o
 payee must already hold a tGBP token account; the demo prints the `spl-token transfer` line that
 funds the payer.
 
+### MPP streaming sessions on Solana devnet
+
+`@bcptechnologies/tgbp-kit/mpp/solana` pays a metered resource unit by unit inside one MPP
+`session`, on Solana devnet. `openTgbpSolanaSession` escrows a deposit in a payment channel once;
+each `next()` then pays one unit with an off-chain voucher, a signed running total, and `close()`
+settles the last voucher and returns the rest of the deposit. The open and the close are the only
+two on-chain transactions, and the seller pays both fees, so the payer needs test tGBP but no SOL.
+It needs `@solana/kit`, `@solana/mpp` and `mppx`, and loads them when a session opens.
+
+```ts
+import { openTgbpSolanaSession } from '@bcptechnologies/tgbp-kit/mpp/solana'
+
+const session = await openTgbpSolanaSession({
+  url: 'https://api.example.com/stream',
+  signer, // a TransactionSigner from @solana/kit that holds the deposit in tGBP
+  guard, // its policy allows "x402" on "solana-devnet", the seller, and the URL as a service
+  depositPence: 200, // the most the session may spend, escrowed on open
+  reason: 'a metered data stream',
+})
+const response = await session.next() // pays one unit, at the price the seller's challenge sets
+const { signature, spent, refunded } = await session.close()
+```
+
+The spend guard authorizes the whole deposit once, before anything is signed, as one x402
+payment that names the session; the ledger keeps counting all of it, and `close()` adds a record
+of what the session spent that counts nothing. `next()` throws `PAYMENT_OVER_LIMIT`, and signs
+nothing, once another unit would pass the deposit. The example seller sells `GET /stream` this
+way; `pnpm x402:solana-session` runs a whole session on devnet and checks it on chain. The
+[sessions page](https://dev.tokenisedgbp.com/sessions) has the details.
+
 ## Test tGBP faucet (Base Sepolia)
 
 The faucet sends 10 test tGBP on Base Sepolia, once every 24 hours per address and per network

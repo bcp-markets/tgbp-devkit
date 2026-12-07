@@ -84,6 +84,17 @@ export interface LedgerEntry {
    * let through, with the reason; `revoked`, `expired` or `unknown` on an `agent-revoked` record.
    */
   credential?: LedgerCredential
+  /**
+   * MPP sessions only: the session's payment channel id. The entry that opens a session
+   * carries the whole deposit as its `amount`; the record that closes it carries
+   * `sessionSpent` and an `amount` of `0`.
+   */
+  session?: string
+  /**
+   * MPP sessions only, on the close record: what the session spent, in pounds. It is a note,
+   * never a refund: the open entry keeps counting the whole deposit against every cap.
+   */
+  sessionSpent?: string
 }
 
 export const LEDGER_CREDENTIAL_STATUSES = [
@@ -398,8 +409,8 @@ export function parseEntry(line: string, where: string): LedgerEntry {
   } catch (error) {
     throw new Error(`${where} is not valid JSON`, { cause: error })
   }
-  const { at, day, amount, action, service, category, mandate, mandates } = (entry ??
-    {}) as Partial<LedgerEntry>
+  const { at, day, amount, action, service, category, mandate, mandates, session, sessionSpent } =
+    (entry ?? {}) as Partial<LedgerEntry>
   if (
     // An unknown action, service or category would drop out of the x402 windows.
     !(SPEND_ACTIONS as readonly unknown[]).includes(action) ||
@@ -408,6 +419,8 @@ export function parseEntry(line: string, where: string): LedgerEntry {
     // A malformed mandate record would drop out of a mandate's single use and budget.
     (mandate !== undefined && !isMandateRef(mandate)) ||
     (mandates !== undefined && !(Array.isArray(mandates) && mandates.every(isMandateRef))) ||
+    (session !== undefined && typeof session !== 'string') ||
+    (sessionSpent !== undefined && typeof sessionSpent !== 'string') ||
     typeof at !== 'string' ||
     // A time that does not parse would drop out of every rolling window.
     Number.isNaN(Date.parse(at)) ||
@@ -427,6 +440,14 @@ export function parseEntry(line: string, where: string): LedgerEntry {
   const malformed = malformedSwapField(entry as Partial<LedgerEntry>)
   if (malformed !== undefined) {
     throw new Error(`${where} has a malformed ${malformed}`)
+  }
+  if (sessionSpent !== undefined) {
+    try {
+      toPolicyUnits(sessionSpent)
+    } catch (error) {
+      // Nor a corrupt session spend: the close record would hide what the session cost.
+      throw new Error(`${path}:${lineNumber} has a malformed session spend`, { cause: error })
+    }
   }
   return entry as LedgerEntry
 }

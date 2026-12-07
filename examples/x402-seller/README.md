@@ -80,3 +80,33 @@ stop working.
 
 The seller remembers payments in its own process until ten minutes after their deadline. Behind a load
 balancer, send a buyer's retries to the instance that took the payment.
+
+## Streaming sessions on Solana
+
+On Solana devnet the seller can also sell a stream: `GET /stream` answers one unit per request,
+at 1p of test tGBP a unit, paid inside an MPP `session` (method `solana`, intent `session`) from
+[`@solana/mpp`](https://www.npmjs.com/package/@solana/mpp). Pass `session: { seller, rpc }` to
+`sellerApp`, where `seller` is the seller's Solana key; [`mpp-session.ts`](mpp-session.ts) is the
+route. The command line does not start sessions, because they need that key in the process.
+
+- **The challenge** names the tGBP mint, its 9 decimals, `devnet`, the seller as recipient and
+  operator, the most a session may escrow (`cap`, 500p by default) and the unit price
+  (`minVoucherDelta`). It runs in pull mode, with vouchers the buyer signs.
+- **Two transactions.** The buyer signs the open transaction, which escrows the deposit in a
+  payment channel; the seller adds its signature and submits it. Each unit after that is an
+  off-chain voucher, a signed running total. Closing settles the highest voucher and returns the
+  rest of the deposit in one transaction.
+- **Who pays which fee.** The seller is the channel's operator: it pays the open transaction's
+  fee and the channel's rent, which the close returns to it, and it signs and pays for the close.
+  The buyer needs the deposit in tGBP and no SOL. One seller key is operator, merchant and
+  recipient, and needs about 0.05 devnet SOL.
+- **Voucher checks.** Before the session method runs, the seller refuses a voucher that does not
+  rise by at least the unit price over the last one it served on that channel: a replay gets
+  `402` with `{"error":"voucher-replayed"}`, a lower one `{"error":"voucher-not-rising"}`, each
+  with a fresh challenge, and the route does not run. The session method alone would serve a
+  replayed voucher again.
+
+The seller keeps each channel's state in memory, so a restart forgets open sessions. Its
+`@solana/mpp` is patched (`patches/`) so that a devnet close pays the devnet build's treasury.
+[`examples/x402-demo/solana-session.ts`](../x402-demo/solana-session.ts) runs a whole session
+against it on devnet.

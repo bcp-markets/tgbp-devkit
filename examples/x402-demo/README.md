@@ -93,3 +93,28 @@ pnpm x402:solana-demo --pay-to <devnet wallet that holds a tGBP token account>
 ```
 
 Set `SOLANA_DEVNET_RPC_URL` to use your own RPC endpoint instead of `https://api.devnet.solana.com`.
+
+## A streaming session on Solana devnet
+
+`solana-session.ts` streams 150 units at 1p each in one MPP session, through
+`openTgbpSolanaSession` from `@bcptechnologies/tgbp-kit/mpp/solana`, against the example seller's
+`GET /stream`.
+
+1. It makes a fresh payer key and a fresh seller key in memory, and waits up to 15 minutes for
+   about 0.05 devnet SOL for the seller, from [faucet.solana.com](https://faucet.solana.com), and
+   2 test tGBP for the payer, from the `spl-token transfer` line it prints. The payer gets no SOL.
+2. The seller creates its own tGBP token account, and the devnet treasury's, if either is missing.
+3. The agent opens a session with a 200p deposit. The spend guard authorizes the whole deposit
+   once, and the ledger records it. The seller submits the open transaction and pays its fee.
+4. The agent pays 150 units, one voucher each, then closes. The seller settles the last voucher
+   and returns the unused 50p in one transaction.
+5. The script checks on chain that exactly two transactions touched the channel and both
+   succeeded, that the payer's tGBP fell by exactly 150p, that the seller received it, that the
+   payer still holds 0 SOL, and that the ledger holds the deposit and the close record. It prints
+   both transactions' explorer links, and exits 1 if any check fails.
+
+```sh
+pnpm x402:solana-session | tee examples/x402-demo/solana-session-run.log
+```
+
+Set `SOLANA_DEVNET_RPC_URL` to use your own RPC endpoint.

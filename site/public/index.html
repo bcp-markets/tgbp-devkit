@@ -95,6 +95,10 @@
           <td><code>@bcptechnologies/tgbp-kit/x402/server</code>, <code>/client</code></td>
           <td>Charge per HTTP request in tGBP, or pay such a request, with x402 on Base Sepolia.</td>
         </tr>
+        <tr>
+          <td><code>@bcptechnologies/tgbp-kit/mpp/solana</code></td>
+          <td>Pay a metered resource unit by unit in an MPP session on Solana devnet: one deposit, a voucher per unit, two on-chain transactions in all. See <a href="/sessions">streaming sessions</a>.</td>
+        </tr>
       </tbody>
     </table>
     <p>
@@ -212,6 +216,13 @@ console.log(response.status, response.headers.get('Payment-Receipt'), await resp
       the same credential again; calling <code>fetch</code> again instead would sign a second
       payment. The <code>tgbp</code> client method has no spend policy. An agent should pay
       through its own limits, or through the kit's x402 client, which runs behind one.
+    </p>
+
+    <h3>Streaming sessions</h3>
+    <p>
+      For a stream of small payments, an MPP session on Solana devnet escrows a deposit once and
+      pays each unit with an off-chain voucher. <a href="/sessions">Streaming sessions</a> shows
+      the client, <code>@bcptechnologies/tgbp-kit/mpp/solana</code>, and what each side pays.
     </p>
 
     <h2>Community</h2>
