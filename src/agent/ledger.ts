@@ -446,7 +446,7 @@ export function parseEntry(line: string, where: string): LedgerEntry {
       toPolicyUnits(sessionSpent)
     } catch (error) {
       // Nor a corrupt session spend: the close record would hide what the session cost.
-      throw new Error(`${path}:${lineNumber} has a malformed session spend`, { cause: error })
+      throw new Error(`${where} has a malformed session spend`, { cause: error })
     }
   }
   return entry as LedgerEntry
