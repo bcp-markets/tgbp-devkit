@@ -84,6 +84,11 @@ if $dry_run; then
   exit 0
 fi
 
+# Run non-interactively, `secret put` creates a missing Worker instead of
+# failing, so first prove the account already has the site Worker.
+"${wrangler[@]}" secret list --cwd "$site" >/dev/null ||
+  fail "the site Worker is not on Cloudflare account $CLOUDFLARE_ACCOUNT_ID"
+
 wallet="$(cast wallet new --json)"
 address="$(jq -r '.[0].address' <<<"$wallet")"
 [[ "$address" =~ ^0x[0-9a-fA-F]{40}$ ]] || fail "cast wallet new gave no address"
@@ -93,12 +98,18 @@ jq -j '.[0].private_key' <<<"$wallet" | "${wrangler[@]}" secret put FAUCET_PRIVA
 unset wallet
 echo "FAUCET_PRIVATE_KEY now holds the key for $address"
 
-trap 'echo "faucet-wallet: funding stopped. The Worker already uses $address; send it the rest by hand, or run this again." >&2' ERR
-cast send "${signer[@]}" --rpc-url "$rpc" --chain "$chain" "$address" --value "$need_eth" >/dev/null
-cast send "${signer[@]}" --rpc-url "$rpc" --chain "$chain" "$token" 'transfer(address,uint256)' "$address" "$need_tgbp" >/dev/null
+# A rerun makes another wallet and abandons whatever reached this one, so a
+# failure from here on says to top this address up by hand instead.
+top_up="The Worker already uses $address. Check its balances and top it up by hand; running this again abandons what reached it."
+trap 'echo "faucet-wallet: funding stopped. $top_up" >&2' ERR
+# Inline, not a function: the ERR trap does not reach inside functions.
+cast send "${signer[@]}" --rpc-url "$rpc" --chain "$chain" --json "$address" --value "$need_eth" |
+  jq -r '"sent ETH: " + .transactionHash'
+cast send "${signer[@]}" --rpc-url "$rpc" --chain "$chain" --json "$token" 'transfer(address,uint256)' "$address" "$need_tgbp" |
+  jq -r '"sent tGBP: " + .transactionHash'
 got_tgbp="$(balance_of "$address")"
 got_eth="$(cast balance "$address" --rpc-url "$rpc")"
 if ! { at_least "$got_tgbp" "$need_tgbp" && at_least "$got_eth" "$need_eth"; }; then
-  fail "$address holds $got_tgbp tGBP wei and $got_eth ETH wei, short of the amounts sent. The Worker already uses it; send it the rest by hand."
+  fail "$address shows $got_tgbp tGBP wei and $got_eth ETH wei, short of the amounts sent. $top_up"
 fi
 echo "faucet wallet $address holds $(cast from-wei "$got_tgbp") tGBP and $(cast from-wei "$got_eth") ETH"
