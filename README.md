@@ -259,6 +259,14 @@ written, every value-moving action is refused with `rule: 'ledger'`. A lock file
 processes that share a ledger from both spending the last of the cap. The kit never breaks a lock
 on its own: if a process dies holding `<ledger>.lock`, actions are refused until you delete it.
 
+**Signed receipts.** `tgbp_x402_pay` also writes a signed receipt for every payment the policy
+decides, to `<ledger file>.receipts.jsonl`, and a second record with each allowed payment's outcome.
+Each line is signed with an Ed25519 key the server makes on the first payment, kept in
+`<policy file>.receipt-key.pem`, and carries the hash of the line before. `verifyLedger` finds an
+edited, deleted or reordered line. A paid call returns `receipt.id` and `receipt.sig`. The fields,
+and how they map to Mastercard Verifiable Intent, are on the
+[receipts page](https://dev.tokenisedgbp.com/receipts).
+
 **Human approval.** A redemption above `redemptionApprovalAbove` asks the human through the MCP
 client ([elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)).
 A "no", no answer before the timeout, and a client that cannot ask all refuse it. A timeout never
@@ -468,7 +476,10 @@ first payment to a service waits for the guard's `approver`. Each call needs a `
 most 500 characters, which goes into the spend ledger with the URL, the price in pence and the
 payee. Without one, the call throws
 `RangeError` before it sends any request. A refusal throws `SPEND_POLICY_DENIED` and signs nothing,
-and so does a ledger that cannot be read or written (`rule: 'ledger'`).
+and so does a ledger that cannot be read or written (`rule: 'ledger'`). Pass `receipts`, a
+`ReceiptLedger`, to write a [signed receipt](https://dev.tokenisedgbp.com/receipts) for every
+payment the guard decides; a payment whose receipt cannot be written is refused with
+`rule: 'receipts'`.
 
 tGBP supports EIP-2612 `permit` but not EIP-3009, so payments use the x402 exact scheme's
 Permit2 method. The route also offers the `eip2612GasSponsoring` extension. With it, the payer

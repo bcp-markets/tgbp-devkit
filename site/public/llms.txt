@@ -18,6 +18,7 @@ Each page is Markdown at its path plus `.md`; the links below point to those cop
 - [Describe tGBP accurately](https://dev.tokenisedgbp.com/brand.md): the name, the claims to make and the claims to avoid.
 - [Release notes](https://dev.tokenisedgbp.com/releases.md): what changed in each release of the kit, by date.
 - [Fees](https://dev.tokenisedgbp.com/fees.md): network fees, x402 payments, and minting and redemption fees.
+- [Signed payment receipts](https://dev.tokenisedgbp.com/receipts.md): the signed receipt for every x402 payment an agent makes, how to verify a receipt ledger, and each field's Mastercard Verifiable Intent counterpart.
 
 ## Code
 

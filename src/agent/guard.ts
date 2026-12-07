@@ -22,8 +22,8 @@ import {
 
 /**
  * The rule that refused an action: a policy field, `firstPayment` when nobody
- * approved the first payment to an x402 service, or `ledger` when the spend
- * ledger failed.
+ * approved the first payment to an x402 service, `ledger` when the spend
+ * ledger failed, or `receipts` when the x402 client could not write a receipt.
  */
 export type SpendPolicyRule =
   | 'expiresAt'
@@ -38,6 +38,7 @@ export type SpendPolicyRule =
   | 'paymentsPerMinute'
   | 'firstPayment'
   | 'ledger'
+  | 'receipts'
 
 export type SpendRequest =
   | { action: 'balance'; chain: string }
@@ -125,11 +126,12 @@ export interface SpendBudget {
 export interface SpendGuard {
   readonly policy: SpendPolicy
   /**
-   * Resolves once the action is allowed and recorded; throws `SPEND_POLICY_DENIED` otherwise.
+   * Resolves with the ledger entry once the action is allowed and recorded, or with undefined
+   * for a balance read, which records nothing. Throws `SPEND_POLICY_DENIED` otherwise.
    * A cancel through `signal` before the action is recorded throws the signal's reason, stops
    * any wait for approval at once, and records nothing.
    */
-  authorize(request: SpendRequest, signal?: AbortSignal): Promise<void>
+  authorize(request: SpendRequest, signal?: AbortSignal): Promise<LedgerEntry | undefined>
   /** Today's spend against the daily cap. Throws `SPEND_POLICY_DENIED` if the ledger cannot be read. */
   budget(): Promise<SpendBudget>
 }
@@ -221,7 +223,10 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     return undefined
   }
 
-  async function authorize(request: SpendRequest, signal?: AbortSignal): Promise<void> {
+  async function authorize(
+    request: SpendRequest,
+    signal?: AbortSignal,
+  ): Promise<LedgerEntry | undefined> {
     signal?.throwIfAborted()
     checkExpiry(request)
     if (!policy.actions.includes(request.action)) {
@@ -230,7 +235,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     if (!policy.chains.includes(request.chain)) {
       throw denied('chains', `the spend policy does not allow chain "${request.chain}"`, request)
     }
-    if (request.action === 'balance') return
+    if (request.action === 'balance') return undefined
 
     const { destination } = request
     if (
@@ -358,6 +363,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       throw ledgerDenied(ledger.path, request, error)
     }
     if (!result.ok) throw result.refusal
+    return entry
   }
 
   /** Stops waiting at the timeout or at the caller's cancel, whichever comes first. */

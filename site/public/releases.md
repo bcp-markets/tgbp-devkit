@@ -10,6 +10,7 @@ On the main branch, in the next npm release:
 
 - A test tGBP faucet on Base Sepolia: the `tgbp-faucet` command and `@bcptechnologies/tgbp-kit/faucet`. It sends 10 test tGBP once a day per address.
 - x402 payments run through the spend policy. The `x402` action, the caps and the daily spend ledger now cover them.
+- A signed, hash-chained receipt for every x402 payment the spend policy decides, and `verifyLedger` to check a receipt ledger: see [signed payment receipts](https://dev.tokenisedgbp.com/receipts.md). `SpendGuard.authorize` now resolves with the ledger entry it recorded.
 
 ## tgbp-kit 0.1.0 for Python, 27 October 2026
 

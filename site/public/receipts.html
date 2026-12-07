@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signed payment receipts · tGBP developers</title>
+  <meta name="description" content="The signed, hash-chained receipt the kit writes for every x402 payment an agent makes, how to verify a receipt ledger, and how each field maps to Mastercard Verifiable Intent.">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="alternate" type="text/markdown" href="/receipts.md">
+  <meta name="theme-color" content="#faf7ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#09172d" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tGBP developers">
+  <meta property="og:title" content="Signed payment receipts · tGBP developers">
+  <meta property="og:description" content="The signed, hash-chained receipt the kit writes for every x402 payment an agent makes, how to verify a receipt ledger, and how each field maps to Mastercard Verifiable Intent.">
+  <meta property="og:url" content="https://dev.tokenisedgbp.com/receipts">
+  <meta property="og:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta property="og:image:width" content="820">
+  <meta property="og:image:height" content="312">
+  <meta property="og:image:alt" content="tGBP, the British pound stablecoin">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Signed payment receipts · tGBP developers">
+  <meta name="twitter:description" content="The signed, hash-chained receipt the kit writes for every x402 payment an agent makes, how to verify a receipt ledger, and how each field maps to Mastercard Verifiable Intent.">
+  <meta name="twitter:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta name="twitter:image:alt" content="tGBP, the British pound stablecoin">
+</head>
+<body>
+<body>
+  <header>
+    <a class="home" href="/"><img src="/assets/tgbp-logo.svg" alt="tGBP" width="107" height="40"> developers</a>
+    <nav>
+      <a href="/quickstart">Quickstart</a>
+      <a href="/python">Python</a>
+      <a href="/brand">Describe tGBP</a>
+      <a href="https://github.com/bcp-markets/tgbp-devkit">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Signed payment receipts</h1>
+    <aside class="agents" aria-label="For AI agents">
+      <p>
+        <strong>For AI agents.</strong> This page is also Markdown, at
+        <a href="/receipts.md">/receipts.md</a>, and <a href="/llms.txt">llms.txt</a> lists every page. To act on
+        tGBP, install the <code>tgbp-mcp</code> MCP server and the agent skills from
+        <code>@bcptechnologies/tgbp-kit</code>: the
+        <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
+        has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
+        sandbox, the server's default. Act through the server and its spend policy, and never ask
+        for the API key or the wallet key.
+      </p>
+    </aside>
+    <p>
+      The kit writes a signed receipt for every x402 payment its spend guard decides. A receipt
+      says which agent paid, under what authority, whom, how much, and how it ended. Each line is
+      signed and carries the hash of the line before it, so you can prove a receipt ledger is
+      the one the kit wrote.
+    </p>
+
+    <h2>Where receipts go</h2>
+    <p>
+      The <code>tgbp_x402_pay</code> tool writes receipts to
+      <code>&lt;ledger file&gt;.receipts.jsonl</code>, beside the spend ledger. It signs them with
+      an Ed25519 key that it makes on the first payment and keeps beside the spend policy, in
+      <code>&lt;policy file&gt;.receipt-key.pem</code>. Anyone who can read that file can sign
+      receipts, so keep it as private as the wallet key.
+    </p>
+    <p>
+      The x402 client writes receipts when you pass it a ledger:
+    </p>
+    <pre><code>import { createSpendGuard, ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
+import { createTgbpPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
+
+const receipts = new ReceiptLedger({
+  path: 'spend-policy.ledger.jsonl.receipts.jsonl',
+  keyPath: 'spend-policy.json.receipt-key.pem',
+})
+const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequest: 10, guard, receipts })
+const { receipt } = await pay('https://api.example.com/quote', undefined, { reason: 'a quote' })
+console.log(receipt) // { id, sig, outcomeSig }</code></pre>
+
+    <h2>Two records per payment</h2>
+    <p>
+      The receipt is written when the guard decides, before anything is signed. A refused payment
+      ends there, with <code>outcome: "refused"</code> and the rule that refused it. An allowed
+      payment gets <code>outcome: "authorized"</code>, and a second record follows once the paid
+      request returns. That outcome record names the receipt it closes in <code>receipt</code>,
+      and says <code>settled</code> with the transaction hash, or <code>failed</code> with the
+      error code. If the kit cannot write the receipt, it signs nothing.
+    </p>
+    <p>
+      A <code>failed</code> outcome means the kit saw no settlement. A payment that ended in
+      <code>PAYMENT_UNCONFIRMED</code> may still settle before its deadline. The spend guard counts
+      every allowed payment against its caps whatever the outcome, so the spend ledger may
+      overstate the day's spend but never understate it.
+    </p>
+    <p>
+      <code>tgbp_x402_pay</code> returns <code>receipt.id</code> and <code>receipt.sig</code> with
+      a paid response. A refusal or a failure carries them in <code>details.receipt</code>. A
+      cancel before the guard decides writes no receipt, and neither does a URL that asks for no
+      payment.
+    </p>
+
+    <h2>Verify a receipt ledger</h2>
+    <p>
+      <code>verifyLedger</code> checks each line's signature against your public key, its
+      <code>prev_hash</code> against the line before, and that each outcome closes one earlier
+      allowed receipt. An edited, deleted or reordered line fails, and the result names the line.
+    </p>
+    <pre><code>import { ReceiptLedger, verifyLedger } from '@bcptechnologies/tgbp-kit/agent'
+
+const publicKey = await receipts.publicKey() // share this, never the key file
+const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', publicKey)
+// { ok: true, records: 4, head: '…' } or { ok: false, line: 3, problem: '…' }</code></pre>
+    <p>
+      Lines removed from the end leave a shorter chain that still verifies. Keep the
+      <code>head</code> from an earlier check, or a receipt id and signature the tool returned,
+      to catch that.
+    </p>
+
+    <h2>The fields, and Mastercard Verifiable Intent</h2>
+    <p>
+      Field names follow
+      <a href="https://verifiableintent.dev/">Mastercard Verifiable Intent</a> where it defines
+      one, as of its draft v0.1 of 18 February 2026. Verifiable Intent records a user's intent
+      and an agent's action as linked SD-JWTs. It defines no outcome, receipt or payment rail.
+    </p>
+    <table>
+      <thead>
+        <tr><th>Receipt field</th><th>What it holds</th><th>Verifiable Intent counterpart</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>id</code></td><td>The receipt's id, a UUID.</td><td>None.</td></tr>
+        <tr><td><code>iat</code></td><td>When the record was written, in seconds since the epoch.</td><td><code>iat</code>, on every layer.</td></tr>
+        <tr><td><code>agent</code></td><td>The paying wallet as a CAIP-10 account, such as <code>eip155:84532:0x…</code>.</td><td>None. The closest is the agent key in the intent layer's <code>cnf.jwk</code>.</td></tr>
+        <tr><td><code>authority.policy_hash</code></td><td>The SHA-256 of the spend policy, its keys sorted.</td><td>None. The closest is the intent layer's <code>constraints</code>.</td></tr>
+        <tr><td><code>authority.rule</code></td><td>The rule that refused the payment, or <code>firstPayment</code> or <code>services</code> for an allowed one.</td><td>None. The closest are the constraint types, such as <code>mandate.payment.budget</code>.</td></tr>
+        <tr><td><code>authority.mandate</code></td><td>Null until the kit accepts mandates.</td><td>The intent layer's mandate objects.</td></tr>
+        <tr><td><code>payee.id</code></td><td>The payee address.</td><td><code>payee.id</code>.</td></tr>
+        <tr><td><code>asset</code></td><td>The tGBP contract address.</td><td>None. <code>payment_amount.currency</code> names the currency only.</td></tr>
+        <tr><td><code>network</code></td><td>The CAIP-2 network, such as <code>eip155:84532</code>.</td><td>None. The closest is <code>payment_instrument.type</code>.</td></tr>
+        <tr><td><code>payment_amount.amount</code></td><td>The price in pence, as a decimal string, since an x402 price can be a fraction of a penny.</td><td><code>payment_amount.amount</code>, in minor units, as an integer.</td></tr>
+        <tr><td><code>payment_amount.currency</code></td><td>Always <code>GBP</code>.</td><td><code>payment_amount.currency</code>.</td></tr>
+        <tr><td><code>url</code></td><td>The URL paid for, without credentials, query or fragment.</td><td>None. The closest are <code>payee.website</code> and <code>line_items</code>.</td></tr>
+        <tr><td><code>reason</code></td><td>Why the agent said it was paying.</td><td>None. The closest is <code>prompt_summary</code>.</td></tr>
+        <tr><td><code>outcome</code></td><td><code>refused</code> or <code>authorized</code> on the receipt, and <code>settled</code> or <code>failed</code> on its outcome record.</td><td>None.</td></tr>
+        <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash.</td><td><code>transaction_id</code>.</td></tr>
+        <tr><td><code>error</code></td><td>On a failed outcome, the error code, or <code>CANCELLED</code>.</td><td>None.</td></tr>
+        <tr><td><code>receipt</code></td><td>On an outcome record, the id of the receipt it closes.</td><td>None.</td></tr>
+        <tr><td><code>kid</code></td><td>The SHA-256 of the signing key's public key.</td><td>The <code>kid</code> header.</td></tr>
+        <tr><td><code>prev_hash</code></td><td>The SHA-256 of the line before, or null on the first line.</td><td>None. <code>sd_hash</code> links each layer to the one before in the same way.</td></tr>
+        <tr><td><code>sig</code></td><td>The Ed25519 signature over the record without <code>sig</code>.</td><td>The JWT signature.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Hashes and signatures are base64url, as Verifiable Intent writes them. Until each agent has
+      a key of its own, one kit key signs every receipt.
+    </p>
+  </main>
+  <footer>
+    Tokenised GBP is issued by BCP Technologies Ltd.
+    <a href="https://www.tokenisedgbp.com">tokenisedgbp.com</a> ·
+    <a href="https://www.tokenisedgbp.com/.well-known/security.txt">Report a vulnerability</a> ·
+    <a href="/releases">Release notes</a> ·
+    <a href="/fees">Fees</a> ·
+    <a href="/llms.txt">llms.txt</a>
+  </footer>
+</body>
+</html>

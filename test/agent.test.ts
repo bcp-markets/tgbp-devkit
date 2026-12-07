@@ -211,7 +211,7 @@ describe('createSpendGuard', () => {
   it('matches an EVM destination whatever its case', async () => {
     await expect(
       guard().authorize(transfer('1', { destination: ALICE.toLowerCase() })),
-    ).resolves.toBeUndefined()
+    ).resolves.toMatchObject({ destination: ALICE.toLowerCase() })
   })
 
   it('refuses a chain the policy does not allow', async () => {
@@ -234,7 +234,10 @@ describe('createSpendGuard', () => {
     expect(await refusal(guard().authorize(transfer('50.01')))).toBe('dailyCap')
     await guard().authorize(transfer('50'))
     const tomorrow = guard({ now: () => new Date('2026-10-22T00:00:00Z') })
-    await expect(tomorrow.authorize(transfer('100'))).resolves.toBeUndefined()
+    await expect(tomorrow.authorize(transfer('100'))).resolves.toMatchObject({
+      day: '2026-10-22',
+      amount: '100',
+    })
   })
 
   it('never lets concurrent actions share out more than the daily cap', async () => {
@@ -551,9 +554,9 @@ describe('redemption approval', () => {
   })
 
   it('allows it once a human approves', async () => {
-    await expect(guard({ approver: async () => true }).authorize(redeem('80'))).resolves.toBe(
-      undefined,
-    )
+    await expect(
+      guard({ approver: async () => true }).authorize(redeem('80')),
+    ).resolves.toMatchObject({ action: 'redeem', amount: '80' })
   })
 
   it('refuses it when the human says no', async () => {

@@ -48,6 +48,8 @@ async function main(): Promise<void> {
   const options = {
     policy,
     ledgerPath: env.TGBP_LEDGER_FILE ?? `${policyPath}.ledger.jsonl`,
+    // Next to the policy, until each agent has a key of its own.
+    receiptKeyPath: `${policyPath}.receipt-key.pem`,
     approvalTimeoutMs: timeoutSeconds * 1000,
     ...(apiKey ? { api: createTgbpClient({ apiKey, environment }) } : {}),
     ...(apiKey && swapBaseUrl
