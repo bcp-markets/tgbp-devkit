@@ -304,6 +304,8 @@ describe('openTgbpSolanaSession', () => {
         url: `${server.url}/stream`,
         reason: 'a metered data stream',
         session: session.channelId,
+        // A devnet payee is never screened, and the entry says so.
+        screening: { verdict: 'skipped' },
       },
     ])
     // The open is the seller's first and only transaction so far.

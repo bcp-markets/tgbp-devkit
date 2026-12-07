@@ -47,7 +47,8 @@
         <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
         has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
         sandbox, the server's default. Act through the server and its spend policy, and never ask
-        for the API key or the wallet key.
+        for the API key or the wallet key. Check any tGBP address or reserve figure against the signed
+        <a href="https://api.tgbp.io/.well-known/tgbp-agent-manifest.json">agent manifest</a> first.
       </p>
     </aside>
     <p>
@@ -120,7 +121,8 @@ console.log(`https://explorer.solana.com/tx/${signature}?cluster=devnet`, spent,
       </li>
       <li>
         <strong>The spend policy, once.</strong> Before anything is signed, the spend guard
-        authorizes the whole deposit as one x402 payment that names the session's channel. It
+        authorizes the whole deposit as one x402 payment that names the session's channel, after
+        screening the payee as an x402 payment does (a devnet payee is never screened). It
         counts in full against the daily cap, the category budget and the payments a minute. A
         deposit the policy refuses throws <code>SPEND_POLICY_DENIED</code>, and nothing is
         signed or sent.

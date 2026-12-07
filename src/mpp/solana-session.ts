@@ -25,6 +25,7 @@ import { readCapped } from '../body.js'
 import { TgbpKitError } from '../errors.js'
 import type { SolanaTokenDeployment } from '../registry/index.js'
 import { isSolanaAddress } from '../x402/address.js'
+import { type PayeeScreener, refusePayee, screenPayee } from '../x402/screening.js'
 import { penceToBaseUnits, TGBP_SOLANA_DEVNET } from '../x402/token.js'
 
 export { TGBP_SOLANA_DEVNET } from '../x402/token.js'
@@ -45,6 +46,12 @@ export interface TgbpSolanaSessionOptions {
   reason: string
   /** Defaults to tGBP on Solana devnet. */
   token?: SolanaTokenDeployment
+  /**
+   * The tGBP API client that screens a mainnet payee before anything is signed, as for an x402
+   * payment. Without it a mainnet payee is unscreened, and the session is refused unless the
+   * policy sets `x402.allowUnscreenedPayee`. A devnet payee is never screened.
+   */
+  api?: PayeeScreener
   /**
    * Fetches a blockhash for the open transaction when the challenge carries none.
    * Defaults to the cluster's public RPC.
@@ -144,6 +151,7 @@ export async function openTgbpSolanaSession({
   depositPence,
   reason,
   token = TGBP_SOLANA_DEVNET,
+  api,
   rpcUrl,
   fetch: fetchFn = globalThis.fetch,
   signal,
@@ -225,6 +233,11 @@ export async function openTgbpSolanaSession({
     ...pinned,
   })
   const ledgerUrl = withoutQuery(url)
+  // Screened as an x402 payee is, before the guard, so a refused payee reserves nothing.
+  const screening = await screenPayee(api, token, payee, guard.policy.x402)
+  signal?.throwIfAborted()
+  const refusal = refusePayee(screening, guard.policy.x402, ledgerUrl, payee)
+  if (refusal) throw refusal
   await guard.authorize(
     {
       action: 'x402',
@@ -234,6 +247,7 @@ export async function openTgbpSolanaSession({
       url: ledgerUrl,
       reason,
       session: derived.channelId,
+      screening,
     },
     signal,
   )
