@@ -102,6 +102,11 @@ export interface OutcomeRecord {
   error?: string
   /** Failed or unconfirmed, once signed: when the signed payment stops being valid, in seconds since the epoch. */
   deadline?: number
+  /**
+   * Failed or unconfirmed, once signed on Solana: the last block height the transaction can land
+   * in, as a decimal string.
+   */
+  last_valid_block_height?: string
   kid: string
   prev_hash: string | null
   sig: string
@@ -117,6 +122,8 @@ export interface Receipt extends Omit<ReceiptRecord, 'outcome'> {
   error?: string
   /** A failed or unconfirmed payment may still settle until then. */
   deadline?: number
+  /** A failed or unconfirmed Solana payment may still land until this block height. */
+  last_valid_block_height?: string
   /** The outcome record's signature. */
   outcome_sig?: string
 }
@@ -235,6 +242,9 @@ export class ReceiptLedger {
             : { transaction_id: outcome.transaction_id }),
           ...(outcome.error === undefined ? {} : { error: outcome.error }),
           ...(outcome.deadline === undefined ? {} : { deadline: outcome.deadline }),
+          ...(outcome.last_valid_block_height === undefined
+            ? {}
+            : { last_valid_block_height: outcome.last_valid_block_height }),
           outcome_sig: outcome.sig,
         },
       ]

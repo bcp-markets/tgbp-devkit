@@ -618,10 +618,14 @@ ledger entry, the redirect checks and the errors. What differs:
 - **A payment expires with its blockhash.** The client takes the blockhash from its own RPC,
   never from the server's terms. A signed payment can land until `error.details.lastValidBlockHeight`,
   about a minute after signing, so check the payer's balance or wait until the `confirmed` block
-  height passes it before you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
+  height passes it before you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment. A
+  pending settlement is resent as on Base, until the blockhash expires rather than a deadline, and
+  `error.details.transaction` is then the transaction signature the seller reported. A receipt
+  for such a payment records `last_valid_block_height` in place of `deadline`.
 
 The middleware identifies a Solana payment by its transaction message, as the chain does, so each
-one settles at most once, however it is signed or its base64 is spelt. To verify payments with your
+one settles at most once, however it is signed or its base64 is spelt. It refuses a payload whose
+transaction does not parse that way, without asking the facilitator. To verify payments with your
 own copy of x402's Solana facilitator, check that it runs on the `@solana/kit` major it was built
 for: version 2.28.0 refuses every payer signature on `@solana/kit` 8. `quoteTgbpPayment(url, undefined, { token:
 TGBP_SOLANA_DEVNET })` reads a Solana route's price.

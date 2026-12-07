@@ -33,14 +33,14 @@ import { ExactSvmScheme as ExactSvmFacilitator } from '@x402/svm/exact/facilitat
 import express from 'express'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSpendGuard, type SpendGuard, type SpendPolicy } from '../src/agent/index.js'
-import { ReceiptLedger } from '../src/agent/receipts.js'
+import { ReceiptLedger, verifyLedger } from '../src/agent/receipts.js'
 import {
   createTgbpSolanaPaymentFetch,
   quoteTgbpPayment,
   TGBP_SOLANA_DEVNET,
 } from '../src/x402/client.js'
 import { tgbpPaymentMiddleware, tgbpPrice, x402Network } from '../src/x402/server.js'
-import { paymentKey } from '../src/x402/settlement.js'
+import { paymentKey, settleOnce } from '../src/x402/settlement.js'
 import { fakeFacilitator, serve } from './x402-fakes.js'
 
 const token = TGBP_SOLANA_DEVNET
@@ -52,8 +52,14 @@ const BLOCKHASH = 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N'
 const LAST_VALID_BLOCK_HEIGHT = 1_000n
 const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111'
 const PAYER_EVM = '0x2222222222222222222222222222222222222222'
+/** A transaction signature as a Solana facilitator reports it: 64 bytes in base58. */
+const SIGNATURE = '5'.repeat(88)
 
 let accounts: Map<Address, Uint8Array>
+/** The block heights the RPC reports, in turn; the last one repeats. A thrown error is thrown. */
+let heights: (bigint | Error)[]
+/** The commitment of every block height read. */
+let heightCommitments: unknown[]
 let payer: KeyPairSigner
 let payTo: Address
 let feePayer: Address
@@ -83,6 +89,14 @@ const rpc = {
       context: { slot: 1n },
       value: { blockhash: BLOCKHASH, lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
     }),
+  }),
+  getBlockHeight: (config?: { commitment?: unknown }) => ({
+    send: async () => {
+      heightCommitments.push(config?.commitment)
+      const height = heights.length > 1 ? heights.shift() : heights[0]
+      if (height instanceof Error) throw height
+      return height
+    },
   }),
 } as unknown as Rpc<SolanaRpcApi>
 
@@ -138,6 +152,9 @@ function decode(transaction: string) {
 
 beforeEach(async () => {
   accounts = new Map()
+  // 100 blocks, about 40 seconds, before the blockhash expires.
+  heights = [LAST_VALID_BLOCK_HEIGHT - 100n]
+  heightCommitments = []
   payer = await generateKeyPairSigner()
   payTo = (await generateKeyPairSigner()).address
   feePayer = (await generateKeyPairSigner()).address
@@ -248,6 +265,39 @@ describe('paymentKey on Solana', () => {
     expect(key.startsWith(`svm:${NETWORK}:`)).toBe(true)
   })
 
+  it.each([
+    ['a signature count of 0x80 or more', Buffer.from([0x81, ...new Array(200).fill(1)])],
+    ['signatures that run past its end', Buffer.from([2, ...new Array(128).fill(1)])],
+    ['no bytes at all', Buffer.from([])],
+  ])('refuses a transaction with %s without asking the facilitator', async (_name, bytes) => {
+    const facilitator = fakeFacilitator(NETWORK, { feePayer })
+    const once = settleOnce(facilitator.facilitator)
+    const requirements = { network: NETWORK } as unknown as PaymentRequirements
+    const malformed = payment(bytes.toString('base64'))
+    expect(await once.verify(malformed, requirements)).toEqual({
+      isValid: false,
+      invalidReason: 'invalid_exact_svm_payload_transaction',
+    })
+    expect(await once.settle(malformed, requirements)).toMatchObject({
+      success: false,
+      errorReason: 'invalid_exact_svm_payload_transaction',
+      transaction: '',
+    })
+    expect(facilitator.calls).toEqual({ verify: [], settle: [] })
+  })
+
+  it('refuses a Solana payment with no transaction without asking the facilitator', async () => {
+    const facilitator = fakeFacilitator(NETWORK, { feePayer })
+    const once = settleOnce(facilitator.facilitator)
+    const requirements = { network: NETWORK } as unknown as PaymentRequirements
+    const empty = { ...payment(''), payload: {} } as PaymentPayload
+    expect(await once.settle(empty, requirements)).toMatchObject({
+      success: false,
+      errorReason: 'invalid_exact_svm_payload_transaction',
+    })
+    expect(facilitator.calls.settle).toEqual([])
+  })
+
   it('ignores a Permit2 authorization on a Solana payment, so a fake nonce cannot make a new key', () => {
     const transaction = wire(0, 5).toString('base64')
     const key = paymentKey(payment(transaction))
@@ -285,7 +335,7 @@ describe('createTgbpSolanaPaymentFetch', () => {
   beforeEach(async () => {
     await fund(payer.address, 10n * FIVE_PENCE)
     await fund(payTo, 0n)
-    fake = fakeFacilitator(NETWORK, { feePayer })
+    fake = fakeFacilitator(NETWORK, { feePayer }, SIGNATURE)
     const app = express()
     app.use(
       tgbpPaymentMiddleware({
@@ -563,11 +613,13 @@ describe('createTgbpSolanaPaymentFetch', () => {
 
   it('keeps a payment whose Solana send failed pending, since the cluster may still land it', async () => {
     fake.failSettleWith('invalid_exact_svm_transaction_failed')
+    // The blockhash has expired, so the client stops at the first pending answer.
+    heights = [LAST_VALID_BLOCK_HEIGHT]
     const error = await pay()(`${server.url}/quote`).catch((e: unknown) => e)
     expect(error).toMatchObject({
       code: 'PAYMENT_UNCONFIRMED',
       message: expect.stringContaining('after block height 1000'),
-      details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
+      details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT, reason: 'settlement_pending' },
     })
     // The same payment, sent again, stays pending: no paid response until it lands.
     const [sent] = fake.calls.settle
@@ -597,6 +649,121 @@ describe('createTgbpSolanaPaymentFetch', () => {
       message: expect.stringContaining(`after block height ${LAST_VALID_BLOCK_HEIGHT}`),
       details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
     })
+  })
+
+  /** A payment fetch that records the PAYMENT-SIGNATURE header of every paid request it sends. */
+  const payRecording = (fetchFn: typeof fetch = fetch, receipts?: ReceiptLedger) => {
+    const signatures: string[] = []
+    const fetchPaid = createTgbpSolanaPaymentFetch({
+      rpc,
+      signer: payer,
+      maxPencePerRequest: 10,
+      guard,
+      ...(receipts === undefined ? {} : { receipts }),
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        const signature = request.headers.get('PAYMENT-SIGNATURE')
+        if (signature !== null) signatures.push(signature)
+        return fetchFn(request)
+      },
+    })
+    return {
+      signatures,
+      pay: (input: string, init?: RequestInit) => fetchPaid(input, init, REASON),
+    }
+  }
+
+  it('waits Retry-After and resends the same payment while settlement is pending, then returns the response', async () => {
+    // The x402 server retries a pending settlement once itself, so two pending answers reach the client as one 503.
+    fake.pendTimes(2)
+    const { signatures, pay: payPending } = payRecording()
+    const { response, settlement } = await payPending(`${server.url}/quote`)
+    expect(response.status).toBe(200)
+    expect(settlement).toMatchObject({ success: true, transaction: SIGNATURE })
+    // One transaction, sent twice: the client never signed a second payment.
+    expect(signatures).toHaveLength(2)
+    expect(signatures[1]).toBe(signatures[0])
+    // The client read how long the blockhash has left, at confirmed commitment.
+    expect(heightCommitments).toEqual(['confirmed'])
+  })
+
+  it('stops resending once the blockhash expires and throws PAYMENT_UNCONFIRMED with the signature', async () => {
+    fake.pend()
+    // 5 blocks (2 seconds) left at the first pending answer; expired at the second.
+    heights = [LAST_VALID_BLOCK_HEIGHT - 5n, LAST_VALID_BLOCK_HEIGHT]
+    const { signatures, pay: payPending } = payRecording()
+    const error = await payPending(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: {
+        payer: payer.address,
+        transaction: SIGNATURE,
+        reason: 'settlement_pending',
+        lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT,
+      },
+    })
+    expect(signatures).toHaveLength(2)
+    expect(signatures[1]).toBe(signatures[0])
+  })
+
+  it('stops resending when the block height cannot be read, since the time left is unknown', async () => {
+    fake.pend()
+    heights = [new Error('rpc down')]
+    const { signatures, pay: payPending } = payRecording()
+    const error = await payPending(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { transaction: SIGNATURE, reason: 'settlement_pending' },
+      cause: { message: 'rpc down' },
+    })
+    expect(signatures).toHaveLength(1)
+  })
+
+  /** A PAYMENT-RESPONSE header carrying `settlement`, as an x402 server encodes it. */
+  const settleHeader = (settlement: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify({ network: NETWORK, ...settlement })).toString('base64')
+
+  /** A paid request answered 402 with a failed settlement naming `transaction`. */
+  const refusedNaming = (transaction: string) => (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    if (!request.headers.has('PAYMENT-SIGNATURE')) return fetch(request)
+    const header = settleHeader({ success: false, errorReason: 'transaction_failed', transaction })
+    return Promise.resolve(
+      new Response('{}', { status: 402, headers: { 'PAYMENT-RESPONSE': header } }),
+    )
+  }
+
+  it('throws PAYMENT_UNCONFIRMED for a refusal that names a Solana signature, and records when it may still land', async () => {
+    const receipts = new ReceiptLedger({
+      path: join(dir, 'receipts.jsonl'),
+      keyPath: join(dir, 'receipt-key.pem'),
+    })
+    const { pay: payRefused } = payRecording(refusedNaming(SIGNATURE), receipts)
+    const error = await payRefused(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { transaction: SIGNATURE, lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
+    })
+    const [record] = await receipts.receipts()
+    expect(record).toMatchObject({
+      outcome: 'unconfirmed',
+      error: 'PAYMENT_UNCONFIRMED',
+      last_valid_block_height: '1000',
+    })
+    expect(record).not.toHaveProperty('deadline')
+    expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+      ok: true,
+    })
+  })
+
+  it('throws PAYMENT_REFUSED for a refusal whose transaction is not a Solana signature, and echoes none', async () => {
+    const { pay: payRefused } = payRecording(refusedNaming(`0x${'ab'.repeat(32)}`))
+    const error = await payRefused(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_REFUSED',
+      details: { reason: 'transaction_failed' },
+    })
+    expect((error as { details: object }).details).not.toHaveProperty('transaction')
   })
 
   it('refuses to build a payment fetch without a Solana signer or a spend guard', () => {

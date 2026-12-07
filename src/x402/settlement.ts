@@ -61,7 +61,7 @@ function permit2Of(payment: PaymentPayload): Permit2Fields | undefined {
  */
 export function paymentKey(payment: PaymentPayload): string {
   const message = solanaMessageOf(payment)
-  if (message !== undefined) {
+  if (message instanceof Buffer) {
     return `svm:${payment.accepted.network}:${createHash('sha256').update(message).digest('hex')}`
   }
   const auth = permit2Of(payment)
@@ -78,21 +78,26 @@ export function paymentKey(payment: PaymentPayload): string {
   return `payload:${createHash('sha256').update(signed).digest('hex')}`
 }
 
+/** The reason `settleOnce` gives for a Solana payload whose transaction it cannot key. */
+const SOLANA_PAYLOAD_INVALID = 'invalid_exact_svm_payload_transaction'
+
 /**
  * The message bytes of a Solana payment's transaction: everything after its
  * signatures. A transaction fits in 1,232 bytes, so its signature count is
- * always one byte below 0x80. A payload that does not parse that way is
- * keyed whole; the facilitator's decoder refuses it. Undefined when the
- * payload holds no transaction.
+ * always one byte below 0x80. Null for a Solana payment with no transaction,
+ * or one that does not parse that way: some decoders accept a longer count
+ * or a newer envelope, so such a payload has no identity `settleOnce` can
+ * hold it to, and it refuses the payload before the facilitator sees it.
+ * Undefined when the payment is not on Solana.
  */
-function solanaMessageOf(payment: PaymentPayload): Buffer | undefined {
+function solanaMessageOf(payment: PaymentPayload): Buffer | null | undefined {
   if (!payment.accepted?.network?.startsWith('solana:')) return undefined
   const transaction = (payment.payload as { transaction?: unknown } | undefined)?.transaction
-  if (typeof transaction !== 'string') return undefined
+  if (typeof transaction !== 'string') return null
   const bytes = Buffer.from(transaction, 'base64')
   const count = bytes[0] ?? 0x80
   const start = 1 + count * 64
-  return count < 0x80 && start < bytes.length ? bytes.subarray(start) : bytes
+  return count < 0x80 && start < bytes.length ? bytes.subarray(start) : null
 }
 
 function expiryOf(payment: PaymentPayload, now: number): number {
@@ -137,6 +142,9 @@ const wrapped = new WeakSet<FacilitatorClient>()
  *   answer, and never replaces the payment the facilitator is settling.
  * - A payment refused with no transaction before it was ever pending is
  *   forgotten, and the facilitator rules on a retry.
+ * - A Solana payload whose transaction does not parse as a signature count
+ *   below 0x80, the signatures and a message is refused without asking the
+ *   facilitator.
  *
  * Payments are remembered in this process only, until ten minutes after
  * their deadline. A payment forgotten unconfirmed is logged for the seller to
@@ -258,6 +266,9 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async verify(payment, requirements): Promise<VerifyResponse> {
       sweep()
+      if (solanaMessageOf(payment) === null) {
+        return { isValid: false, invalidReason: SOLANA_PAYLOAD_INVALID }
+      }
       const record = records.get(paymentKey(payment))
       if (record?.settled) {
         return {
@@ -274,6 +285,15 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
     async settle(payment, requirements): Promise<SettleResponse> {
       sweep()
+      if (solanaMessageOf(payment) === null) {
+        // Nothing reaches the facilitator, so nothing can land.
+        return {
+          success: false,
+          errorReason: SOLANA_PAYLOAD_INVALID,
+          transaction: '',
+          network: requirements.network,
+        }
+      }
       const key = paymentKey(payment)
       const existing = records.get(key)
       if (existing?.settled) return alreadySettled(requirements, existing)
