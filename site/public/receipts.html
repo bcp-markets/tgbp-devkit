@@ -27,7 +27,6 @@
   <meta name="twitter:image:alt" content="tGBP, the British pound stablecoin">
 </head>
 <body>
-<body>
   <header>
     <a class="home" href="/"><img src="/assets/tgbp-logo.svg" alt="tGBP" width="107" height="40"> developers</a>
     <nav>
@@ -62,14 +61,17 @@
     <p>
       The <code>tgbp_x402_pay</code> tool writes receipts to
       <code>&lt;ledger file&gt;.receipts.jsonl</code>, beside the spend ledger. It signs them with
-      an Ed25519 key that it makes on the first payment and keeps beside the spend policy, in
-      <code>&lt;policy file&gt;.receipt-key.pem</code>. Anyone who can read that file can sign
-      receipts, so keep it as private as the wallet key.
+      an Ed25519 key made on the first payment. The <code>tgbp-mcp</code> server keeps the key
+      beside the spend policy, in <code>&lt;policy file&gt;.receipt-key.pem</code>; a server you
+      build with <code>createTgbpMcpServer</code> keeps it beside the ledger unless you pass
+      <code>receiptKeyPath</code>. Anyone who can read the key file can sign receipts, so keep it
+      as private as the wallet key. A receipt ledger proves what the kit wrote to someone who
+      trusts the machine that holds the key.
     </p>
     <p>
       The x402 client writes receipts when you pass it a ledger:
     </p>
-    <pre><code>import { createSpendGuard, ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
+    <pre><code>import { ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
 import { createTgbpPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
 
 const receipts = new ReceiptLedger({
@@ -77,8 +79,9 @@ const receipts = new ReceiptLedger({
   keyPath: 'spend-policy.json.receipt-key.pem',
 })
 const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequest: 10, guard, receipts })
+// guard, publicClient and walletClient as in the README's x402 example
 const { receipt } = await pay('https://api.example.com/quote', undefined, { reason: 'a quote' })
-console.log(receipt) // { id, sig, outcomeSig }</code></pre>
+console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; undefined if nothing was paid</code></pre>
 
     <h2>Two records per payment</h2>
     <p>
@@ -86,20 +89,23 @@ console.log(receipt) // { id, sig, outcomeSig }</code></pre>
       ends there, with <code>outcome: "refused"</code> and the rule that refused it. An allowed
       payment gets <code>outcome: "authorized"</code>, and a second record follows once the paid
       request returns. That outcome record names the receipt it closes in <code>receipt</code>,
-      and says <code>settled</code> with the transaction hash, or <code>failed</code> with the
-      error code. If the kit cannot write the receipt, it signs nothing.
+      and says <code>settled</code> with the transaction hash the server reported,
+      <code>failed</code> with the error code, or <code>unconfirmed</code> when the payment was
+      sent and the kit could not tell whether it settled. The kit checks that it can write a
+      receipt before the guard decides, and signs nothing without one.
     </p>
     <p>
-      A <code>failed</code> outcome means the kit saw no settlement. A payment that ended in
-      <code>PAYMENT_UNCONFIRMED</code> may still settle before its deadline. The spend guard counts
+      A <code>failed</code> or <code>unconfirmed</code> payment that was signed carries its
+      <code>deadline</code>, and may still settle until then. The spend guard counts
       every allowed payment against its caps whatever the outcome, so the spend ledger may
       overstate the day's spend but never understate it.
     </p>
     <p>
       <code>tgbp_x402_pay</code> returns <code>receipt.id</code> and <code>receipt.sig</code> with
-      a paid response. A refusal or a failure carries them in <code>details.receipt</code>. A
-      cancel before the guard decides writes no receipt, and neither does a URL that asks for no
-      payment.
+      a paid response. A refusal or a kit error carries them in <code>details.receipt</code>; a
+      cancel or a time limit throws without them. Only the guard's decision writes a receipt: a
+      URL that asks for no payment, a price over the limit, an offer the kit cannot pay, or a
+      cancel before the guard decides writes none.
     </p>
 
     <h2>Verify a receipt ledger</h2>
@@ -118,12 +124,19 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
       <code>head</code> from an earlier check, or a receipt id and signature the tool returned,
       to catch that.
     </p>
+    <p>
+      The kit refuses to add to a receipt ledger with a line it cannot read, and refuses to make
+      a new key for a ledger that already holds records. Either way every payment is refused
+      with <code>rule: "receipts"</code>. To go on, move the ledger aside, keep it as evidence,
+      and let the kit start a new one.
+    </p>
 
     <h2>The fields, and Mastercard Verifiable Intent</h2>
     <p>
       Field names follow
       <a href="https://verifiableintent.dev/">Mastercard Verifiable Intent</a> where it defines
-      one, as of its draft v0.1 of 18 February 2026. Verifiable Intent records a user's intent
+      one, as of its
+      <a href="https://verifiableintent.dev/spec/credential-format/">draft v0.1 of 18 February 2026</a>. Verifiable Intent records a user's intent
       and an agent's action as linked SD-JWTs. It defines no outcome, receipt or payment rail.
     </p>
     <table>
@@ -135,7 +148,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>iat</code></td><td>When the record was written, in seconds since the epoch.</td><td><code>iat</code>, on every layer.</td></tr>
         <tr><td><code>agent</code></td><td>The paying wallet as a CAIP-10 account, such as <code>eip155:84532:0x…</code>.</td><td>None. The closest is the agent key in the intent layer's <code>cnf.jwk</code>.</td></tr>
         <tr><td><code>authority.policy_hash</code></td><td>The SHA-256 of the spend policy, its keys sorted.</td><td>None. The closest is the intent layer's <code>constraints</code>.</td></tr>
-        <tr><td><code>authority.rule</code></td><td>The rule that refused the payment, or <code>firstPayment</code> or <code>services</code> for an allowed one.</td><td>None. The closest are the constraint types, such as <code>mandate.payment.budget</code>.</td></tr>
+        <tr><td><code>authority.rule</code></td><td>The rule that refused the payment, or <code>firstPayment</code> or <code>services</code> for an allowed one. <code>unknown</code> when a custom guard does not say.</td><td>None. The closest are the constraint types, such as <code>mandate.payment.budget</code>.</td></tr>
         <tr><td><code>authority.mandate</code></td><td>Null until the kit accepts mandates.</td><td>The intent layer's mandate objects.</td></tr>
         <tr><td><code>payee.id</code></td><td>The payee address.</td><td><code>payee.id</code>.</td></tr>
         <tr><td><code>asset</code></td><td>The tGBP contract address.</td><td>None. <code>payment_amount.currency</code> names the currency only.</td></tr>
@@ -144,9 +157,10 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>payment_amount.currency</code></td><td>Always <code>GBP</code>.</td><td><code>payment_amount.currency</code>.</td></tr>
         <tr><td><code>url</code></td><td>The URL paid for, without credentials, query or fragment.</td><td>None. The closest are <code>payee.website</code> and <code>line_items</code>.</td></tr>
         <tr><td><code>reason</code></td><td>Why the agent said it was paying.</td><td>None. The closest is <code>prompt_summary</code>.</td></tr>
-        <tr><td><code>outcome</code></td><td><code>refused</code> or <code>authorized</code> on the receipt, and <code>settled</code> or <code>failed</code> on its outcome record.</td><td>None.</td></tr>
-        <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash.</td><td><code>transaction_id</code>.</td></tr>
-        <tr><td><code>error</code></td><td>On a failed outcome, the error code, or <code>CANCELLED</code>.</td><td>None.</td></tr>
+        <tr><td><code>outcome</code></td><td><code>refused</code> or <code>authorized</code> on the receipt, and <code>settled</code>, <code>failed</code> or <code>unconfirmed</code> on its outcome record.</td><td>None.</td></tr>
+        <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash, as the server reported it.</td><td><code>transaction_id</code>.</td></tr>
+        <tr><td><code>error</code></td><td>On a failed or unconfirmed outcome, the error code, or <code>CANCELLED</code>.</td><td>None.</td></tr>
+        <tr><td><code>deadline</code></td><td>On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch.</td><td>None. The closest is <code>exp</code>.</td></tr>
         <tr><td><code>receipt</code></td><td>On an outcome record, the id of the receipt it closes.</td><td>None.</td></tr>
         <tr><td><code>kid</code></td><td>The SHA-256 of the signing key's public key.</td><td>The <code>kid</code> header.</td></tr>
         <tr><td><code>prev_hash</code></td><td>The SHA-256 of the line before, or null on the first line.</td><td>None. <code>sd_hash</code> links each layer to the one before in the same way.</td></tr>

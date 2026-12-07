@@ -262,7 +262,8 @@ on its own: if a process dies holding `<ledger>.lock`, actions are refused until
 **Signed receipts.** `tgbp_x402_pay` also writes a signed receipt for every payment the policy
 decides, to `<ledger file>.receipts.jsonl`, and a second record with each allowed payment's outcome.
 Each line is signed with an Ed25519 key the server makes on the first payment, kept in
-`<policy file>.receipt-key.pem`, and carries the hash of the line before. `verifyLedger` finds an
+`<policy file>.receipt-key.pem` (keep it as private as the wallet key), and carries the hash of
+the line before. `verifyLedger` finds an
 edited, deleted or reordered line. A paid call returns `receipt.id` and `receipt.sig`. The fields,
 and how they map to Mastercard Verifiable Intent, are on the
 [receipts page](https://dev.tokenisedgbp.com/receipts).

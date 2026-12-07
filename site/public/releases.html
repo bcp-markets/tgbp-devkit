@@ -71,7 +71,7 @@
         A signed, hash-chained receipt for every x402 payment the spend policy decides, and
         <code>verifyLedger</code> to check a receipt ledger: see
         <a href="/receipts">signed payment receipts</a>. <code>SpendGuard.authorize</code> now
-        resolves with the ledger entry it recorded.
+        resolves with the ledger entry it recorded; a custom guard should return it too.
       </li>
     </ul>
 

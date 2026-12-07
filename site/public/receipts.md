@@ -6,12 +6,12 @@ The kit writes a signed receipt for every x402 payment its spend guard decides. 
 
 ## Where receipts go
 
-The `tgbp_x402_pay` tool writes receipts to `<ledger file>.receipts.jsonl`, beside the spend ledger. It signs them with an Ed25519 key that it makes on the first payment and keeps beside the spend policy, in `<policy file>.receipt-key.pem`. Anyone who can read that file can sign receipts, so keep it as private as the wallet key.
+The `tgbp_x402_pay` tool writes receipts to `<ledger file>.receipts.jsonl`, beside the spend ledger. It signs them with an Ed25519 key made on the first payment. The `tgbp-mcp` server keeps the key beside the spend policy, in `<policy file>.receipt-key.pem`; a server you build with `createTgbpMcpServer` keeps it beside the ledger unless you pass `receiptKeyPath`. Anyone who can read the key file can sign receipts, so keep it as private as the wallet key. A receipt ledger proves what the kit wrote to someone who trusts the machine that holds the key.
 
 The x402 client writes receipts when you pass it a ledger:
 
 ```
-import { createSpendGuard, ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
+import { ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
 import { createTgbpPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
 
 const receipts = new ReceiptLedger({
@@ -19,17 +19,18 @@ const receipts = new ReceiptLedger({
   keyPath: 'spend-policy.json.receipt-key.pem',
 })
 const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequest: 10, guard, receipts })
+// guard, publicClient and walletClient as in the README's x402 example
 const { receipt } = await pay('https://api.example.com/quote', undefined, { reason: 'a quote' })
-console.log(receipt) // { id, sig, outcomeSig }
+console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; undefined if nothing was paid
 ```
 
 ## Two records per payment
 
-The receipt is written when the guard decides, before anything is signed. A refused payment ends there, with `outcome: "refused"` and the rule that refused it. An allowed payment gets `outcome: "authorized"`, and a second record follows once the paid request returns. That outcome record names the receipt it closes in `receipt`, and says `settled` with the transaction hash, or `failed` with the error code. If the kit cannot write the receipt, it signs nothing.
+The receipt is written when the guard decides, before anything is signed. A refused payment ends there, with `outcome: "refused"` and the rule that refused it. An allowed payment gets `outcome: "authorized"`, and a second record follows once the paid request returns. That outcome record names the receipt it closes in `receipt`, and says `settled` with the transaction hash the server reported, `failed` with the error code, or `unconfirmed` when the payment was sent and the kit could not tell whether it settled. The kit checks that it can write a receipt before the guard decides, and signs nothing without one.
 
-A `failed` outcome means the kit saw no settlement. A payment that ended in `PAYMENT_UNCONFIRMED` may still settle before its deadline. The spend guard counts every allowed payment against its caps whatever the outcome, so the spend ledger may overstate the day's spend but never understate it.
+A `failed` or `unconfirmed` payment that was signed carries its `deadline`, and may still settle until then. The spend guard counts every allowed payment against its caps whatever the outcome, so the spend ledger may overstate the day's spend but never understate it.
 
-`tgbp_x402_pay` returns `receipt.id` and `receipt.sig` with a paid response. A refusal or a failure carries them in `details.receipt`. A cancel before the guard decides writes no receipt, and neither does a URL that asks for no payment.
+`tgbp_x402_pay` returns `receipt.id` and `receipt.sig` with a paid response. A refusal or a kit error carries them in `details.receipt`; a cancel or a time limit throws without them. Only the guard's decision writes a receipt: a URL that asks for no payment, a price over the limit, an offer the kit cannot pay, or a cancel before the guard decides writes none.
 
 ## Verify a receipt ledger
 
@@ -45,9 +46,11 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
 
 Lines removed from the end leave a shorter chain that still verifies. Keep the `head` from an earlier check, or a receipt id and signature the tool returned, to catch that.
 
+The kit refuses to add to a receipt ledger with a line it cannot read, and refuses to make a new key for a ledger that already holds records. Either way every payment is refused with `rule: "receipts"`. To go on, move the ledger aside, keep it as evidence, and let the kit start a new one.
+
 ## The fields, and Mastercard Verifiable Intent
 
-Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/) where it defines one, as of its draft v0.1 of 18 February 2026. Verifiable Intent records a user's intent and an agent's action as linked SD-JWTs. It defines no outcome, receipt or payment rail.
+Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/) where it defines one, as of its [draft v0.1 of 18 February 2026](https://verifiableintent.dev/spec/credential-format/). Verifiable Intent records a user's intent and an agent's action as linked SD-JWTs. It defines no outcome, receipt or payment rail.
 
 | Receipt field | What it holds | Verifiable Intent counterpart |
 | --- | --- | --- |
@@ -55,7 +58,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `iat` | When the record was written, in seconds since the epoch. | `iat`, on every layer. |
 | `agent` | The paying wallet as a CAIP-10 account, such as `eip155:84532:0x…`. | None. The closest is the agent key in the intent layer's `cnf.jwk`. |
 | `authority.policy_hash` | The SHA-256 of the spend policy, its keys sorted. | None. The closest is the intent layer's `constraints`. |
-| `authority.rule` | The rule that refused the payment, or `firstPayment` or `services` for an allowed one. | None. The closest are the constraint types, such as `mandate.payment.budget`. |
+| `authority.rule` | The rule that refused the payment, or `firstPayment` or `services` for an allowed one. `unknown` when a custom guard does not say. | None. The closest are the constraint types, such as `mandate.payment.budget`. |
 | `authority.mandate` | Null until the kit accepts mandates. | The intent layer's mandate objects. |
 | `payee.id` | The payee address. | `payee.id`. |
 | `asset` | The tGBP contract address. | None. `payment_amount.currency` names the currency only. |
@@ -64,9 +67,10 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `payment_amount.currency` | Always `GBP`. | `payment_amount.currency`. |
 | `url` | The URL paid for, without credentials, query or fragment. | None. The closest are `payee.website` and `line_items`. |
 | `reason` | Why the agent said it was paying. | None. The closest is `prompt_summary`. |
-| `outcome` | `refused` or `authorized` on the receipt, and `settled` or `failed` on its outcome record. | None. |
-| `transaction_id` | On a settled outcome, the transaction hash. | `transaction_id`. |
-| `error` | On a failed outcome, the error code, or `CANCELLED`. | None. |
+| `outcome` | `refused` or `authorized` on the receipt, and `settled`, `failed` or `unconfirmed` on its outcome record. | None. |
+| `transaction_id` | On a settled outcome, the transaction hash, as the server reported it. | `transaction_id`. |
+| `error` | On a failed or unconfirmed outcome, the error code, or `CANCELLED`. | None. |
+| `deadline` | On a failed or unconfirmed outcome of a signed payment, when the signature stops being valid, in seconds since the epoch. | None. The closest is `exp`. |
 | `receipt` | On an outcome record, the id of the receipt it closes. | None. |
 | `kid` | The SHA-256 of the signing key's public key. | The `kid` header. |
 | `prev_hash` | The SHA-256 of the line before, or null on the first line. | None. `sd_hash` links each layer to the one before in the same way. |

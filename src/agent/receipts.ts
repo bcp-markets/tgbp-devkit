@@ -26,13 +26,16 @@ import {
 import { link, open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-import { appendSynced, LOCK_WAIT_MS, withFileLock } from './ledger.js'
+import { appendSynced, LOCK_WAIT_MS, syncDirectory, withFileLock } from './ledger.js'
 import type { SpendPolicy } from './policy.js'
 
 export const RECEIPT_VERSION = 1
 
-/** How a payment ended: `refused` by the spend guard, or `settled` or `failed` once sent. */
-export type ReceiptOutcome = 'settled' | 'refused' | 'failed'
+/**
+ * How a payment ended: `refused` by the spend guard; once allowed, `settled`, `failed`, or
+ * `unconfirmed` when it was sent and the kit could not tell whether it settled.
+ */
+export type ReceiptOutcome = 'settled' | 'refused' | 'failed' | 'unconfirmed'
 
 export interface ReceiptAuthority {
   /** The SHA-256 of the spend policy the guard applied, from `spendPolicyHash`. */
@@ -88,11 +91,17 @@ export interface OutcomeRecord {
   /** The receipt this outcome closes. */
   receipt: string
   iat: number
-  outcome: 'settled' | 'failed'
-  /** Settled only: the transaction hash the settlement reported. */
+  /**
+   * `settled`; `failed` when the kit saw no settlement; `unconfirmed` when the payment was sent
+   * and its outcome is unknown. A failed or unconfirmed payment may still settle until `deadline`.
+   */
+  outcome: 'settled' | 'failed' | 'unconfirmed'
+  /** Settled only: the transaction hash, as the server reported it. */
   transaction_id?: string
-  /** Failed only: the error code, or `CANCELLED` when the caller gave up before sending. */
+  /** Failed or unconfirmed: the error code, or `CANCELLED` when the caller gave up before sending. */
   error?: string
+  /** Failed or unconfirmed, once signed: when the signed payment stops being valid, in seconds since the epoch. */
+  deadline?: number
   kid: string
   prev_hash: string | null
   sig: string
@@ -155,9 +164,21 @@ export class ReceiptLedger {
     this.now = options.now ?? (() => new Date())
   }
 
-  /** The public key that verifies this ledger, making the key pair if there is none yet. */
+  /**
+   * The public key that verifies this ledger. With no key file, it makes the key pair if the
+   * ledger is empty, and throws if the ledger already holds records.
+   */
   async publicKey(): Promise<KeyObject> {
     return createPublicKey(await this.privateKey())
+  }
+
+  /**
+   * Throws if a record could not be written now: the key cannot be loaded or made, or the ledger
+   * cannot be read or holds a line that does not parse. Call it before committing to a payment.
+   */
+  async ready(): Promise<void> {
+    await this.privateKey()
+    await this.records()
   }
 
   /** Writes a receipt and resolves with the signed record once it is synced to disk. */
@@ -214,7 +235,8 @@ export class ReceiptLedger {
 
   private privateKey(): Promise<KeyObject> {
     if (!this.key) {
-      this.key = loadOrCreateKey(this.keyPath)
+      // A key made for a ledger that already has records would leave those records unverifiable.
+      this.key = loadOrCreateKey(this.keyPath, async () => (await this.records()).length === 0)
       // A failed load is not cached, so the next write can try again.
       this.key.catch(() => {
         this.key = undefined
@@ -278,6 +300,11 @@ export async function verifyLedger(
     } catch (error) {
       return fail((error as Error).message)
     }
+    // Exactly the bytes the kit wrote, so no edit to the last line goes unnoticed either.
+    if (lineText !== JSON.stringify(record)) return fail('it is not in the form the kit writes')
+    if (Buffer.from(record.sig, 'base64url').toString('base64url') !== record.sig) {
+      return fail('its signature is not canonical base64url')
+    }
     if (record.kid !== kid) return fail('it is signed by another key')
     if (record.prev_hash !== prev) {
       return fail(
@@ -320,11 +347,19 @@ export function receiptKeyId(key: KeyObject): string {
   )
 }
 
-async function loadOrCreateKey(keyPath: string): Promise<KeyObject> {
+async function loadOrCreateKey(
+  keyPath: string,
+  canCreate: () => Promise<boolean>,
+): Promise<KeyObject> {
   try {
     return await readKey(keyPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (!(await canCreate())) {
+    throw new Error(
+      `The receipt key ${keyPath} is missing, and the receipt ledger already holds records it signed. Restore the key, or move the ledger aside to start a new one.`,
+    )
   }
   const { privateKey } = generateKeyPairSync('ed25519')
   const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
@@ -333,17 +368,18 @@ async function loadOrCreateKey(keyPath: string): Promise<KeyObject> {
   const temporary = `${keyPath}.${randomUUID()}.tmp`
   const handle = await open(temporary, 'wx', 0o600)
   try {
-    await handle.write(pem)
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  try {
+    try {
+      await handle.write(pem)
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
     await link(temporary, keyPath)
     await syncDirectory(dirname(keyPath))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   } finally {
+    // The temporary file holds the key too; it never outlives this call.
     await unlink(temporary).catch(() => {})
   }
   return readKey(keyPath)
@@ -355,15 +391,6 @@ async function readKey(keyPath: string): Promise<KeyObject> {
     throw new Error(`${keyPath} is not an Ed25519 private key`)
   }
   return key
-}
-
-async function syncDirectory(path: string): Promise<void> {
-  const handle = await open(path, 'r')
-  try {
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
 }
 
 async function readLedger(path: string): Promise<string> {
@@ -402,7 +429,10 @@ function parseRecord(line: string): ReceiptLedgerRecord {
     typeof record.kid !== 'string' ||
     typeof record.sig !== 'string' ||
     (record.prev_hash !== null && typeof record.prev_hash !== 'string') ||
-    (record.type === 'outcome' && typeof (record as OutcomeRecord).receipt !== 'string')
+    (record.type === 'receipt' && !['authorized', 'refused'].includes(String(record.outcome))) ||
+    (record.type === 'outcome' &&
+      (typeof (record as OutcomeRecord).receipt !== 'string' ||
+        !['settled', 'failed', 'unconfirmed'].includes(String(record.outcome))))
   ) {
     throw new Error('is not a receipt record')
   }

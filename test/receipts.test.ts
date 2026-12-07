@@ -142,6 +142,29 @@ describe('ReceiptLedger', () => {
     })
   })
 
+  it('fails verification for a last line written in another form', async () => {
+    const lines = await fourLines()
+    lines[4] = JSON.stringify(JSON.parse(lines[4] ?? '{}'), null, 1).replaceAll('\n', '')
+    await writeFile(ledger.path, `${lines.join('\n')}\n`)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: false,
+      line: 5,
+      problem: 'it is not in the form the kit writes',
+    })
+  })
+
+  it('fails verification for a signature spelt in standard base64', async () => {
+    const lines = await fourLines()
+    const last = JSON.parse(lines[4] ?? '{}') as { sig: string }
+    last.sig = Buffer.from(last.sig, 'base64url').toString('base64')
+    lines[4] = JSON.stringify(last)
+    await writeFile(ledger.path, `${lines.join('\n')}\n`)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: false,
+      line: 5,
+    })
+  })
+
   it('fails verification against another key', async () => {
     await fourLines()
     const { publicKey } = generateKeyPairSync('ed25519')
@@ -182,10 +205,33 @@ describe('ReceiptLedger', () => {
     )
   })
 
+  it('refuses to make a new key for a ledger that already holds records', async () => {
+    await ledger.recordReceipt(FIELDS)
+    await rm(ledger.keyPath)
+    const fresh = new ReceiptLedger({ path: ledger.path, keyPath: ledger.keyPath })
+    await expect(fresh.recordReceipt(FIELDS)).rejects.toThrow('is missing')
+    await expect(fresh.ready()).rejects.toThrow('is missing')
+  })
+
+  it('records an unconfirmed outcome with its deadline', async () => {
+    const receipt = await ledger.recordReceipt(FIELDS)
+    await ledger.recordOutcome({
+      receipt: receipt.id,
+      outcome: 'unconfirmed',
+      error: 'PAYMENT_UNCONFIRMED',
+      deadline: 1_800_000_000,
+    })
+    expect(await ledger.receipts()).toMatchObject([
+      { outcome: 'unconfirmed', error: 'PAYMENT_UNCONFIRMED' },
+    ])
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({ ok: true })
+  })
+
   it('refuses to extend a ledger with a corrupt line', async () => {
     await ledger.recordReceipt(FIELDS)
     await writeFile(ledger.path, `${await readFile(ledger.path, 'utf8')}{"v":1,"ty`)
     await expect(ledger.recordReceipt(FIELDS)).rejects.toThrow(':2 is not valid JSON')
+    await expect(ledger.ready()).rejects.toThrow(':2 is not valid JSON')
   })
 })
 

@@ -143,7 +143,8 @@ export async function appendSynced(path: string, line: string): Promise<void> {
   if (created) await syncDirectory(dirname(path))
 }
 
-async function syncDirectory(path: string): Promise<void> {
+/** Syncs a directory, so a file just created in it survives a crash. */
+export async function syncDirectory(path: string): Promise<void> {
   const handle = await open(path, 'r')
   try {
     await handle.sync()

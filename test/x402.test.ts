@@ -3,7 +3,7 @@
  * on a local anvil chain with MockTgbp, so pause, ban and balance checks read
  * real contract state.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
@@ -701,6 +701,39 @@ describe('createTgbpPaymentFetch', () => {
         details: { receipt: { id: receipt?.id, sig: receipt?.sig, outcomeSig: outcome?.sig } },
       })
       expect((await guard.budget()).spent).toBe('0.05')
+    })
+
+    it('records a payment sent without a settlement as unconfirmed, with its deadline', async () => {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard,
+        receipts,
+      })
+      const error = await fetchPaid(`${server.url}/broken`, undefined, REASON).catch(
+        (e: unknown) => e,
+      )
+      expect(error).toMatchObject({ code: 'PAYMENT_UNCONFIRMED' })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({
+        url: `${server.url}/broken`,
+        outcome: 'unconfirmed',
+        error: 'PAYMENT_UNCONFIRMED',
+      })
+      const [, outcome] = await receipts.records()
+      expect(outcome).toMatchObject({
+        deadline: (error as { details: { deadline: number } }).details.deadline,
+      })
+    })
+
+    it('refuses before the guard, reserving nothing, when the receipt ledger is corrupt', async () => {
+      await writeFile(receipts.path, '{"v":1,"ty\n')
+      const error = await payWithReceipts()(`${server.url}/quote`).catch((e: unknown) => e)
+      expect(error).toMatchObject({ code: 'SPEND_POLICY_DENIED', details: { rule: 'receipts' } })
+      expect(fake.calls.verify).toHaveLength(0)
+      expect((await guard.budget()).spent).toBe('0')
     })
 
     it('signs nothing when the receipt cannot be written, and keeps the reserved spend', async () => {
