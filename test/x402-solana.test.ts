@@ -5,6 +5,7 @@
  * facilitator are faked. One test hands the client's payment to x402's own
  * Solana facilitator, so the shape it builds is the shape a facilitator takes.
  */
+
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,8 +32,8 @@ import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
 import { ExactSvmScheme as ExactSvmFacilitator } from '@x402/svm/exact/facilitator'
 import express from 'express'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
 import { createSpendGuard, type SpendGuard, type SpendPolicy } from '../src/agent/index.js'
+import { ReceiptLedger } from '../src/agent/receipts.js'
 import {
   createTgbpSolanaPaymentFetch,
   quoteTgbpPayment,
@@ -317,6 +318,32 @@ describe('createTgbpSolanaPaymentFetch', () => {
     })
     return (input: string, init?: RequestInit) => fetchPaid(input, init, REASON)
   }
+
+  it('writes a signed receipt and its settled outcome for a Solana payment', async () => {
+    const receipts = new ReceiptLedger({
+      path: join(dir, 'receipts.jsonl'),
+      keyPath: join(dir, 'receipt-key.pem'),
+    })
+    const fetchPaid = createTgbpSolanaPaymentFetch({
+      rpc,
+      signer: payer,
+      maxPencePerRequest: 10,
+      guard,
+      receipts,
+    })
+    const { receipt, settlement } = await fetchPaid(`${server.url}/quote`, undefined, REASON)
+    expect(receipt).toMatchObject({ id: expect.any(String), outcomeSig: expect.any(String) })
+    const [record] = await receipts.receipts()
+    expect(record).toMatchObject({
+      id: receipt?.id,
+      agent: `${NETWORK}:${payer.address}`,
+      network: NETWORK,
+      asset: token.address,
+      payee: { id: payTo },
+      payment_amount: { amount: '5', currency: 'GBP' },
+    })
+    expect(settlement?.transaction).toBeTruthy()
+  })
 
   /** Valid terms for the devnet mint, for a test to spoil one field of. */
   const terms = (accept: Record<string, unknown> = {}) => ({
