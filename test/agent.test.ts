@@ -174,8 +174,24 @@ describe('parseSpendPolicy', () => {
       { ...POLICY, x402: { ...POLICY.x402, paymentsPerMinute: 0 } },
       '"x402.paymentsPerMinute" must be',
     ],
+    [
+      'a swapToUsdc that is not true or false',
+      { ...POLICY, x402: { ...POLICY.x402, swapToUsdc: 'yes' } },
+      '"x402.swapToUsdc" must be true or false',
+    ],
+    [
+      'swapToUsdc without the swap action',
+      { ...POLICY, actions: ['x402'], x402: { ...POLICY.x402, swapToUsdc: true } },
+      '"x402.swapToUsdc" needs the "swap" action',
+    ],
   ])('rejects %s', (_, input, message) => {
     expect(() => parseSpendPolicy(input)).toThrow(message)
+  })
+
+  it('accepts swapToUsdc with the swap action, and leaves it out when absent', () => {
+    const swapping = { ...POLICY, x402: { ...POLICY.x402, swapToUsdc: true } } as SpendPolicy
+    expect(parseSpendPolicy(swapping)).toEqual(swapping)
+    expect(parseSpendPolicy(POLICY).x402).not.toHaveProperty('swapToUsdc')
   })
 
   it('loads a policy file', async () => {
@@ -510,6 +526,276 @@ describe('x402 services', () => {
       `{"at":"${at}","day":"2026-10-21","amount":"0.01","action":"x403"}\n`,
     )
     expect(await refusal(guard({ approver: yes }).authorize(x402('0.01')))).toBe('ledger')
+  })
+})
+
+describe('USDC payments and swap records', () => {
+  const HASH = `0x${'ab'.repeat(32)}`
+  const usdcPayment = (amount: string): SpendRequest => ({
+    ...(x402(amount) as Extract<SpendRequest, { action: 'x402' }>),
+    asset: 'USDC',
+    usdc: '50',
+    rate: '0.8',
+  })
+  const swapLeg = (amount: string): SpendRequest => ({
+    action: 'swap',
+    chain: 'sepolia',
+    destination: ALICE,
+    amount,
+    swapIntentId: 'intent_1',
+    usdc: '50',
+    rate: '0.8',
+  })
+  const lines = async () =>
+    (await readFile(ledgerPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+
+  it('still reads a ledger written before the swap fields existed', async () => {
+    await writeFile(
+      ledgerPath,
+      `${JSON.stringify({
+        at: NOW.toISOString(),
+        day: '2026-10-21',
+        action: 'x402',
+        chain: 'sepolia',
+        destination: ALICE,
+        amount: '5',
+        url: 'https://api.example.com/weather',
+        pence: '500',
+        reason: 'a weather report',
+        service: 'api.example.com',
+        category: 'data',
+      })}\n`,
+    )
+    const g = guard()
+    await expect(g.budget()).resolves.toMatchObject({ spent: '5' })
+    // The old line still marks the service as paid before, so no owner is asked.
+    await expect(g.authorize(x402('1'))).resolves.toMatchObject({ amount: '1' })
+  })
+
+  /** A record that a swap leg's USDC arrived, or that it ended unconverted. */
+  const swapRecord = (record: 'swap-converted' | 'swap-ended', swapIntentId = 'intent_1') =>
+    ({
+      record,
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '45',
+      swapIntentId,
+      usdc: '50',
+      status: record === 'swap-converted' ? 'converted' : 'expired',
+    }) as const
+
+  it('counts a USDC payment at its pound value, and leaves the swap that buys its USDC out of the daily sum once its USDC arrived', async () => {
+    const g = guard({ approver: yes })
+    await expect(g.authorize(usdcPayment('40'))).resolves.toMatchObject({
+      asset: 'USDC',
+      usdc: '50',
+      rate: '0.8',
+    })
+    await g.authorize(swapLeg('45'))
+    // Open, the swap counts: its USDC has not been seen to arrive.
+    await expect(g.budget()).resolves.toMatchObject({ spent: '85' })
+    // Another swap's record, or its own end unconverted, leaves it counted.
+    await g.record?.(swapRecord('swap-converted', 'intent_2'))
+    await g.record?.(swapRecord('swap-ended'))
+    await expect(g.budget()).resolves.toMatchObject({ spent: '85' })
+    await g.record?.(swapRecord('swap-converted'))
+    await expect(g.budget()).resolves.toMatchObject({ spent: '40' })
+    expect((await lines()).slice(0, 2)).toMatchObject([
+      { action: 'x402', asset: 'USDC', amount: '40', usdc: '50', rate: '0.8' },
+      { action: 'swap', amount: '45', swapIntentId: 'intent_1', usdc: '50', rate: '0.8' },
+    ])
+    // A swap with no USDC fields is an ordinary swap, and counts.
+    await g.authorize({ action: 'swap', chain: 'sepolia', destination: ALICE, amount: '5' })
+    await expect(g.budget()).resolves.toMatchObject({ spent: '45' })
+  })
+
+  it('counts a USDC payment with no swap behind it, so USDC from anywhere meets the daily cap', async () => {
+    const g = guard({ approver: yes })
+    await g.authorize(transfer('100'))
+    await g.authorize(usdcPayment('40'))
+    await expect(g.budget()).resolves.toMatchObject({ spent: '140' })
+    expect(await refusal(g.authorize(usdcPayment('11')))).toBe('dailyCap')
+  })
+
+  it('still checks a USDC payment against the caps and the category budget', async () => {
+    const g = guard({ approver: yes })
+    await g.authorize(transfer('100'))
+    await g.authorize(transfer('40'))
+    expect(await refusal(g.authorize(usdcPayment('20')))).toBe('dailyCap')
+    expect(await refusal(guard({ approver: yes }).authorize(usdcPayment('100.01')))).toBe(
+      'perTransferCap',
+    )
+  })
+
+  it('checks a swap that buys USDC against the caps at its tGBP cost, and counts it until its USDC arrives', async () => {
+    const g = guard({ approver: yes })
+    expect(await refusal(g.authorize(swapLeg('100.01')))).toBe('perTransferCap')
+    await g.authorize(transfer('100'))
+    await g.authorize(usdcPayment('40'))
+    // 140 spent, so a 20 swap would take the day to 160, over the cap of 150.
+    expect(await refusal(g.authorize(swapLeg('20')))).toBe('dailyCap')
+    await expect(g.authorize(swapLeg('10'))).resolves.toMatchObject({ action: 'swap' })
+    await expect(g.budget()).resolves.toMatchObject({ spent: '150' })
+    await g.record?.(swapRecord('swap-converted'))
+    await expect(g.budget()).resolves.toMatchObject({ spent: '140' })
+  })
+
+  it('refuses a swap that buys USDC without its swap intent, and a ledger line that carries one', async () => {
+    const leg: SpendRequest = {
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '1',
+      usdc: '50',
+      rate: '0.8',
+    }
+    await expect(guard({ approver: yes }).authorize(leg)).rejects.toThrow('malformed swapIntentId')
+    await expect(readFile(ledgerPath)).rejects.toThrow()
+    await writeFile(
+      ledgerPath,
+      `{"at":"${NOW.toISOString()}","day":"2026-10-21","action":"swap","chain":"sepolia","destination":"${ALICE}","amount":"1","usdc":"1"}\n`,
+    )
+    expect(await refusal(guard().authorize(transfer('1')))).toBe('ledger')
+  })
+
+  it('takes a swap-closed record only with its swap intent and a reason', async () => {
+    const closed = {
+      record: 'swap-closed',
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '1',
+      swapIntentId: 'intent_1',
+      usdc: '1',
+    } as const
+    await expect(guard().record?.({ ...closed, reason: ' ' })).rejects.toThrow('malformed reason')
+    await expect(
+      guard().record?.({ ...closed, swapIntentId: undefined, reason: 'checked' }),
+    ).rejects.toThrow('malformed swapIntentId')
+    await expect(
+      guard().record?.({ ...closed, reason: 'checked', usdcBefore: '0.0000001' }),
+    ).rejects.toThrow('malformed usdcBefore')
+    await expect(guard().record?.({ ...closed, reason: 'checked' })).resolves.toMatchObject({
+      record: 'swap-closed',
+      reason: 'checked',
+    })
+  })
+
+  it('refuses a USDC asset on any action but x402, and a ledger line that carries one', async () => {
+    await expect(
+      guard().authorize({ ...transfer('1'), asset: 'USDC' } as SpendRequest),
+    ).rejects.toThrow('malformed asset')
+    await expect(
+      guard().authorize({ ...swapLeg('1'), asset: 'USDC' } as SpendRequest),
+    ).rejects.toThrow('malformed asset')
+    await expect(readFile(ledgerPath)).rejects.toThrow()
+    await writeFile(
+      ledgerPath,
+      `{"at":"${NOW.toISOString()}","day":"2026-10-21","action":"transfer","chain":"sepolia","destination":"${ALICE}","amount":"100","asset":"USDC"}\n`,
+    )
+    expect(await refusal(guard().authorize(transfer('1')))).toBe('ledger')
+  })
+
+  it('appends records that count towards no cap, budget, rate or first payment', async () => {
+    const g = guard()
+    for (let i = 0; i < 4; i += 1) {
+      await g.record?.({
+        record: 'settled',
+        action: 'x402',
+        chain: 'sepolia',
+        destination: ALICE,
+        amount: '100',
+        url: 'https://api.example.com/weather',
+        asset: 'USDC',
+        usdc: '125',
+        rate: '0.8',
+        transaction: HASH,
+      })
+    }
+    await g.record?.({
+      record: 'swap-not-ready',
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '100',
+      swapIntentId: 'intent_1',
+      transaction: HASH,
+      status: 'active',
+    })
+    await expect(g.budget()).resolves.toMatchObject({ spent: '0' })
+    await expect(g.entries?.()).resolves.toHaveLength(5)
+    // No settled record stands for the owner's approval of the service's first payment.
+    expect(await refusal(g.authorize(x402('1')))).toBe('firstPayment')
+    // Nor do records use up the payments a minute.
+    const approved = guard({ approver: yes })
+    for (let i = 0; i < 3; i += 1) await approved.authorize(x402('1'))
+  })
+
+  it('dates a record by the guard clock, whatever time the caller passes', async () => {
+    const written = await guard().record?.({
+      record: 'swap-ended',
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '1',
+      swapIntentId: 'intent_1',
+      status: 'expired',
+      at: '2000-01-01T00:00:00.000Z',
+      day: '2000-01-01',
+    } as never)
+    expect(written).toMatchObject({ at: NOW.toISOString(), day: '2026-10-21' })
+    expect(await lines()).toMatchObject([{ at: NOW.toISOString(), day: '2026-10-21' }])
+  })
+
+  it('refuses a malformed swap field, and a ledger line that carries one', async () => {
+    await expect(
+      guard({ approver: yes }).authorize({
+        ...usdcPayment('1'),
+        usdc: '1.0000001',
+      } as SpendRequest),
+    ).rejects.toThrow('malformed usdc')
+    await expect(
+      guard().record?.({
+        record: 'swap-not-ready',
+        action: 'swap',
+        chain: 'sepolia',
+        destination: ALICE,
+        amount: '1',
+        swapIntentId: 'no',
+      }),
+    ).rejects.toThrow('malformed swapIntentId')
+    // A field the ledger checks on reading is checked before writing, too.
+    await expect(
+      guard().record?.({
+        record: 'settled',
+        action: 'x402',
+        chain: 'sepolia',
+        destination: ALICE,
+        amount: '1',
+        service: 5,
+      } as never),
+    ).rejects.toThrow('the settled record is not a ledger entry')
+    await expect(
+      guard().record?.({
+        record: 'settled',
+        action: 'transfer',
+        chain: 'sepolia',
+        destination: ALICE,
+        amount: '1',
+        asset: 'USDC',
+      }),
+    ).rejects.toThrow('malformed asset')
+    await expect(readFile(ledgerPath)).rejects.toThrow()
+
+    await writeFile(
+      ledgerPath,
+      `{"at":"${NOW.toISOString()}","day":"2026-10-21","action":"x402","amount":"1","record":"paid"}\n`,
+    )
+    expect(await refusal(guard().authorize(transfer('1')))).toBe('ledger')
   })
 })
 

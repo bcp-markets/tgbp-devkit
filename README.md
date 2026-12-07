@@ -228,8 +228,8 @@ does not allow. The [x402 client](#x402-payments) runs behind the same policy.
 ```
 
 Every field is required, and an unknown field is an error, so a misspelt cap never leaves an
-agent uncapped. `x402` is required only when `actions` allows `x402`. Amounts are pounds; tGBP is worth £1 on every chain. A USDC swap amount counts as
-the same number of pounds.
+agent uncapped. `x402` is required only when `actions` allows `x402`. Amounts are pounds; tGBP is
+worth £1 on every chain. A USDC swap amount counts as the same number of pounds.
 
 | Field | What it refuses (`details.rule`) |
 |---|---|
@@ -243,6 +243,7 @@ the same number of pounds.
 | `x402.services` | An x402 payment to a URL no service matches. A host name (`api.example.com`) matches every https URL on that host's default port, and no other host, port or subdomain. An endpoint URL matches that scheme, host and port, at that path or below it. Where several match, an endpoint beats a host and the longest path wins. |
 | `x402.categoryBudgets` | An x402 payment that would take its service's category over its budget in any rolling 24 hours. Every service's category needs a budget. |
 | `x402.paymentsPerMinute` | An x402 payment after this many in any rolling minute, whatever the service. |
+| `x402.swapToUsdc` | Optional, off when absent. `true` lets the x402 client [pay a seller priced in USDC](#paying-usdc-priced-sellers) by swapping tGBP. A policy that sets it without `swap` in `actions` does not load. |
 | (`firstPayment`) | The first x402 payment to a service, unless a human approves it. |
 
 A refused action returns `SPEND_POLICY_DENIED` with the rule, before anything is signed or sent.
@@ -559,6 +560,91 @@ seller 5p for an API call from a wallet that holds no ETH.
 wallet, then books two deposits under its spend rules, one over x402 and one with a single-use
 card bought in tGBP for a merchant that takes only cards.
 
+### Paying USDC-priced sellers
+
+A seller that offers no tGBP payment but prices in USDC can still be paid: the client swaps the
+payer's tGBP to USDC through the [swap API](#mint-redeem-and-swap-api) at payment time, then pays
+the seller in USDC. It is off by default. To turn it on:
+
+- set `"swapToUsdc": true` under `x402` in the spend policy
+- allow the `swap` action and the `base` chain, and list the payer's own address in
+  `destinations`, because the swap pays the USDC to the payer
+- pass tGBP on Base mainnet as `token`, and a swap client as `usdcSwap`
+
+```ts
+import { getEvmToken } from '@bcptechnologies/tgbp-kit'
+import { createTgbpSwapClient } from '@bcptechnologies/tgbp-kit/api'
+
+const pay = createTgbpPaymentFetch({
+  publicClient, // both clients on Base mainnet
+  walletClient,
+  maxPencePerRequest: 10,
+  token: getEvmToken('base'),
+  guard,
+  usdcSwap: { swap: createTgbpSwapClient({ apiKey: process.env.TGBP_API_KEY }) },
+})
+```
+
+It works on Base mainnet only: the kit supports no other chain for this. The seller's offer must
+be USDC on Base through EIP-3009, the x402 exact scheme's default for USDC. A tGBP offer always
+wins when the seller makes both, and a seller whose tGBP offer the client refuses is not paid in
+USDC instead. A refused USDC offer sets `error.details.usdcRefusedBecause` on
+`PAYMENT_NOT_OFFERED`. A payment made under an AP2 `mandate` never pays a USDC price: mandates are
+denominated in GBP, so the client refuses it before any quote or swap.
+
+For each payment the client takes a swap quote first, and the spend guard checks the price's pound
+value at that rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
+rules. A price over any of them is refused before any swap. **Each USDC payment counts against
+the daily cap at its pound value, on the day it is paid**, so USDC from anywhere, swapped by the
+kit or not, meets the daily cap.
+
+The client then spends the USDC the payer already holds, and swaps tGBP only for the shortfall,
+at least the swap service's minimum. The tGBP it deposits, with the firm quote's buffer and any
+minimum, must fit `maxPencePerRequest`, or the client refuses it before it registers a swap. The
+guard checks that swap as a `swap` action against the caps at its tGBP cost, on top of what the
+day has already spent. **The daily cap counts the swap's tGBP until its USDC has arrived.** From
+then the tGBP is USDC the agent still holds, and the payment that spends the USDC counts. A swap
+that ended without converting, or that an operator closed, stays counted. The payer sends
+the tGBP to the swap deposit address, so it needs a little ETH on Base for gas. The spend ledger
+records both legs: the tGBP spent, the deposit, the USDC paid, the rate, the swap intent and the
+seller's settlement transaction.
+
+A swap the swap API reports `converted` has not yet delivered: the USDC reaches the payer later.
+So the client reads the payer's USDC balance until it shows the swap's USDC: the balance before
+the deposit, plus the USDC the swap buys, less the USDC payments settled since. Only then does it
+record the swap converted and pay.
+
+The swap must convert, and its USDC arrive, within the seller's payment window, its
+`maxTimeoutSeconds` counted from the 402. If they have not, the client pays nothing and throws
+`SWAP_NOT_READY`, with `error.details.swapIntentId`, `error.details.depositTransaction` and the
+status it read. The USDC that swap delivers stays in the wallet, and the ledger records the swap
+as not ready. The client keeps one swap open at a time: the next USDC payment reads that swap
+first. While it is still converting, or its USDC has not arrived, the payment waits on it rather
+than start a second. Once its USDC arrives, the payment spends it.
+
+If the swap ended without converting after its deposit was sent, the payment throws `SWAP_FAILED`
+with the status it ended in, and the swap stays open: the deposit may already have arrived, and
+awaits the swap service's refund. No USDC payment starts a swap until an operator checks the
+intent and the refund, then closes the swap:
+
+```ts
+import { closeSwap } from '@bcptechnologies/tgbp-kit/x402/client'
+
+await closeSwap({ guard, swapIntentId, reason: 'deposit refunded' })
+```
+
+`closeSwap` appends a `swap-closed` record, and the payment after it swaps afresh. It also closes a
+swap whose USDC never arrives, or whose status the swap API cannot read for good. A swap that
+ended before any deposit was sent closes by itself.
+
+`pnpm x402:usdc-swap --url <endpoint> --pay-to <seller address>` runs one live payment on Base with
+every cap at £1, and writes [`examples/x402-usdc-swap/run-log.md`](examples/x402-usdc-swap/run-log.md),
+on failure too. Its spend ledger, `examples/x402-usdc-swap/ledger.jsonl` unless `--ledger` names
+another, persists between runs: keep it, because a swap one run leaves open is settled by the
+next.
+
+Swap time in a live run: not yet measured.
+
 ### MPP payments
 
 The example seller also answers the [Machine Payments Protocol](https://mpp.dev) (MPP). Its
@@ -683,6 +769,8 @@ Failures the kit can explain throw a `TgbpKitError` with a `code`:
 | `PAYMENT_REFUSED` | The x402 server rejected a signed payment; `details.reason` says why. |
 | `PAYMENT_UNCONFIRMED` | The client signed an x402 payment, but no matching settlement came back. |
 | `PAYMENT_ALREADY_SETTLED` | The x402 seller reports the payment already settled, but this call got no response for it. |
+| `SWAP_NOT_READY` | The swap of tGBP to USDC for a USDC-priced seller had not converted when the seller's payment window closed, or ended without converting, so nothing was paid. `details` has `swapIntentId`, `depositTransaction` and `status`. |
+| `SWAP_FAILED` | The swap API's quote, deposit session or swap intent for a USDC-priced seller was unusable. No tGBP was deposited and nothing was paid. |
 | `FAUCET_REFUSED` | The test tGBP faucet sent nothing. `details.reason` says why. |
 
 After a 5xx or `API_UNREACHABLE`, a create may have taken effect. Retry it only with

@@ -8,8 +8,10 @@
 import { open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
+import { parseAmount } from '../amount.js'
+import { assertSwapIntentId } from '../api/swap.js'
 import type { MandateRef } from './mandates.js'
-import { SPEND_ACTIONS, type SpendAction, toPolicyUnits } from './policy.js'
+import { POLICY_DECIMALS, SPEND_ACTIONS, type SpendAction, toPolicyUnits } from './policy.js'
 
 export interface LedgerEntry {
   /** ISO time the action was recorded. */
@@ -25,7 +27,7 @@ export interface LedgerEntry {
   url?: string
   /** x402 payments only: the price in pence, as a decimal string. */
   pence?: string
-  /** x402 payments only: why the agent paid. */
+  /** x402 payments: why the agent paid. A `swap-closed` record: why the operator closed the swap. */
   reason?: string
   /** x402 payments only: the policy's `x402.services` match the URL paid. */
   service?: string
@@ -37,7 +39,54 @@ export interface LedgerEntry {
   mandate?: MandateRef
   /** x402 payments under AP2 mandates only: every hop of every mandate it came with. */
   mandates?: MandateRef[]
+  /**
+   * x402 payments in USDC only. `amount` is the price's pound value at `rate`, and the daily cap
+   * counts it on the day it is paid, like any x402 payment.
+   */
+  asset?: 'USDC'
+  /**
+   * USDC payments and the swaps that buy their USDC: the USDC amount, as a decimal string. A swap
+   * that carries it and its `swapIntentId` is checked against the caps, and counts in the day's
+   * spend until a `swap-converted` record shows its USDC arrived: from then its tGBP is USDC the
+   * agent still holds, and the payment that spends the USDC counts.
+   */
+  usdc?: string
+  /** USDC payments and their swaps: the swap quote's effective rate, as a decimal string. */
+  rate?: string
+  /** Swaps that buy USDC for an x402 payment, and their records: the swap intent. */
+  swapIntentId?: string
+  /**
+   * Records only: the tGBP deposit of a swap, or the seller's settlement of a USDC payment. A
+   * `swap-deposited` record's `destination` is the swap's deposit address.
+   */
+  transaction?: string
+  /** Records only: the swap intent's status when recorded. */
+  status?: string
+  /**
+   * A swap's `swap-deposited` record, or the `swap-not-ready` record of a deposit that may have
+   * been sent: the payer's USDC balance just before the deposit, as a decimal string. The swap's
+   * USDC has arrived once the balance, plus the USDC payments settled since, reaches it plus the
+   * USDC the swap buys.
+   */
+  usdcBefore?: string
+  /**
+   * Set on an entry that records what happened rather than a spend: a swap's tGBP deposit sent, a
+   * swap whose USDC had not arrived by the seller's deadline, a swap whose USDC arrived, a swap
+   * that ended without converting, a swap an operator closed, or a USDC payment that settled. A
+   * record counts towards no cap, budget or rate, and no rule checks it.
+   */
+  record?: LedgerRecord
 }
+
+export const LEDGER_RECORDS = [
+  'swap-deposited',
+  'swap-not-ready',
+  'swap-converted',
+  'swap-ended',
+  'swap-closed',
+  'settled',
+] as const
+export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
 
 export type ReserveResult<R> = { ok: true } | { ok: false; refusal: R }
 
@@ -78,6 +127,16 @@ export class SpendLedger {
     })
   }
 
+  /**
+   * Record `entry` with no check, under the same lock as `reserve`, synced to disk before this
+   * resolves. For records only: a spend goes through `reserve`.
+   */
+  async append(entry: LedgerEntry): Promise<void> {
+    await withFileLock(this.path, 'ledger', this.lockWaitMs, () =>
+      appendSynced(this.path, `${JSON.stringify(entry)}\n`),
+    )
+  }
+
   /** Every entry, oldest first. Throws if the ledger cannot be read. */
   async entries(): Promise<LedgerEntry[]> {
     let text: string
@@ -91,7 +150,7 @@ export class SpendLedger {
     return text
       .split('\n')
       .filter((line) => line.trim() !== '')
-      .map((line, index) => parseEntry(line, index + 1, this.path))
+      .map((line, index) => parseEntry(line, `${this.path}:${index + 1}`))
   }
 }
 
@@ -163,10 +222,31 @@ export function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10)
 }
 
-/** What `entries` spent on `day`, at `POLICY_DECIMALS`. */
+/**
+ * What `entries` spent on `day`, at `POLICY_DECIMALS`. Records spend nothing. A swap that bought
+ * USDC for an x402 payment spends nothing once a `swap-converted` record shows its USDC arrived:
+ * its tGBP is then USDC the agent still holds, and each USDC payment counts at its pound value on
+ * the day it is paid. Until then, and for good when it ends unconverted or an operator closes it,
+ * the swap counts, so the sum may overstate but never understates.
+ */
 export function sumDay(entries: LedgerEntry[], day: string): bigint {
+  const converted = new Set(
+    entries
+      .filter((entry) => entry.record === 'swap-converted' && entry.swapIntentId !== undefined)
+      .map((entry) => entry.swapIntentId),
+  )
   return entries
-    .filter((entry) => entry.day === day)
+    .filter(
+      (entry) =>
+        entry.day === day &&
+        entry.record === undefined &&
+        !(
+          entry.action === 'swap' &&
+          entry.usdc !== undefined &&
+          entry.swapIntentId !== undefined &&
+          converted.has(entry.swapIntentId)
+        ),
+    )
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
 
@@ -182,12 +262,71 @@ function isMandateRef(value: unknown): value is MandateRef {
   )
 }
 
-function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry {
+/**
+ * The first malformed field among an entry's swap and USDC fields, or undefined when each is
+ * absent or well formed. The guard checks an entry with it before writing, and the ledger
+ * when reading, so a written entry always reads back.
+ */
+export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefined {
+  const { action, asset, usdc, rate, swapIntentId, transaction, status, record, usdcBefore } = entry
+  // Only an x402 payment is paid in USDC.
+  if (asset !== undefined && (asset !== 'USDC' || action !== 'x402')) return 'asset'
+  if (usdc !== undefined && !isDecimal(usdc, USDC_DECIMALS)) return 'usdc'
+  if (usdcBefore !== undefined && !isDecimal(usdcBefore, USDC_DECIMALS)) return 'usdcBefore'
+  if (rate !== undefined && !isDecimal(rate, POLICY_DECIMALS)) return 'rate'
+  if (swapIntentId !== undefined && !isSwapIntentId(swapIntentId)) return 'swapIntentId'
+  if (
+    transaction !== undefined &&
+    (typeof transaction !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(transaction))
+  ) {
+    return 'transaction'
+  }
+  if (status !== undefined && typeof status !== 'string') return 'status'
+  if (record !== undefined && !(LEDGER_RECORDS as readonly unknown[]).includes(record)) {
+    return 'record'
+  }
+  // A swap that buys USDC is closed by its swap intent, so a leg without one could never close.
+  if (action === 'swap' && usdc !== undefined && swapIntentId === undefined) return 'swapIntentId'
+  if (record === 'swap-closed') {
+    if (swapIntentId === undefined) return 'swapIntentId'
+    if (typeof entry.reason !== 'string' || entry.reason.trim() === '') return 'reason'
+  }
+  return undefined
+}
+
+/** USDC has 6 decimals on every chain the kit pays it on. */
+const USDC_DECIMALS = 6
+
+function isDecimal(value: unknown, decimals: number): boolean {
+  if (typeof value !== 'string') return false
+  try {
+    parseAmount(value, decimals)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isSwapIntentId(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  try {
+    assertSwapIntentId(value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The entry on one ledger line, checked field by field. `where` names the line in an error. The
+ * guard checks each line with it before writing, so a written line always reads back.
+ */
+export function parseEntry(line: string, where: string): LedgerEntry {
   let entry: unknown
   try {
     entry = JSON.parse(line)
   } catch (error) {
-    throw new Error(`${path}:${lineNumber} is not valid JSON`, { cause: error })
+    throw new Error(`${where} is not valid JSON`, { cause: error })
   }
   const { at, day, amount, action, service, category, mandate, mandates } = (entry ??
     {}) as Partial<LedgerEntry>
@@ -206,13 +345,18 @@ function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry
     !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
     typeof amount !== 'string'
   ) {
-    throw new Error(`${path}:${lineNumber} is not a ledger entry`)
+    throw new Error(`${where} is not a ledger entry`)
   }
   try {
     toPolicyUnits(amount)
   } catch (error) {
     // A corrupt amount must never count as zero.
-    throw new Error(`${path}:${lineNumber} has a malformed amount`, { cause: error })
+    throw new Error(`${where} has a malformed amount`, { cause: error })
+  }
+  // A malformed record marker or asset would move the entry in or out of the sums.
+  const malformed = malformedSwapField(entry as Partial<LedgerEntry>)
+  if (malformed !== undefined) {
+    throw new Error(`${where} has a malformed ${malformed}`)
   }
   return entry as LedgerEntry
 }

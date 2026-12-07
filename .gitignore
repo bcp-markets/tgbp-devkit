@@ -17,3 +17,5 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+examples/x402-usdc-swap/ledger.jsonl
+examples/x402-usdc-swap/ledger.jsonl.lock
