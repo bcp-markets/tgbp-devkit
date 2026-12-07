@@ -236,20 +236,14 @@ describe('paymentKey on Solana', () => {
       ...tail,
     ])
 
-  it("keys a payment by its payer's signature, whatever fills the fee payer's slot or follows the message", () => {
+  it('keys a payment by its transaction message, however it is signed or spelt', () => {
     const key = paymentKey(payment(wire(0, 5).toString('base64')))
+    // The fee payer's slot, or a second valid signature the payer makes over the same message.
     expect(paymentKey(payment(wire(1, 5).toString('base64')))).toBe(key)
-    expect(paymentKey(payment(wire(0, 5, [7, 8, 9, 0, 0]).toString('base64')))).toBe(key)
+    expect(paymentKey(payment(wire(0, 6).toString('base64')))).toBe(key)
     // Base64 without its padding decodes to the same bytes.
     expect(paymentKey(payment(wire(0, 5).toString('base64').replace(/=+$/, '')))).toBe(key)
-    // A signature count spelt in two bytes is the same count.
-    const long = wire(0, 5)
-    expect(
-      paymentKey(
-        payment(Buffer.concat([Buffer.from([0x82, 0x00]), long.subarray(1)]).toString('base64')),
-      ),
-    ).toBe(key)
-    expect(paymentKey(payment(wire(0, 6).toString('base64')))).not.toBe(key)
+    expect(paymentKey(payment(wire(0, 5, [7, 8, 10]).toString('base64')))).not.toBe(key)
     expect(key.startsWith(`svm:${NETWORK}:`)).toBe(true)
   })
 

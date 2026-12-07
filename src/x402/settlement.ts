@@ -54,14 +54,15 @@ function permit2Of(payment: PaymentPayload): Permit2Fields | undefined {
 /**
  * The payment's identity. An exact-scheme Permit2 payment is its payer and
  * Permit2 nonce on its network: the pair Permit2 itself refuses to spend
- * twice. A Solana payment is a hash of its signers' signatures, which fix the
- * transaction: the chain lands it at most once. Any other payload is
+ * twice. A Solana payment is a hash of its transaction message, the identity
+ * the chain and the facilitator use: the chain lands it at most once, however
+ * often or however differently its signers sign it. Any other payload is
  * identified by a hash of what was signed.
  */
 export function paymentKey(payment: PaymentPayload): string {
-  const signatures = solanaSignaturesOf(payment)
-  if (signatures !== undefined) {
-    return `svm:${payment.accepted.network}:${createHash('sha256').update(signatures).digest('hex')}`
+  const message = solanaMessageOf(payment)
+  if (message !== undefined) {
+    return `svm:${payment.accepted.network}:${createHash('sha256').update(message).digest('hex')}`
   }
   const auth = permit2Of(payment)
   if (typeof auth?.from === 'string' && typeof auth.nonce === 'string') {
@@ -78,28 +79,20 @@ export function paymentKey(payment: PaymentPayload): string {
 }
 
 /**
- * The signatures of a Solana payment's transaction, all but the fee payer's
- * slot, which stays empty until the facilitator signs. Each is a
- * deterministic Ed25519 signature over the message, so they fix the payment,
- * however its signature count or base64 is spelt and whatever bytes trail the
- * message. Undefined when the payload holds no transaction.
+ * The message bytes of a Solana payment's transaction: everything after its
+ * signatures. A transaction fits in 1,232 bytes, so its signature count is
+ * always one byte below 0x80. A payload that does not parse that way is
+ * keyed whole; the facilitator's decoder refuses it. Undefined when the
+ * payload holds no transaction.
  */
-function solanaSignaturesOf(payment: PaymentPayload): Buffer | undefined {
+function solanaMessageOf(payment: PaymentPayload): Buffer | undefined {
   if (!payment.accepted?.network?.startsWith('solana:')) return undefined
   const transaction = (payment.payload as { transaction?: unknown } | undefined)?.transaction
   if (typeof transaction !== 'string') return undefined
   const bytes = Buffer.from(transaction, 'base64')
-  // The signature count is a compact-u16: 7 bits per byte, low bits first.
-  let count = 0
-  let offset = 0
-  for (let shift = 0; offset < Math.min(bytes.length, 3); shift += 7) {
-    const byte = bytes[offset++] ?? 0
-    count |= (byte & 0x7f) << shift
-    if ((byte & 0x80) === 0) break
-  }
-  const end = offset + count * 64
-  // With no signer besides the fee payer, or too few bytes, the facilitator refuses it; key it whole.
-  return count >= 2 && end <= bytes.length ? bytes.subarray(offset + 64, end) : bytes
+  const count = bytes[0] ?? 0x80
+  const start = 1 + count * 64
+  return count < 0x80 && start < bytes.length ? bytes.subarray(start) : bytes
 }
 
 function expiryOf(payment: PaymentPayload, now: number): number {

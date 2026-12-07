@@ -606,8 +606,9 @@ ledger entry, the redirect checks and the errors. What differs:
 - **The payment is one token transfer.** The client signs a transaction of exactly three
   instructions: a compute unit limit, a compute unit price, and one tGBP `transferChecked`. It
   adds no Memo, unlike x402's own Solana client. A wallet policy that reads a single SPL
-  transfer can then check the amount and the payee. A random compute unit limit keeps two equal
-  payments on one blockhash apart, as the memo would.
+  transfer can then check the amount and the payee. A random compute unit limit between 20,000
+  and 85,535 keeps two equal payments on one blockhash apart, as the memo would, so a facilitator
+  that caps compute units must allow 85,535.
 - **The payer needs no SOL.** The facilitator's fee payer, named in the offer's `extra.feePayer`,
   pays the fee and signs last. The client refuses an offer that names the payer as fee payer, or
   that asks for a memo.
@@ -619,8 +620,10 @@ ledger entry, the redirect checks and the errors. What differs:
   about a minute after signing, so check the payer's balance or wait until the `confirmed` block
   height passes it before you retry a `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED` payment.
 
-The middleware identifies a Solana payment by its payer's signatures, so each one settles at most
-once, however its transaction or base64 is spelt. `quoteTgbpPayment(url, undefined, { token:
+The middleware identifies a Solana payment by its transaction message, as the chain does, so each
+one settles at most once, however it is signed or its base64 is spelt. To verify payments with your
+own copy of x402's Solana facilitator, check that it runs on the `@solana/kit` major it was built
+for: version 2.28.0 refuses every payer signature on `@solana/kit` 8. `quoteTgbpPayment(url, undefined, { token:
 TGBP_SOLANA_DEVNET })` reads a Solana route's price.
 
 `pnpm x402:solana-demo --pay-to <wallet>` runs the whole flow on Solana devnet: a fresh payer
