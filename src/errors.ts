@@ -91,6 +91,8 @@ export type TgbpErrorCode =
   /**
    * The x402 payee could not be screened, and the spend policy does not set
    * `x402.allowUnscreenedPayee`, so the client signed nothing. `details.screening.error` says why.
+   * An answer the kit cannot read, or one for another address or chain, refuses even when the
+   * policy allows unscreened payees: `details.screening.unreadable` is then true.
    */
   | 'PAYEE_UNSCREENED'
   /**

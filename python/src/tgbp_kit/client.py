@@ -305,7 +305,7 @@ class AddressScreening(Model):
 
     chain: str
     address: str
-    verdict: Literal["low", "medium", "high", "ofac", "unavailable"] | str
+    verdict: Literal["low", "medium", "high", "ofac", "unavailable"]
     riskScore: Decimal | None
     directHit: bool
     sanctionsDesignations: list[str]

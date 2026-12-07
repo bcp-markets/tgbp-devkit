@@ -2,10 +2,15 @@ import { type ChildProcess, spawn } from 'node:child_process'
 
 /**
  * Starts a throwaway anvil node on a free port and resolves with its URL.
+ * `chainId` defaults to anvil's own, 31337.
  * Needs Foundry's `anvil` on PATH (CI installs it with foundry-toolchain).
  */
-export async function startAnvil(): Promise<{ url: string; stop: () => void }> {
-  const child: ChildProcess = spawn('anvil', ['--port', '0', '--block-time', '1'], {
+export async function startAnvil(
+  options: { chainId?: number } = {},
+): Promise<{ url: string; stop: () => void }> {
+  const args = ['--port', '0', '--block-time', '1']
+  if (options.chainId !== undefined) args.push('--chain-id', String(options.chainId))
+  const child: ChildProcess = spawn('anvil', args, {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const url = await new Promise<string>((resolve, reject) => {

@@ -94,7 +94,8 @@ export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
  * The tGBP API's screen of an x402 payee, as the spend ledger and the receipt
  * ledger record it. A testnet payee is `skipped`. `unavailable` means the screen
  * could not run; `allowed` says whether the policy's `x402.allowUnscreenedPayee`
- * let the payment go ahead.
+ * let the payment go ahead. An `unreadable` screen is an answer the kit could
+ * not read, or one for another address or chain: it is never allowed.
  */
 export type PayeeScreening =
   | {
@@ -106,8 +107,13 @@ export type PayeeScreening =
       sanctionsDesignations: string[]
       screenedAt: string
       fromCache: boolean
+      /**
+       * Set on a `high` or `ofac` answer the kit could not read in full; the
+       * verdict still refuses, and the other fields keep only what was readable.
+       */
+      error?: string
     }
-  | { verdict: 'unavailable'; chain?: string; error: string; allowed: boolean }
+  | { verdict: 'unavailable'; chain?: string; error: string; allowed: boolean; unreadable?: true }
   | { verdict: 'skipped'; reason: 'testnet' }
 
 export type ReserveResult<R> = { ok: true } | { ok: false; refusal: R }

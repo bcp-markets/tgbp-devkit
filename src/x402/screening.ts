@@ -3,10 +3,15 @@
  * decides whether the spend policy lets the payment go ahead.
  */
 import type { PayeeScreening } from '../agent/ledger.js'
-import type { PayeeRiskThreshold, X402Rules } from '../agent/policy.js'
+import {
+  DEFAULT_PAYEE_RISK_THRESHOLD,
+  PAYEE_RISK_THRESHOLDS,
+  type PayeeRiskThreshold,
+  type X402Rules,
+} from '../agent/policy.js'
 import type { ScreeningChain, TgbpClient } from '../api/client.js'
 import { TgbpKitError } from '../errors.js'
-import type { EvmTokenDeployment } from '../registry/index.js'
+import { type EvmTokenDeployment, TOKENS, type TokenDeployment } from '../registry/index.js'
 
 /** The client the screen needs: any tGBP API client. */
 export type PayeeScreener = Pick<TgbpClient, 'screenAddress'>
@@ -26,12 +31,14 @@ const SCREENING_CHAINS: Readonly<Record<string, ScreeningChain>> = {
 
 const RISK = { low: 0, medium: 1, high: 2, ofac: 3 } as const
 
-const DEFAULT_THRESHOLD: PayeeRiskThreshold = 'high'
-
 /**
- * The tGBP API's screen of `payTo` on `token`'s chain. A testnet payee is not
- * screened. Every failure to screen, from a missing client to a malformed
- * answer, is `unavailable`, never a clean verdict. It never throws.
+ * The tGBP API's screen of `payTo` on `token`'s chain. The chain and whether it
+ * is a testnet come from the registry entry for `token.chainId`, never from the
+ * token's own labels; a chain id the registry does not know counts as a
+ * mainnet. A testnet payee is not screened. A screen that could not run, from a
+ * missing client to an error answer, is `unavailable`, never a clean verdict;
+ * an answer the kit cannot read is `unavailable` and `unreadable`, unless its
+ * verdict is `high` or `ofac`. It never throws.
  */
 export async function screenPayee(
   api: PayeeScreener | undefined,
@@ -39,13 +46,21 @@ export async function screenPayee(
   payTo: string,
   rules: X402Rules | undefined,
 ): Promise<PayeeScreening> {
-  if (token.network === 'testnet') return { verdict: 'skipped', reason: 'testnet' }
+  const known = (TOKENS as readonly TokenDeployment[]).find(
+    (t) => t.family === 'evm' && t.chainId === token.chainId,
+  )
+  if (known?.network === 'testnet') return { verdict: 'skipped', reason: 'testnet' }
   const allowed = rules?.allowUnscreenedPayee === true
-  const chain = Object.hasOwn(SCREENING_CHAINS, token.chain)
-    ? SCREENING_CHAINS[token.chain]
-    : undefined
+  const chain =
+    known && Object.hasOwn(SCREENING_CHAINS, known.chain)
+      ? SCREENING_CHAINS[known.chain]
+      : undefined
   if (chain === undefined) {
-    return { verdict: 'unavailable', error: `the tGBP API does not screen ${token.chain}`, allowed }
+    return {
+      verdict: 'unavailable',
+      error: `the tGBP API does not screen chain id ${token.chainId}`,
+      allowed,
+    }
   }
   const unavailable = (error: string): PayeeScreening => ({
     verdict: 'unavailable',
@@ -56,38 +71,61 @@ export async function screenPayee(
   if (!api) return unavailable('no tGBP API client is configured to screen the payee')
   let data: unknown
   try {
-    data = (await api.screenAddress({ chain, address: payTo })).data
+    // One attempt: the screen runs inside the payment's time budget, and a cancel
+    // stops the wait for it, not a retry loop behind it.
+    data = (await api.screenAddress({ chain, address: payTo }, { retry: false })).data
   } catch (error) {
     // A 422 unsupported_network, a 429, a 5xx or no response: the payee is unscreened.
     return unavailable(clip(error instanceof Error ? error.message : String(error)))
   }
-  const screen = (data ?? {}) as Record<string, unknown>
+  const screen: Record<string, unknown> =
+    typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
   const { verdict, riskScore, directHit, sanctionsDesignations, screenedAt, fromCache } = screen
   if (verdict === 'unavailable') return unavailable('the tGBP API could not screen the payee')
-  if (
+  const problem =
+    typeof screen.chain !== 'string' ||
+    typeof screen.address !== 'string' ||
     typeof verdict !== 'string' ||
     !Object.hasOwn(RISK, verdict) ||
-    screen.chain !== chain ||
-    typeof screen.address !== 'string' ||
-    screen.address.toLowerCase() !== payTo.toLowerCase() ||
     !(riskScore === null || (typeof riskScore === 'number' && Number.isFinite(riskScore))) ||
     typeof directHit !== 'boolean' ||
     !Array.isArray(sanctionsDesignations) ||
     sanctionsDesignations.some((item) => typeof item !== 'string') ||
     typeof screenedAt !== 'string' ||
     typeof fromCache !== 'boolean'
-  ) {
-    // A screen of another address or chain must not clear this payee.
-    return unavailable('the tGBP API answered with a screen the kit cannot read')
+      ? 'the tGBP API answered with a screen the kit cannot read'
+      : screen.chain !== chain || screen.address.toLowerCase() !== payTo.toLowerCase()
+        ? 'the tGBP API answered with a screen of another address or chain'
+        : undefined
+  const level = typeof verdict === 'string' ? verdict.toLowerCase() : undefined
+  if (level === 'high' || level === 'ofac') {
+    // A high or sanctioned verdict refuses, however the rest of the answer reads.
+    return {
+      verdict: level,
+      chain,
+      riskScore: typeof riskScore === 'number' && Number.isFinite(riskScore) ? riskScore : null,
+      directHit: directHit === true,
+      sanctionsDesignations: Array.isArray(sanctionsDesignations)
+        ? sanctionsDesignations.filter((item): item is string => typeof item === 'string')
+        : [],
+      screenedAt: typeof screenedAt === 'string' ? screenedAt : '',
+      fromCache: fromCache === true,
+      ...(problem ? { error: problem } : {}),
+    }
+  }
+  if (problem) {
+    // A screen of another address or chain, or one the kit cannot read, must not clear
+    // this payee, and the policy's allowUnscreenedPayee does not cover it.
+    return { verdict: 'unavailable', chain, error: problem, allowed: false, unreadable: true }
   }
   return {
     verdict: verdict as keyof typeof RISK,
     chain,
-    riskScore,
-    directHit,
+    riskScore: riskScore as number | null,
+    directHit: directHit as boolean,
     sanctionsDesignations: sanctionsDesignations as string[],
-    screenedAt,
-    fromCache,
+    screenedAt: screenedAt as string,
+    fromCache: fromCache as boolean,
   }
 }
 
@@ -103,6 +141,13 @@ export function refusePayee(
 ): TgbpKitError | undefined {
   if (screening.verdict === 'skipped') return undefined
   if (screening.verdict === 'unavailable') {
+    if (screening.unreadable) {
+      return new TgbpKitError(
+        'PAYEE_UNSCREENED',
+        `${url} asks to pay ${payTo}, and ${screening.error}, which x402.allowUnscreenedPayee does not cover; nothing was signed`,
+        { details: { url, payTo, rule: 'payeeRiskThreshold', screening } },
+      )
+    }
     if (screening.allowed) return undefined
     return new TgbpKitError(
       'PAYEE_UNSCREENED',
@@ -110,13 +155,22 @@ export function refusePayee(
       { details: { url, payTo, rule: 'allowUnscreenedPayee', screening } },
     )
   }
-  const threshold = rules?.payeeRiskThreshold ?? DEFAULT_THRESHOLD
+  const threshold = riskThreshold(rules)
   if (RISK[screening.verdict] < RISK[threshold]) return undefined
   return new TgbpKitError(
     'PAYEE_HIGH_RISK',
     `${url} asks to pay ${payTo}, which the tGBP API screened as ${screening.verdict} risk, at or above the spend policy's payee risk threshold (${threshold}); nothing was signed`,
     { details: { url, payTo, rule: 'payeeRiskThreshold', threshold, screening } },
   )
+}
+
+/** The policy's threshold; one that is not a known threshold falls back to the stricter `medium`. */
+function riskThreshold(rules: X402Rules | undefined): PayeeRiskThreshold {
+  const given: unknown = rules?.payeeRiskThreshold
+  if (given === undefined) return DEFAULT_PAYEE_RISK_THRESHOLD
+  return (PAYEE_RISK_THRESHOLDS as readonly unknown[]).includes(given)
+    ? (given as PayeeRiskThreshold)
+    : 'medium'
 }
 
 /** An API error lands in the ledgers and an agent's context, so it is capped. */

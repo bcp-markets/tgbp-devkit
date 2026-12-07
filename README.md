@@ -526,10 +526,16 @@ const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequ
 | `skipped` | The token's chain is a testnet, so the payee is not screened. Pays. |
 
 A screen is `unavailable` when the API could not screen the payee, answered an error (a 422
-`unsupported_network`, a 429 or a 5xx), gave no answer, or answered for another address, and when
-no `api` is passed on a mainnet. **So a client with no `api` refuses every mainnet payment unless
-the policy allows unscreened payees.** A refusal signs nothing and reserves nothing from the caps,
-and `error.details.screening` carries the screen. The spend ledger entry, the receipt (a refusal
+`unsupported_network`, a 429 or a 5xx), or gave no answer, and when no `api` is passed on a
+mainnet. **So a client with no `api` refuses every mainnet payment unless the policy allows
+unscreened payees.** An answer the kit cannot read, or one for another address or chain, is
+`unavailable` with `unreadable: true` and refused with `PAYEE_UNSCREENED` even when the policy
+allows unscreened payees; a `high` or `ofac` verdict refuses with `PAYEE_HIGH_RISK` however the
+rest of the answer reads. Whether the chain is a testnet, and which chain the API screens, come
+from the registry entry for the token's `chainId`, not its `chain` or `network` labels, and a
+chain id the registry does not know is screened as a mainnet. A refusal signs nothing and
+reserves nothing from the caps, and `error.details.screening` carries the screen. With no
+`receipts`, a payee refusal is recorded only in the thrown error. The spend ledger entry, the receipt (a refusal
 included) and the paid result's `screening` all record it: the verdict with the risk score, direct
 hit, sanctions designations and screen time; `skipped` with `reason: "testnet"`; or `unavailable`
 with the error and whether the policy `allowed` the payment. The API answers the same address

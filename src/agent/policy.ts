@@ -82,6 +82,7 @@ export interface X402Rules {
 
 export const PAYEE_RISK_THRESHOLDS = ['high', 'medium'] as const
 export type PayeeRiskThreshold = (typeof PAYEE_RISK_THRESHOLDS)[number]
+export const DEFAULT_PAYEE_RISK_THRESHOLD: PayeeRiskThreshold = 'high'
 
 export interface X402Service {
   /**
@@ -310,18 +311,21 @@ function parseX402Rules(value: unknown): X402Rules {
     paymentsPerMinute,
     ...(swapToUsdc === undefined ? {} : { swapToUsdc }),
   }
-  // Set only when given, so a policy without them keeps its hash.
+  // Set only when given and not the default, so a policy without them, or that
+  // spells out their defaults, keeps its hash.
   if (payeeRiskThreshold !== undefined) {
     if (!(PAYEE_RISK_THRESHOLDS as readonly unknown[]).includes(payeeRiskThreshold)) {
       throw invalid(`"x402.payeeRiskThreshold" must be ${PAYEE_RISK_THRESHOLDS.join(' or ')}`)
     }
-    rules.payeeRiskThreshold = payeeRiskThreshold as PayeeRiskThreshold
+    if (payeeRiskThreshold !== DEFAULT_PAYEE_RISK_THRESHOLD) {
+      rules.payeeRiskThreshold = payeeRiskThreshold as PayeeRiskThreshold
+    }
   }
   if (allowUnscreenedPayee !== undefined) {
     if (typeof allowUnscreenedPayee !== 'boolean') {
       throw invalid('"x402.allowUnscreenedPayee" must be true or false')
     }
-    rules.allowUnscreenedPayee = allowUnscreenedPayee
+    if (allowUnscreenedPayee) rules.allowUnscreenedPayee = true
   }
   return rules
 }

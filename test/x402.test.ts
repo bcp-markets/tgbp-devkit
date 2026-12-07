@@ -11,6 +11,7 @@ import { SettleError } from '@x402/core/types'
 import express from 'express'
 import {
   type Address,
+  type Chain,
   createPublicClient,
   createWalletClient,
   getAddress,
@@ -36,6 +37,7 @@ import { createTgbpClient } from '../src/api/client.js'
 import { isTgbpKitError } from '../src/errors.js'
 import type { EvmTokenDeployment } from '../src/evm/index.js'
 import { createTgbpPaymentFetch, quoteTgbpPayment } from '../src/x402/client.js'
+import { refusePayee } from '../src/x402/screening.js'
 import { TGBP_BASE_SEPOLIA, tgbpPaymentMiddleware, tgbpPrice } from '../src/x402/server.js'
 import { paymentKey, settleOnce } from '../src/x402/settlement.js'
 import { startAnvil } from './anvil.js'
@@ -47,6 +49,10 @@ const FIVE_PENCE = 5n * 10n ** 16n
 const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
 const PAY_TO = '0x1111111111111111111111111111111111111111'
 const PAYER = '0x2222222222222222222222222222222222222222'
+/** anvil on Base Sepolia's chain id, a registry testnet, so the kit skips the payee screen. */
+const TESTNET: Chain = { ...foundry, id: TGBP_BASE_SEPOLIA.chainId }
+/** Base's chain id, a registry mainnet, so the kit screens the payee. */
+const BASE_CHAIN_ID = 8453
 
 /**
  * A payment header for the route's first offer, shaped like an exact-scheme
@@ -417,6 +423,22 @@ describe('createTgbpPaymentFetch', () => {
   let dir: string
   let ledgerPath: string
   let guard: SpendGuard
+  /**
+   * The chain id the token, the test server and the payment are on. anvil runs
+   * as Base Sepolia, so a suite that pays on another id moves this with
+   * useChainId and pays through onPayChain's client.
+   */
+  let payChainId = TESTNET.id
+
+  const useChainId = (id: number) => {
+    payChainId = id
+  }
+
+  /** `client`, reporting the chain id the test pays on, so the chain id check passes. */
+  const onPayChain = (client: PublicClient): PublicClient => ({
+    ...client,
+    getChainId: async () => payChainId,
+  })
 
   /** Pays x402 to PAY_TO on anvil, at the local test server, up to 15p a day. */
   const policy = (): SpendPolicy => ({
@@ -437,15 +459,18 @@ describe('createTgbpPaymentFetch', () => {
   })
 
   beforeAll(async () => {
-    anvil = await startAnvil()
+    anvil = await startAnvil({ chainId: TESTNET.id })
     const transport = http(anvil.url)
-    publicClient = createPublicClient({ chain: foundry, transport, pollingInterval: 100 })
+    publicClient = createPublicClient({ chain: TESTNET, transport, pollingInterval: 100 })
     // anvil's dev accounts are unlocked, so a JSON-RPC account needs no key in this repo.
-    const [first, second] = await createWalletClient({ chain: foundry, transport }).getAddresses()
+    const [first, second] = await createWalletClient({
+      chain: TESTNET,
+      transport,
+    }).getAddresses()
     if (!first || !second) throw new Error('anvil returned no accounts')
     payer = first
-    payerWallet = createWalletClient({ chain: foundry, transport, account: payer })
-    emptyWallet = createWalletClient({ chain: foundry, transport, account: second })
+    payerWallet = createWalletClient({ chain: TESTNET, transport, account: payer })
+    emptyWallet = createWalletClient({ chain: TESTNET, transport, account: second })
   })
 
   afterAll(() => anvil?.stop())
@@ -455,19 +480,19 @@ describe('createTgbpPaymentFetch', () => {
       abi: mockTgbpAbi,
       bytecode: mockTgbpBytecode,
       account: payer,
-      chain: foundry,
+      chain: TESTNET,
     })
     const { contractAddress } = await publicClient.waitForTransactionReceipt({ hash })
     if (!contractAddress) throw new Error('MockTgbp did not deploy')
     token = {
       ...TGBP_BASE_SEPOLIA,
       chain: 'anvil',
-      chainId: foundry.id,
+      chainId: payChainId,
       address: getAddress(contractAddress),
     }
     await admin('mint', [payer, 10n * FIVE_PENCE])
 
-    fake = fakeFacilitator(`eip155:${foundry.id}`)
+    fake = fakeFacilitator(`eip155:${payChainId}`)
     const app = express()
     app.use(
       tgbpPaymentMiddleware({
@@ -511,7 +536,7 @@ describe('createTgbpPaymentFetch', () => {
     accepts: [
       {
         scheme: 'exact',
-        network: `eip155:${foundry.id}`,
+        network: `eip155:${payChainId}`,
         asset: token.address,
         amount: FIVE_PENCE.toString(),
         payTo: PAY_TO,
@@ -533,7 +558,7 @@ describe('createTgbpPaymentFetch', () => {
       functionName,
       args,
       account: payer,
-      chain: foundry,
+      chain: TESTNET,
     } as never)
     await publicClient.waitForTransactionReceipt({ hash })
   }
@@ -571,7 +596,12 @@ describe('createTgbpPaymentFetch', () => {
     })
     const valid = await verifyTypedData({
       address: payer,
-      domain: { name: 'tGBP', version: '1', chainId: foundry.id, verifyingContract: token.address },
+      domain: {
+        name: 'tGBP',
+        version: '1',
+        chainId: payChainId,
+        verifyingContract: token.address,
+      },
       types: {
         Permit: [
           { name: 'owner', type: 'address' },
@@ -623,11 +653,11 @@ describe('createTgbpPaymentFetch', () => {
       type: 'receipt',
       id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       iat: expect.any(Number),
-      agent: `eip155:${foundry.id}:${payer}`,
+      agent: `eip155:${payChainId}:${payer}`,
       authority: { policy_hash: spendPolicyHash(spendGuard.policy), rule, mandate: null },
       payee: { id: PAY_TO },
       asset: token.address,
-      network: `eip155:${foundry.id}`,
+      network: `eip155:${payChainId}`,
       payment_amount: { amount: '5', currency: 'GBP' },
       url: `${server.url}/quote`,
       reason: REASON.reason,
@@ -837,7 +867,11 @@ describe('createTgbpPaymentFetch', () => {
 
     afterEach(() => signs.mockRestore())
 
-    /** The anvil token, labelled as tGBP on Base mainnet, so its payee is screened. */
+    // The token and the test server are on Base's chain id, so the kit screens the payee.
+    beforeAll(() => useChainId(BASE_CHAIN_ID))
+    afterAll(() => useChainId(TESTNET.id))
+
+    /** The anvil token on Base's chain id, labelled as tGBP on Base mainnet. */
     const mainnet = (): EvmTokenDeployment => ({ ...token, chain: 'base', network: 'mainnet' })
 
     /** The test policy on `base`, with the payee screening rules given. */
@@ -878,7 +912,7 @@ describe('createTgbpPaymentFetch', () => {
       paymentToken = mainnet(),
     ) => {
       const fetchPaid = createTgbpPaymentFetch({
-        publicClient,
+        publicClient: onPayChain(publicClient),
         walletClient: payerWallet,
         maxPencePerRequest: 10,
         token: paymentToken,
@@ -916,7 +950,11 @@ describe('createTgbpPaymentFetch', () => {
     it('screens the payee on its chain before the guard, and pays a low-risk payee', async () => {
       const api = screener(screen('low'))
       const paid = await payScreened(api, screeningGuard())
-      expect(api.screenAddress).toHaveBeenCalledWith({ chain: 'base', address: PAY_TO })
+      // One attempt, so a retry loop cannot outlive the payment.
+      expect(api.screenAddress).toHaveBeenCalledWith(
+        { chain: 'base', address: PAY_TO },
+        { retry: false },
+      )
       expect(paid.settlement).toMatchObject({ success: true })
       expect(paid.screening).toMatchObject({ verdict: 'low', chain: 'base', riskScore: 4.5 })
     })
@@ -1000,10 +1038,118 @@ describe('createTgbpPaymentFetch', () => {
       await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
     })
 
-    it('treats a screen of another address as unscreened', async () => {
+    it('refuses a screen of another address, even when the policy allows unscreened payees', async () => {
       const other = screen('low', { address: '0x9999999999999999999999999999999999999999' })
-      const error = await payScreened(screener(other), screeningGuard()).catch((e: unknown) => e)
-      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+      const error = await payScreened(
+        screener(other),
+        screeningGuard({ allowUnscreenedPayee: true }),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'payeeRiskThreshold')
+      expect(error).toMatchObject({
+        details: { screening: { verdict: 'unavailable', unreadable: true, allowed: false } },
+      })
+    })
+
+    it('refuses a screen of another chain, even when the policy allows unscreened payees', async () => {
+      const error = await payScreened(
+        screener(screen('low', { chain: 'ethereum' })),
+        screeningGuard({ allowUnscreenedPayee: true }),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'payeeRiskThreshold')
+      expect(error).toMatchObject({
+        details: {
+          screening: { error: 'the tGBP API answered with a screen of another address or chain' },
+        },
+      })
+    })
+
+    it.each([
+      ['a riskScore that is a string', screen('low', { riskScore: '4' })],
+      ['no data', null],
+      ['a verdict the kit does not know', screen('severe')],
+      ['a verdict in capitals other than high or ofac', screen('LOW')],
+    ])(
+      'refuses an answer with %s, even when the policy allows unscreened payees',
+      async (_, data) => {
+        const error = await payScreened(
+          screener(data),
+          screeningGuard({ allowUnscreenedPayee: true }),
+        ).catch((e: unknown) => e)
+        await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'payeeRiskThreshold')
+        expect(error).toMatchObject({
+          details: {
+            screening: {
+              verdict: 'unavailable',
+              chain: 'base',
+              error: 'the tGBP API answered with a screen the kit cannot read',
+              allowed: false,
+              unreadable: true,
+            },
+          },
+        })
+      },
+    )
+
+    it.each([
+      ['HIGH', 'high'],
+      ['OFAC', 'ofac'],
+    ])('refuses a %s verdict with PAYEE_HIGH_RISK', async (verdict, level) => {
+      const error = await payScreened(screener(screen(verdict)), screeningGuard()).catch(
+        (e: unknown) => e,
+      )
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(error).toMatchObject({ details: { screening: { verdict: level } } })
+    })
+
+    it('refuses a high verdict with PAYEE_HIGH_RISK when the rest of the answer is malformed', async () => {
+      const malformed = screen('high', { riskScore: '4', address: 'not the payee', fromCache: 1 })
+      const error = await payScreened(
+        screener(malformed),
+        screeningGuard({ allowUnscreenedPayee: true }),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(error).toMatchObject({
+        details: {
+          screening: {
+            verdict: 'high',
+            riskScore: null,
+            fromCache: false,
+            error: 'the tGBP API answered with a screen the kit cannot read',
+          },
+        },
+      })
+    })
+
+    it('refuses a high-risk payee when the policy allows unscreened payees', async () => {
+      const error = await payScreened(
+        screener(screen('high')),
+        screeningGuard({ allowUnscreenedPayee: true }),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+    })
+
+    it('screens on the chain id, whatever the token is labelled', async () => {
+      const api = screener(screen('high'))
+      const labelled: EvmTokenDeployment = {
+        ...mainnet(),
+        chain: 'base-sepolia',
+        network: 'testnet',
+      }
+      const error = await payScreened(api, screeningGuard(), labelled).catch((e: unknown) => e)
+      expect(api.screenAddress).toHaveBeenCalledWith(
+        { chain: 'base', address: PAY_TO },
+        { retry: false },
+      )
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+    })
+
+    it('falls back to the medium threshold when the policy names an unknown one', () => {
+      const medium = screen('medium')
+      const rules = policy().x402 as NonNullable<SpendPolicy['x402']>
+      expect(
+        refusePayee(medium as never, { ...rules, payeeRiskThreshold: 'low' as never }, 'u', PAY_TO),
+      ).toMatchObject({ code: 'PAYEE_HIGH_RISK', details: { threshold: 'medium' } })
+      expect(refusePayee(medium as never, rules, 'u', PAY_TO)).toBeUndefined()
     })
 
     /** A real API client whose every response is `status` with `body`. */
@@ -1049,6 +1195,36 @@ describe('createTgbpPaymentFetch', () => {
       })
     })
 
+    it('refuses with PAYEE_UNSCREENED by default when the screen request fails', async () => {
+      const api = createTgbpClient({
+        apiKey: 'test-key',
+        baseUrl: 'https://api.test',
+        fetch: async () => {
+          throw new TypeError('fetch failed')
+        },
+      })
+      const error = await payScreened(api, screeningGuard()).catch((e: unknown) => e)
+      const receipt = await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+      expect(receipt?.screening).toMatchObject({ verdict: 'unavailable', allowed: false })
+      expect(receipt?.screening).not.toHaveProperty('unreadable')
+    })
+
+    it('makes one attempt at the screen, so it cannot outlive the payment', async () => {
+      let calls = 0
+      const api = createTgbpClient({
+        apiKey: 'test-key',
+        baseUrl: 'https://api.test',
+        retry: { maxRetries: 3, baseDelayMs: 0 },
+        fetch: async () => {
+          calls += 1
+          return new Response('{}', { status: 503 })
+        },
+      })
+      const error = await payScreened(api, screeningGuard()).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+      expect(calls).toBe(1)
+    })
+
     it('pays an unscreened payee when the policy allows it, and records that it did', async () => {
       const { api } = apiAnswering(422, { error: { code: 'unsupported_network' } })
       const paid = await payScreened(api, screeningGuard({ allowUnscreenedPayee: true }))
@@ -1061,27 +1237,17 @@ describe('createTgbpPaymentFetch', () => {
       expect(receipt).toMatchObject({ outcome: 'settled', screening: recorded })
     })
 
-    it('skips the screen on a testnet, records it as skipped, and pays', async () => {
-      const api = screener(screen('ofac'))
-      const paid = await payScreened(api, guard, token)
-      expect(api.screenAddress).not.toHaveBeenCalled()
-      expect(fake.calls.settle).toHaveLength(1)
-      const skipped = { verdict: 'skipped', reason: 'testnet' }
-      expect(paid.screening).toEqual(skipped)
-      const [entry] = await spendLedger()
-      expect(entry).toMatchObject({ screening: skipped })
-    })
-
     it('stops at a cancel during the screen, recording and signing nothing', async () => {
       const controller = new AbortController()
       const api = {
         screenAddress: vi.fn(() => {
-          controller.abort(new Error('cancelled'))
+          // Aborts after the client starts waiting on the screen, so the wait's listener fires.
+          setTimeout(() => controller.abort(new Error('cancelled')), 0)
           return new Promise<never>(() => {})
         }),
       }
       const fetchPaid = createTgbpPaymentFetch({
-        publicClient,
+        publicClient: onPayChain(publicClient),
         walletClient: payerWallet,
         maxPencePerRequest: 10,
         token: mainnet(),
@@ -1092,9 +1258,53 @@ describe('createTgbpPaymentFetch', () => {
       await expect(
         fetchPaid(`${server.url}/quote`, { signal: controller.signal }, REASON),
       ).rejects.toThrow('cancelled')
+      expect(api.screenAddress).toHaveBeenCalledOnce()
       expect(signs).not.toHaveBeenCalled()
       expect(await spendLedger()).toEqual([])
       expect(await receipts.records()).toEqual([])
+    })
+
+    describe('on a testnet chain id', () => {
+      beforeAll(() => useChainId(TESTNET.id))
+      afterAll(() => useChainId(BASE_CHAIN_ID))
+
+      it('skips the screen, records it as skipped, and pays', async () => {
+        const api = screener(screen('ofac'))
+        const paid = await payScreened(api, guard, token)
+        expect(api.screenAddress).not.toHaveBeenCalled()
+        expect(fake.calls.settle).toHaveLength(1)
+        const skipped = { verdict: 'skipped', reason: 'testnet' }
+        expect(paid.screening).toEqual(skipped)
+        const [entry] = await spendLedger()
+        expect(entry).toMatchObject({ screening: skipped })
+      })
+    })
+
+    describe('on a chain id the registry does not know', () => {
+      beforeAll(() => useChainId(foundry.id))
+      afterAll(() => useChainId(BASE_CHAIN_ID))
+
+      it.each([
+        ['mainnet', mainnet],
+        ['testnet', (): EvmTokenDeployment => ({ ...token, chain: 'base', network: 'testnet' })],
+      ])(
+        'screens it as a mainnet, so a token labelled %s is refused by default',
+        async (_, label) => {
+          const api = screener(screen('low'))
+          const error = await payScreened(api, screeningGuard(), label()).catch((e: unknown) => e)
+          expect(api.screenAddress).not.toHaveBeenCalled()
+          await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+          expect(error).toMatchObject({
+            details: {
+              screening: {
+                verdict: 'unavailable',
+                error: `the tGBP API does not screen chain id ${foundry.id}`,
+                allowed: false,
+              },
+            },
+          })
+        },
+      )
     })
   })
 
@@ -1170,7 +1380,7 @@ describe('createTgbpPaymentFetch', () => {
       url: `${server.url}/quote`,
       amount: FIVE_PENCE,
       payTo: getAddress(PAY_TO),
-      network: `eip155:${foundry.id}`,
+      network: `eip155:${payChainId}`,
     })
     expect(await quoteTgbpPayment(`${server.url}/free`, undefined, { token })).toEqual({
       free: true,
@@ -1377,7 +1587,7 @@ describe('createTgbpPaymentFetch', () => {
 
   /** A PAYMENT-RESPONSE header carrying `settlement`, as an x402 server encodes it. */
   const settleHeader = (settlement: Record<string, unknown>) =>
-    Buffer.from(JSON.stringify({ network: `eip155:${foundry.id}`, ...settlement })).toString(
+    Buffer.from(JSON.stringify({ network: `eip155:${payChainId}`, ...settlement })).toString(
       'base64',
     )
 

@@ -31,6 +31,8 @@ import { startAnvil } from './anvil.js'
 import { mockTgbpAbi, mockTgbpBytecode } from './fixtures/mock-tgbp.js'
 import { fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
 
+/** anvil on Base Sepolia's chain id, so the kit treats it as a testnet and skips the payee screen. */
+const local = { ...foundry, id: TGBP_BASE_SEPOLIA.chainId }
 const RESTAURANT_PAY_TO = '0x1111111111111111111111111111111111111111'
 const ISSUER_PAY_TO = '0x3333333333333333333333333333333333333333'
 
@@ -52,14 +54,14 @@ describe('bookDeposit', () => {
   let approvals: string[]
 
   beforeAll(async () => {
-    anvil = await startAnvil()
+    anvil = await startAnvil({ chainId: local.id })
     const transport = http(anvil.url)
-    publicClient = createPublicClient({ chain: foundry, transport, pollingInterval: 100 })
+    publicClient = createPublicClient({ chain: local, transport, pollingInterval: 100 })
     // anvil's dev accounts are unlocked, so a JSON-RPC account needs no key in this repo.
-    const [first] = await createWalletClient({ chain: foundry, transport }).getAddresses()
+    const [first] = await createWalletClient({ chain: local, transport }).getAddresses()
     if (!first) throw new Error('anvil returned no accounts')
     payer = first
-    payerWallet = createWalletClient({ chain: foundry, transport, account: payer })
+    payerWallet = createWalletClient({ chain: local, transport, account: payer })
   })
 
   afterAll(() => anvil?.stop())
@@ -69,14 +71,14 @@ describe('bookDeposit', () => {
       abi: mockTgbpAbi,
       bytecode: mockTgbpBytecode,
       account: payer,
-      chain: foundry,
+      chain: local,
     })
     const { contractAddress } = await publicClient.waitForTransactionReceipt({ hash })
     if (!contractAddress) throw new Error('MockTgbp did not deploy')
     token = {
       ...TGBP_BASE_SEPOLIA,
       chain: 'anvil',
-      chainId: foundry.id,
+      chainId: local.id,
       address: getAddress(contractAddress),
     }
     const minted = await payerWallet.writeContract({
@@ -85,11 +87,11 @@ describe('bookDeposit', () => {
       functionName: 'mint',
       args: [payer, 10n * 10n ** 18n],
       account: payer,
-      chain: foundry,
+      chain: local,
     })
     await publicClient.waitForTransactionReceipt({ hash: minted })
 
-    fake = fakeFacilitator(`eip155:${foundry.id}`)
+    fake = fakeFacilitator(`eip155:${local.id}`)
     const restaurantOptions = {
       name: 'Harbour Kitchen',
       payTo: RESTAURANT_PAY_TO,

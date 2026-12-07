@@ -209,12 +209,17 @@ export function createTgbpClient(options: TgbpClientOptions) {
         ),
     },
     /**
-     * Screen an address before you send it tGBP. Creates no record, so it is retried. A testnet
-     * or a chain the API does not screen answers 422 `unsupported_network`, and the API answers
-     * the same address from its cache for an hour.
+     * Screen an address before you send it tGBP. Creates no record, so it is retried, unless
+     * `retry: false` asks for one attempt. A testnet or a chain the API does not screen answers
+     * 422 `unsupported_network`, and the API answers the same address from its cache for an hour.
      */
-    screenAddress: (body: AddressScreeningRequest) =>
-      post<AddressScreeningResponse>('/api/v1/clients/me/address-screenings', {}, body, true),
+    screenAddress: (body: AddressScreeningRequest, opts: { retry?: boolean } = {}) =>
+      post<AddressScreeningResponse>(
+        '/api/v1/clients/me/address-screenings',
+        {},
+        body,
+        opts.retry ?? true,
+      ),
   }
 }
 
