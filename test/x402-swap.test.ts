@@ -1072,7 +1072,8 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     })
     const caller = new AbortController()
     const reason = { why: 'gave up' }
-    const guard = guardFor()
+    // A tGBP payment on Base mainnet screens its payee, and no API is configured to screen it.
+    const guard = guardFor(policy({ swapToUsdc: true, allowUnscreenedPayee: true }))
     const aborting: SpendGuard = {
       ...guard,
       authorize: async (request, signal) => {
