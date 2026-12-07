@@ -165,7 +165,9 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
       // No settled-payment cache: the voucher watermark refuses a repeat, as the spec requires.
       // Only a chain write waits in the queue; a voucher commit touches storage alone.
       const run = () => facilitator.settle(paymentPayload, paymentRequirements)
-      const result = writesChain(paymentPayload) ? await deps.serialize(run) : await run()
+      const result = writesChain(paymentPayload, paymentRequirements)
+        ? await deps.serialize(run)
+        : await run()
       logSettlement(paymentRequirements, result, false)
       return json(200, redact(result))
     }
@@ -192,10 +194,15 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
   }
 }
 
-/** A batch-settlement settle that sends a transaction: anything but a voucher commit or a cancel. */
-function writesChain(paymentPayload: PaymentPayload): boolean {
+/**
+ * A batch-settlement settle that may send a transaction. Only a managed voucher
+ * commit, or a managed deposit's cancel, touches storage alone; any other
+ * payload, even one marked cancel, goes to the library and may write to the chain.
+ */
+function writesChain(paymentPayload: PaymentPayload, requirements: PaymentRequirements): boolean {
+  if (requirements.extra?.voucherManager !== 'facilitator') return true
   const inner = (paymentPayload.payload ?? {}) as { type?: unknown; cancel?: unknown }
-  return inner.type !== 'voucher' && inner.cancel !== true
+  return !(inner.type === 'voucher' || (inner.type === 'deposit' && inner.cancel === true))
 }
 
 /** `GET /batch-settlement/unsettled?payTo=0x…`: the seller's payments not yet settled, for the bearer token only. */

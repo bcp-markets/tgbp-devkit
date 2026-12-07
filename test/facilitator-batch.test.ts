@@ -8,6 +8,7 @@
  */
 import type { PaymentPayload, PaymentRequirements, SettleResponse } from '@x402/core/types'
 import type { BatchSettlementFacilitatorEvmSigner, ChannelConfig } from '@x402/evm'
+import { computeChannelId } from '@x402/evm/batch-settlement'
 import { BatchSettlementEvmScheme } from '@x402/evm/batch-settlement/facilitator'
 import { type Address, concat, getAddress, type Hex, pad, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
@@ -79,8 +80,7 @@ function memoryStorage(): FacilitatorStorage & { map: Map<string, unknown> } {
 type ChainChannel = { balance: bigint; totalClaimed: bigint; withdrawRequestedAt: number }
 
 function channel(payer: Address, receiver = SELLER, n = 1): ChannelConfig & { id: Hex } {
-  return {
-    id: pad(`0x${payer.slice(-8)}${receiver.slice(-4)}0${n}`, { size: 32 }),
+  const config: ChannelConfig = {
     payer,
     payerAuthorizer: payer,
     receiver,
@@ -89,6 +89,8 @@ function channel(payer: Address, receiver = SELLER, n = 1): ChannelConfig & { id
     withdrawDelay: WITHDRAW_DELAY_SECS,
     salt: concat([pad(`0x0${n}`, { size: 12 }), REFUND_KEY]),
   }
+  // The real id, so a claim's rows map to the records they name.
+  return { ...config, id: computeChannelId(config, NETWORK) }
 }
 
 function requirements(
@@ -142,6 +144,8 @@ let chain: Map<Hex, ChainChannel>
 let clock: number
 let wakes: number[]
 let alerts: string[]
+/** Claimed into each seller's escrow balance and not yet swept out, as the contract keeps it. */
+let unswept: Map<string, bigint>
 let failClaims: (claims: Array<{ voucher: { channel: { payer: string } } }>) => boolean
 let verifySpy: MockInstance<BatchSettlementEvmScheme['verify']>
 let settleSpy: MockInstance<BatchSettlementEvmScheme['settle']>
@@ -151,18 +155,23 @@ beforeEach(() => {
   clock = 1_000_000
   wakes = []
   alerts = []
+  unswept = new Map()
   failClaims = () => false
   verifySpy = vi
     .spyOn(BatchSettlementEvmScheme.prototype, 'verify')
     .mockImplementation(async (payload) => {
-      const p = payload.payload as { channelConfig: ChannelConfig & { id: Hex } }
+      const p = payload.payload as {
+        channelConfig: ChannelConfig & { id: Hex }
+        voucher?: { channelId: Hex }
+      }
       const id = p.channelConfig.id
       const c = chain.get(id) ?? { balance: 0n, totalClaimed: 0n, withdrawRequestedAt: 0 }
       return {
         isValid: true,
         payer: p.channelConfig.payer,
         extra: {
-          channelId: id,
+          // The library matches ids in any letter case and echoes the caller's.
+          channelId: p.voucher?.channelId ?? id,
           balance: c.balance.toString(),
           totalClaimed: c.totalClaimed.toString(),
           withdrawRequestedAt: c.withdrawRequestedAt,
@@ -189,12 +198,30 @@ beforeEach(() => {
         }
         for (const c of claims) {
           const state = chain.get(c.voucher.channel.id) as ChainChannel
+          const receiver = c.voucher.channel.receiver
+          const more = BigInt(c.totalClaimed) - state.totalClaimed
+          unswept.set(receiver, (unswept.get(receiver) ?? 0n) + more)
           state.totalClaimed = BigInt(c.totalClaimed)
         }
         return { success: true, transaction: '0xc1a1', network: req.network }
       }
       if (p.type === 'settle') {
-        return { success: true, transaction: '0x5e77', network: req.network, amount: '1' }
+        const amount = unswept.get(p.receiver as string) ?? 0n
+        if (amount === 0n) {
+          return {
+            success: false,
+            errorReason: 'invalid_batch_settlement_evm_nothing_to_settle',
+            transaction: '',
+            network: req.network,
+          }
+        }
+        unswept.delete(p.receiver as string)
+        return {
+          success: true,
+          transaction: '0x5e77',
+          network: req.network,
+          amount: amount.toString(),
+        }
       }
       if (p.type === 'deposit') {
         const config = p.channelConfig as ChannelConfig & { id: Hex }
@@ -298,6 +325,16 @@ async function pay(
   expect(verified.isValid, verified.invalidReason).toBe(true)
   const inner = { ...(pmt.payload as object), pendingId: verified.extra?.pendingId }
   return s.settle({ ...pmt, payload: inner } as PaymentPayload, requirements(price, ch.receiver))
+}
+
+/** The stored rows of what claims paid the seller. */
+function paidRows(s: { storage: ReturnType<typeof memoryStorage> }) {
+  return [...s.storage.map]
+    .filter(([key]) => key.startsWith(`bs:paid:${SELLER}:`))
+    .map(
+      ([, row]) =>
+        row as { at: number; transaction: string; readBack?: boolean; channels: unknown[] },
+    )
 }
 
 function claimCalls(): Array<Array<{ voucher: { channel: ChannelConfig }; totalClaimed: string }>> {
@@ -553,35 +590,80 @@ describe('batch-settlement settle', () => {
     })
   })
 
-  it('records a cooperative refund, whose transaction claims every charge first', async () => {
+  it('refuses a managed refund at verify and settle, and stores and sends nothing', async () => {
     const s = scheme()
     const ch = channel(PAYER_A)
     fund(ch)
     await pay(s, ch, 0n)
-    await pay(s, ch, PENNY)
-    settleSpy.mockImplementationOnce(async (_payload, req) => ({
-      success: true,
-      transaction: '0x4ef0',
-      network: req.network,
-      amount: (98n * PENNY).toString(),
-      extra: {
-        channelState: {
-          channelId: ch.id,
-          balance: (2n * PENNY).toString(),
-          totalClaimed: (2n * PENNY).toString(),
-          withdrawRequestedAt: 0,
-          refundNonce: '1',
-        },
-      },
-    }))
-    const refund = payment(ch, 2n * PENNY, 0n, { type: 'refund' })
-    const settled = await s.settle(refund, requirements(0n))
-    expect(settled).toMatchObject({
-      success: true,
-      transaction: '0x4ef0',
-      extra: { chargeCount: 0, channelState: { chargedCumulativeAmount: (2n * PENNY).toString() } },
-    })
-    expect((await s.unsettled(SELLER)).channels).toEqual([])
+    const before = structuredClone(s.storage.map)
+    const refund = payment(ch, PENNY, 0n, { type: 'refund' })
+    expect((await s.verify(refund, requirements(0n))).invalidReason).toBe(REASONS.managedRefund)
+    expect((await s.settle(refund, requirements(0n))).errorReason).toBe(REASONS.managedRefund)
+    expect(s.storage.map).toEqual(before)
+    expect(settleSpy).not.toHaveBeenCalled()
+  })
+
+  it('refuses a channel id in any letter case but the canonical one, so one voucher is charged once', async () => {
+    const s = scheme()
+    const ch = channel(PAYER_A)
+    fund(ch)
+    const pmt = payment(ch, PENNY, PENNY)
+    expect((await s.settle(pmt, requirements(PENNY))).success).toBe(true)
+    const upper = `0x${ch.id.slice(2).toUpperCase()}`
+    const inner = pmt.payload as { voucher: Record<string, unknown> }
+    const replay = {
+      ...pmt,
+      payload: { ...inner, voucher: { ...inner.voucher, channelId: upper } },
+    }
+    expect((await s.verify(replay as PaymentPayload, requirements(PENNY))).invalidReason).toBe(
+      REASONS.channelIdNotCanonical,
+    )
+    expect((await s.settle(replay as PaymentPayload, requirements(PENNY))).errorReason).toBe(
+      REASONS.channelIdNotCanonical,
+    )
+    expect(s.storage.map.has(`bs:ch:${upper}`)).toBe(false)
+    expect(stored(s, ch)?.charges).toHaveLength(1)
+    expect((await s.unsettled(SELLER)).channels.map((c) => c.unsettled)).toEqual([PENNY.toString()])
+  })
+
+  it('refuses a channel that names another claim authorizer, and stores nothing', async () => {
+    const s = scheme()
+    const other = privateKeyToAccount(generatePrivateKey()).address
+    const ch = { ...channel(PAYER_A), receiverAuthorizer: other }
+    fund(ch)
+    expect((await s.verify(payment(ch, PENNY, PENNY), requirements(PENNY))).invalidReason).toBe(
+      REASONS.receiverAuthorizer,
+    )
+    expect((await s.settle(payment(ch, PENNY, PENNY), requirements(PENNY))).errorReason).toBe(
+      REASONS.receiverAuthorizer,
+    )
+    expect(verifySpy).not.toHaveBeenCalled()
+    expect(s.storage.map.size).toBe(0)
+  })
+
+  it("refuses a caller's claim that names a managed channel, and passes others to the library", async () => {
+    const s = scheme()
+    const managed = channel(PAYER_A)
+    const own = channel(PAYER_B)
+    fund(managed)
+    fund(own)
+    await pay(s, managed, 0n)
+    const claim = (ch: ReturnType<typeof channel>) => {
+      const req = requirements(0n, SELLER, { voucherManager: 'server' })
+      const row = {
+        voucher: { channel: ch, maxClaimableAmount: PENNY.toString() },
+        signature: '0x01',
+        totalClaimed: PENNY.toString(),
+      }
+      return s.settle(
+        { x402Version: 2, accepted: req, payload: { type: 'claim', claims: [row] } } as never,
+        req,
+      )
+    }
+    expect((await claim(managed)).errorReason).toBe(REASONS.channelManaged)
+    expect(claimCalls()).toHaveLength(0)
+    expect((await claim(own)).success).toBe(true)
+    expect(claimCalls()).toHaveLength(1)
   })
 
   it('does not move the claimed total back when a claim lands between the check and the commit', async () => {
@@ -623,69 +705,6 @@ describe('batch-settlement settle', () => {
     const claimLog = logged.mock.calls.find(([tag]) => tag === 'batch-claim')
     expect(JSON.parse(claimLog?.[1] as string)).toMatchObject({ amount: PENNY.toString() })
     expect(chain.get(ch.id)?.totalClaimed).toBe(2n * PENNY)
-  })
-
-  it('sweeps the seller at the next run after a refund claims its charges', async () => {
-    const s = scheme()
-    const ch = channel(PAYER_A)
-    fund(ch)
-    await pay(s, ch, 0n)
-    settleSpy.mockImplementationOnce(async (_payload, req) => ({
-      success: true,
-      transaction: '0x4ef0',
-      network: req.network,
-      amount: (99n * PENNY).toString(),
-      extra: {
-        channelState: {
-          channelId: ch.id,
-          balance: PENNY.toString(),
-          totalClaimed: PENNY.toString(),
-          withdrawRequestedAt: 0,
-          refundNonce: '1',
-        },
-      },
-    }))
-    wakes = []
-    const settled = await s.settle(payment(ch, PENNY, 0n, { type: 'refund' }), requirements(0n))
-    expect(settled.success).toBe(true)
-    expect(wakes).toEqual([clock])
-    expect(sweepCalls()).toEqual([])
-    await s.claimDue(serialize, NETWORK)
-    expect(claimCalls()).toHaveLength(0)
-    expect(sweepCalls()).toEqual([{ type: 'settle', receiver: SELLER, token: TOKEN.address }])
-  })
-
-  it('deletes the record of a channel a refund closes, so nothing is listed or claimed for it', async () => {
-    const s = scheme({ claimAt: PENNY })
-    const ch = channel(PAYER_A)
-    fund(ch)
-    await pay(s, ch, 0n)
-    await pay(s, ch, PENNY)
-    settleSpy.mockImplementationOnce(async (_payload, req) => ({
-      success: true,
-      transaction: '0x4ef0',
-      network: req.network,
-      amount: (98n * PENNY).toString(),
-      extra: {
-        channelState: {
-          channelId: ch.id,
-          balance: '0',
-          totalClaimed: '0',
-          withdrawRequestedAt: 0,
-          refundNonce: '1',
-        },
-      },
-    }))
-    const settled = await s.settle(
-      payment(ch, 2n * PENNY, 0n, { type: 'refund' }),
-      requirements(0n),
-    )
-    expect(settled.success).toBe(true)
-    expect(stored(s, ch)).toBeUndefined()
-    expect((await s.unsettled(SELLER)).channels).toEqual([])
-    await s.claimDue(serialize, NETWORK)
-    expect(claimCalls()).toHaveLength(0)
-    expect(sweepCalls()).toHaveLength(1)
   })
 
   it('checks the payer cap again at the commit, so two payments on two channels cannot both pass it', async () => {
@@ -830,9 +849,9 @@ describe('batch-settlement claims', () => {
         },
       },
     ])
-    expect(
-      settleSpy.mock.calls.some(([p]) => (p.payload as { type: string }).type === 'settle'),
-    ).toBe(false)
+    // The sweep queued before the claim finds nothing claimed, and is dropped.
+    expect(sweepCalls()).toHaveLength(1)
+    expect(s.storage.map.get('bs:sweep')).toEqual([])
 
     // A payment while the claim waits stays unsettled after the retry claims the first.
     await pay(s, ch, PENNY)
@@ -898,7 +917,9 @@ describe('batch-settlement claims', () => {
     pendingClaim()
     await s.claimDue(serialize, NETWORK)
     expect(claimCalls().map((c) => c.length)).toEqual([2])
-    expect(sweepCalls()).toEqual([])
+    // Nothing is claimed yet, so the sweep queued before the claim finds nothing.
+    expect(sweepCalls()).toHaveLength(1)
+    expect(paidRows(s)).toEqual([])
     for (const ch of [a, b]) {
       expect(stored(s, ch)?.lastClaimError).toMatchObject({
         reason: 'settlement_pending',
@@ -917,7 +938,13 @@ describe('batch-settlement claims', () => {
       expect(stored(s, ch)).toMatchObject({ totalClaimed: PENNY.toString(), charges: [] })
       expect(stored(s, ch)?.lastClaimError).toBeUndefined()
     }
-    expect(sweepCalls()).toEqual([{ type: 'settle', receiver: SELLER, token: TOKEN.address }])
+    expect(sweepCalls()).toHaveLength(2)
+    expect(sweepCalls().at(-1)).toEqual({ type: 'settle', receiver: SELLER, token: TOKEN.address })
+    // A claim read back from the chain is recorded with no transaction of its own.
+    expect(paidRows(s).map((r) => [r.transaction, r.readBack, r.channels.length])).toEqual([
+      ['', true, 1],
+      ['', true, 1],
+    ])
   })
 
   it('counts a failed claim of one channel as claimed when the chain shows it landed', async () => {
@@ -940,6 +967,26 @@ describe('batch-settlement claims', () => {
     expect(stored(s, ch)).toMatchObject({ totalClaimed: PENNY.toString(), charges: [] })
     expect(stored(s, ch)?.lastClaimError).toBeUndefined()
     expect(sweepCalls()).toHaveLength(1)
+  })
+
+  it('keeps a row of what each claim and sweep paid the seller, so it outlives the logs', async () => {
+    const s = scheme({ claimAt: 2n * PENNY })
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    await pay(s, ch, PENNY)
+    await s.claimDue(serialize, NETWORK)
+    expect(paidRows(s)).toEqual([
+      {
+        at: clock,
+        transaction: '0xc1a1',
+        channels: [{ channelId: ch.id, from: '0', to: (2n * PENNY).toString() }],
+      },
+    ])
+    const swept = [...s.storage.map].filter(([key]) => key.startsWith(`bs:swept:${SELLER}:`))
+    expect(swept.map(([, row]) => row)).toEqual([
+      { at: clock, transaction: '0x5e77', amount: (2n * PENNY).toString() },
+    ])
   })
 
   it('stops the run on a full settlement queue without counting it as a failed claim', async () => {
@@ -1105,6 +1152,19 @@ describe('handle with batch-settlement', () => {
       post('/settle', { paymentPayload: deposit, paymentRequirements: requirements(PENNY) }),
       d,
     )
+    expect(d.serialize).toHaveBeenCalledTimes(1)
+  })
+
+  it('queues a self-managed deposit even when it is marked cancel', async () => {
+    const s = scheme()
+    const d = deps(s)
+    const deposit = payment(channel(PAYER_A), PENNY, PENNY, {
+      type: 'deposit',
+      deposit: { amount: '500', authorization: {} },
+      cancel: true,
+    })
+    const req = requirements(PENNY, SELLER, { voucherManager: 'server' })
+    await handle(post('/settle', { paymentPayload: deposit, paymentRequirements: req }), d)
     expect(d.serialize).toHaveBeenCalledTimes(1)
   })
 

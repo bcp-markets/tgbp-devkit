@@ -104,7 +104,7 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
   split or resent: the next run reads the channel's claimed total from the chain first. After
   three failures in a row, or any failure while the payer is withdrawing, it posts to
   `ALERT_WEBHOOK_URL`. A sweep that fails three times in a row does the same.
-- **Money moved but not recorded.** If a deposit or refund lands on chain and the facilitator
+- **Money moved but not recorded.** If a deposit lands on chain and the facilitator
   then fails to record it, it logs and alerts with the transaction hash before it answers.
 - **The seller sees what is unsettled.** `GET /batch-settlement/unsettled?payTo=<seller>`
   lists each channel with unsettled payments, each payment (time, amount, running total) and
@@ -119,12 +119,13 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
   86,400 s), so every unsettled payment is claimed before a withdrawal can finish. When a
   payment arrives on a channel with a withdrawal pending, the facilitator refuses it and claims
   what the channel owes at once. Otherwise the time limit claims it, inside half the delay.
-- **Refunds.** A cooperative refund needs the seller's own refund key. The seller's 402 sets
+- **Refunds.** Managed channels bind the seller's refund key now. The seller's 402 sets
   `extra.refundAuthorizer` and the payer packs it into the channel. The facilitator refuses a
   managed channel without one. It does not offer `delegatedRefund`, because one bearer token
-  cannot tell which seller opened a channel. A refund's transaction claims the channel's
-  vouchers first, and the facilitator then sweeps them to the seller. A refund of the whole
-  balance closes the channel, and the facilitator drops its record.
+  cannot tell which seller opened a channel. The contract checks a refund against the
+  facilitator's own key, so the facilitator refuses managed refunds
+  (`invalid_batch_settlement_evm_managed_refund_unsupported`) until it signs them itself after
+  checking the seller's consent. Meanwhile a payer's exit is the timed withdrawal.
 
 ### Choices the spec leaves open
 
@@ -135,8 +136,12 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
 - **No claim attestation.** The spec says a managed facilitator SHOULD record each claim's
   payment counts in an ERC-8021 calldata suffix. It does not do this yet. The count is in each
   `/settle` response (`extra.chargeCount`) and in the unsettled list.
+- **No managed refunds yet.** The facilitator refuses a refund on a managed channel until it
+  signs refunds itself after checking the seller's consent. The channel binds the seller's
+  refund key already, so refunds can be added without new channels. Meanwhile a payer's exit is
+  the timed withdrawal.
 - **No idle-channel refunds.** The facilitator does not refund idle channels on its own. A payer
-  asks for a refund through the seller, or uses the timed withdrawal.
+  uses the timed withdrawal.
 
 ## Go live
 
