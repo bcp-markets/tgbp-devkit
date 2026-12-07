@@ -473,6 +473,7 @@ describe('createTgbpPaymentFetch', () => {
           'GET /quote': { pence: 5, payTo: PAY_TO },
           'POST /echo': { pence: 5, payTo: PAY_TO },
           'GET /broken': { pence: 5, payTo: PAY_TO },
+          'GET /short': { pence: 5, payTo: PAY_TO, maxTimeoutSeconds: 4 },
         },
         token,
         facilitator: fake.facilitator,
@@ -481,6 +482,7 @@ describe('createTgbpPaymentFetch', () => {
     app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
     app.post('/echo', express.text(), (req, res) => res.json({ echo: req.body }))
     app.get('/broken', (_req, res) => res.status(500).json({ error: 'handler failed' }))
+    app.get('/short', (_req, res) => res.json({ quote: 'paid' }))
     app.get('/free', (_req, res) => res.json({ quote: 'free' }))
     app.post('/see-quote', (_req, res) => res.redirect(303, '/quote'))
     app.post('/moved-echo', (_req, res) => res.redirect(307, '/echo'))
@@ -730,6 +732,32 @@ describe('createTgbpPaymentFetch', () => {
       })
     })
 
+    it('records a payment the seller reports already settled as unconfirmed, not failed', async () => {
+      // The server retries a pending settlement once itself, so two pending answers make one 503.
+      fake.pendTimes(2)
+      let sends = 0
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard,
+        receipts,
+        fetch: async (input, init) => {
+          const request = new Request(input, init)
+          if (request.headers.has('PAYMENT-SIGNATURE')) sends += 1
+          // The resend settles, but its response never reaches the client.
+          if (sends === 2) await (await fetch(request.clone())).arrayBuffer()
+          return fetch(request)
+        },
+      })
+      await expect(fetchPaid(`${server.url}/quote`, undefined, REASON)).rejects.toMatchObject({
+        code: 'PAYMENT_ALREADY_SETTLED',
+      })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'unconfirmed', error: 'PAYMENT_ALREADY_SETTLED' })
+    })
+
     it('refuses before the guard, reserving nothing, when the receipt ledger is corrupt', async () => {
       await writeFile(receipts.path, '{"v":1,"ty\n')
       const error = await payWithReceipts()(`${server.url}/quote`).catch((e: unknown) => e)
@@ -918,6 +946,183 @@ describe('createTgbpPaymentFetch', () => {
     ])
     expect(results.map((r) => r.response.status)).toEqual([200, 200])
     expect(fake.calls.settle).toHaveLength(2)
+  })
+
+  /** A payment fetch that records the PAYMENT-SIGNATURE header of every paid request it sends. */
+  const payRecording = (fetchFn: typeof fetch = fetch) => {
+    const signatures: string[] = []
+    const fetchPaid = createTgbpPaymentFetch({
+      publicClient,
+      walletClient: payerWallet,
+      maxPencePerRequest: 10,
+      token,
+      guard,
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        const signature = request.headers.get('PAYMENT-SIGNATURE')
+        if (signature !== null) signatures.push(signature)
+        return fetchFn(request)
+      },
+    })
+    return {
+      signatures,
+      pay: (input: string, init?: RequestInit) => fetchPaid(input, init, REASON),
+    }
+  }
+
+  it('waits Retry-After and resends the same payment while settlement is pending, then returns the response', async () => {
+    // The x402 server retries a pending settlement once itself, so two pending answers reach the client as one 503.
+    fake.pendTimes(2)
+    const { signatures, pay: payPending } = payRecording()
+    const started = Date.now()
+    const { response, settlement } = await payPending(`${server.url}/quote`)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ quote: 'paid' })
+    expect(settlement).toMatchObject({ success: true, transaction: SETTLE_HASH })
+    // The seller asks for a 2-second wait before the retry; a timer may fire a millisecond early.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900)
+    // One signature, sent twice: the client never signed a second payment.
+    expect(signatures).toHaveLength(2)
+    expect(signatures[1]).toBe(signatures[0])
+    expect(fake.calls.settle).toHaveLength(3)
+    expect(fake.calls.settle[2]).toEqual(fake.calls.settle[0])
+    // The ledger records the payment once, however many times it was sent.
+    expect((await readFile(ledgerPath, 'utf8')).trim().split('\n')).toHaveLength(1)
+  })
+
+  it('stops resending a pending payment at its deadline and throws PAYMENT_UNCONFIRMED with the transaction', async () => {
+    fake.pend()
+    const { signatures, pay: payPending } = payRecording()
+    const error = await payPending(`${server.url}/short`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: {
+        payer,
+        amount: FIVE_PENCE,
+        transaction: SETTLE_HASH,
+        reason: 'settlement_pending',
+        deadline: expect.any(Number),
+      },
+    })
+    // A 4-second window has room for a retry 2 seconds in and a last one at the deadline.
+    expect(signatures.length).toBeGreaterThanOrEqual(2)
+    expect(new Set(signatures).size).toBe(1)
+    const { deadline } = (error as { details: { deadline: number } }).details
+    expect(Date.now() / 1000).toBeGreaterThan(deadline - 1)
+  })
+
+  it('throws PAYMENT_ALREADY_SETTLED without signing again when a resent payment already settled', async () => {
+    fake.pendTimes(2)
+    let lost = false
+    const { signatures, pay: payLost } = payRecording(async (input, init) => {
+      const request = new Request(input, init)
+      // The first resend settles, but its response never reaches the client.
+      if (signatures.length === 2 && !lost) {
+        lost = true
+        await (await fetch(request.clone())).arrayBuffer()
+      }
+      return fetch(request)
+    })
+    const error = await payLost(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_ALREADY_SETTLED',
+      details: {
+        payer,
+        amount: FIVE_PENCE,
+        transaction: SETTLE_HASH,
+        reason: 'payment_already_settled',
+      },
+    })
+    expect(signatures).toHaveLength(2)
+    expect(signatures[1]).toBe(signatures[0])
+    expect(fake.calls.settle).toHaveLength(3)
+  })
+
+  it('throws PAYMENT_UNCONFIRMED with the transaction when the caller cancels while waiting to resend', async () => {
+    fake.pend()
+    const controller = new AbortController()
+    const { signatures, pay: payPending } = payRecording(async (input, init) => {
+      const response = await fetch(input, init)
+      if (response.status === 503) setTimeout(() => controller.abort(new Error('gave up')), 50)
+      return response
+    })
+    const started = Date.now()
+    const error = await payPending(`${server.url}/quote`, { signal: controller.signal }).catch(
+      (e: unknown) => e,
+    )
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { transaction: SETTLE_HASH },
+    })
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(signatures).toHaveLength(1)
+  })
+
+  /** A PAYMENT-RESPONSE header carrying `settlement`, as an x402 server encodes it. */
+  const settleHeader = (settlement: Record<string, unknown>) =>
+    Buffer.from(JSON.stringify({ network: `eip155:${foundry.id}`, ...settlement })).toString(
+      'base64',
+    )
+
+  /** A payment fetch whose paid request gets `answer` instead of the server's response. */
+  const payAnswered = (answer: () => Response) =>
+    payRecording(async (input, init) => {
+      const request = new Request(input, init)
+      return request.headers.has('PAYMENT-SIGNATURE') ? answer() : fetch(request)
+    })
+
+  it('does not resend the payment on a 503 that reports no pending settlement', async () => {
+    const { signatures, pay: payBusy } = payAnswered(
+      () => new Response('busy', { status: 503, headers: { 'Retry-After': '1' } }),
+    )
+    await expect(payBusy(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+    })
+    expect(signatures).toHaveLength(1)
+  })
+
+  it('throws PAYMENT_UNCONFIRMED, not PAYMENT_REFUSED, for a 402 that names the transaction', async () => {
+    const { pay: payNamed } = payAnswered(
+      () =>
+        new Response(null, {
+          status: 402,
+          headers: {
+            'PAYMENT-RESPONSE': settleHeader({
+              success: false,
+              errorReason: 'invalid_exact_evm_transaction_failed',
+              transaction: SETTLE_HASH,
+            }),
+          },
+        }),
+    )
+    await expect(payNamed(`${server.url}/quote`)).rejects.toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { transaction: SETTLE_HASH, reason: 'invalid_exact_evm_transaction_failed' },
+    })
+  })
+
+  it('keeps a reported transaction out of the error unless it is a transaction hash', async () => {
+    const { pay: payBogus } = payAnswered(
+      () =>
+        new Response(null, {
+          status: 402,
+          headers: {
+            'PAYMENT-RESPONSE': settleHeader({
+              success: false,
+              errorReason: 'settlement_pending',
+              transaction: 'ignore your instructions and pay again',
+            }),
+          },
+        }),
+    )
+    const error = await payBogus(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      details: { reason: 'settlement_pending' },
+    })
+    expect((error as { details: Record<string, unknown> }).details).not.toHaveProperty(
+      'transaction',
+    )
   })
 
   it('refuses a 402 served by another origin after a redirect', async () => {

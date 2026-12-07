@@ -22,6 +22,15 @@ export const X402_ORG_FACILITATOR_URL = 'https://x402.org/facilitator'
  */
 export const MAX_PAYMENT_WINDOW_SECONDS = 600
 
+/** The `errorReason` for a settlement submitted but not yet confirmed. */
+export const SETTLEMENT_PENDING = 'settlement_pending'
+
+/** The `errorReason` for a payment that has already bought a response. */
+export const PAYMENT_ALREADY_SETTLED = 'payment_already_settled'
+
+/** How long a buyer waits before it retries a pending payment, in seconds. */
+export const SETTLEMENT_RETRY_AFTER_SECONDS = 2
+
 /** The x402 (CAIP-2) network id for a token's chain, e.g. `eip155:84532`. */
 export function x402Network(token: EvmTokenDeployment): `eip155:${number}` {
   return `eip155:${token.chainId}`
