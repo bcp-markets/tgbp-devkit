@@ -13,6 +13,7 @@ export function fakeFacilitator(network: string) {
   let failSettle: string | undefined
   let failSettleTransaction = ''
   let pendSettle = false
+  let pendLeft = 0
   let throwOnSettle: Error | undefined
   const facilitator: FacilitatorClient = {
     getSupported: async () => ({
@@ -29,7 +30,8 @@ export function fakeFacilitator(network: string) {
     settle: async (payload: PaymentPayload, requirements: PaymentRequirements) => {
       calls.settle.push(payload)
       if (throwOnSettle) throw throwOnSettle
-      if (pendSettle) {
+      if (pendSettle || pendLeft > 0) {
+        pendLeft -= 1
         return {
           success: false,
           errorReason: 'settlement_pending',
@@ -58,6 +60,8 @@ export function fakeFacilitator(network: string) {
     },
     /** Settlement answers "pending" until called with false. */
     pend: (on = true) => (pendSettle = on),
+    /** The next `times` settlements answer "pending"; later ones settle. */
+    pendTimes: (times: number) => (pendLeft = times),
     /** Settlement throws, as a facilitator that times out does, until called with undefined. */
     throwOnSettle: (error: Error | undefined) => (throwOnSettle = error),
   }

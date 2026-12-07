@@ -34,7 +34,10 @@ import { assertCanTransfer } from '../evm/checks.js'
 import type { EvmTokenDeployment } from '../registry/index.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
+  PAYMENT_ALREADY_SETTLED,
   penceToBaseUnits,
+  SETTLEMENT_PENDING,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
   TGBP_BASE_SEPOLIA,
   TGBP_EIP712_DOMAIN,
   x402Network,
@@ -139,8 +142,18 @@ export interface TgbpPaymentReceipt {
  * A cancel before the paid request is sent throws the signal's reason, and
  * nothing leaves the process. The guard gets the signal too: a cancel while it
  * waits for the owner's approval stops the wait, records nothing, and frees
- * the queue below for the next call. Once it is sent, any outcome other than a
- * reported settlement throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`.
+ * the queue below for the next call.
+ *
+ * A server whose settlement is still pending answers 503 with `Retry-After`
+ * and `settlement_pending`. The client waits as told and resends the same
+ * signed payment, never a new one, until the payment settles or its deadline
+ * leaves no time for another retry. Then it throws `PAYMENT_UNCONFIRMED` with
+ * the pending `details.transaction`. A server that answers 402
+ * `payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the payment went
+ * through, but this call got no response for it. Do not pay for it again.
+ *
+ * Once the paid request is sent, any other outcome than a reported settlement
+ * throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`, a cancel included.
  * Neither proves the payment did not happen: the signature stays valid until
  * `details.deadline`. Retrying before then may pay twice, so check the payer's
  * balance or wait for the deadline first.
@@ -372,26 +385,62 @@ export function createTgbpPaymentFetch({
       deadline: signedDeadline(payload) ?? Math.floor(Date.now() / 1000) + offer.maxTimeoutSeconds,
     }
 
-    // The request the server priced: a redirect may have changed its method, body and headers.
-    const paid = new Request(url, {
-      method: first.method,
-      headers: first.headers,
-      body: first.body,
-      // A redirect would carry the signed payment to wherever it points.
-      redirect: 'error',
-      // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED below.
-      signal: request.signal,
-    })
-    for (const [name, value] of Object.entries(http.encodePaymentSignatureHeader(payload))) {
-      paid.headers.set(name, value)
+    // Encoded once: every retry of a pending settlement resends these exact headers, never a new signature.
+    const paymentHeaders = http.encodePaymentSignatureHeader(payload)
+    // The last settlement transaction the server named while the payment was pending, or ''.
+    let transaction = ''
+    const sendPaid = async (): Promise<Response> => {
+      // The request the server priced: a redirect may have changed its method, body and headers.
+      const paid = new Request(url, {
+        method: first.method,
+        headers: first.headers,
+        body: first.body,
+        // A redirect would carry the signed payment to wherever it points.
+        redirect: 'error',
+        // An abort once the paid request is sent surfaces as PAYMENT_UNCONFIRMED.
+        signal: request.signal,
+      })
+      for (const [name, value] of Object.entries(paymentHeaders)) paid.headers.set(name, value)
+      try {
+        return await fetchFn(paid)
+      } catch (cause) {
+        throw unconfirmed(
+          `the paid request to ${url} failed`,
+          withTransaction(signed, transaction),
+          cause,
+        )
+      }
     }
+
     // A signature that never leaves the process pays nothing, even through a fetch that ignores the signal.
     request.signal.throwIfAborted()
-    let response: Response
-    try {
-      response = await fetchFn(paid)
-    } catch (cause) {
-      throw unconfirmed(`the paid request to ${url} failed`, signed, cause)
+    let response = await sendPaid()
+    // While the server reports the settlement pending, wait as told and send the same payment again.
+    for (;;) {
+      const pendingAnswer = readPending(response, http)
+      if (pendingAnswer === undefined) break
+      transaction = pendingAnswer.transaction || transaction
+      const wait = retryAfterSeconds(response.headers.get('Retry-After'))
+      // The response carries nothing the client uses, so a failure to cancel it changes nothing.
+      await response.body?.cancel().catch(() => undefined)
+      // Permit2 refuses the transfer after the deadline, so a retry then can only repeat the answer.
+      if (Date.now() / 1000 + wait > signed.deadline) {
+        throw unconfirmed(
+          `${url} still reports the payment settling at its deadline`,
+          { ...withTransaction(signed, transaction), reason: SETTLEMENT_PENDING, response },
+          undefined,
+        )
+      }
+      try {
+        await sleep(wait * 1000, request.signal)
+      } catch (cause) {
+        throw unconfirmed(
+          `the wait to resend a pending payment to ${url} was cancelled`,
+          withTransaction(signed, transaction),
+          cause,
+        )
+      }
+      response = await sendPaid()
     }
 
     if (response.status === 402) {
@@ -412,6 +461,13 @@ export function createTgbpPaymentFetch({
         } catch {
           // No settlement header either; `cause` keeps the first parse error.
         }
+      }
+      if (reason === PAYMENT_ALREADY_SETTLED) {
+        throw new TgbpKitError(
+          'PAYMENT_ALREADY_SETTLED',
+          `${url} reports this payment already settled and bought a response this call did not receive; do not pay for it again`,
+          { details: { ...withTransaction(signed, transaction), reason, response } },
+        )
       }
       throw new TgbpKitError(
         'PAYMENT_REFUSED',
@@ -811,6 +867,71 @@ function unconfirmed(
     `${message}; the signed payment may still settle until its deadline, so check the payer's balance before retrying`,
     { cause, details },
   )
+}
+
+/** `details` with the pending settlement's transaction hash, once the server has named one. */
+function withTransaction(
+  details: Record<string, unknown>,
+  transaction: string,
+): Record<string, unknown> {
+  return transaction === '' ? details : { ...details, transaction }
+}
+
+/**
+ * The settlement a 503 reports as still pending, or undefined for any other
+ * answer. Its transaction is the server's unvalidated string, or ''.
+ */
+function readPending(
+  response: Response,
+  http: x402HTTPClient,
+): { transaction: string } | undefined {
+  if (response.status !== 503) return undefined
+  let settlement: SettleResponse
+  try {
+    settlement = http.getPaymentSettleResponse((name) => response.headers.get(name))
+  } catch {
+    // A 503 without a readable settlement is not a pending payment; the caller reports it.
+    return undefined
+  }
+  if (settlement?.errorReason !== SETTLEMENT_PENDING) return undefined
+  const transaction = settlement.transaction
+  return { transaction: typeof transaction === 'string' ? (clip(transaction) ?? '') : '' }
+}
+
+/**
+ * The wait a `Retry-After` header asks for, in seconds: delay-seconds or an
+ * HTTP date. A missing or unreadable header waits the seller default. The
+ * wait is at least a second, so a server cannot make the client resend in a
+ * tight loop.
+ */
+function retryAfterSeconds(header: string | null, now = Date.now()): number {
+  let seconds = SETTLEMENT_RETRY_AFTER_SECONDS
+  if (header !== null && /^\s*\d+\s*$/.test(header)) {
+    seconds = Number(header)
+  } else if (header !== null) {
+    const date = Date.parse(header)
+    if (Number.isFinite(date)) seconds = (date - now) / 1000
+  }
+  return Math.max(1, seconds)
+}
+
+/** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function minBigInt(a: bigint, b: bigint): bigint {

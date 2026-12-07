@@ -48,9 +48,15 @@ export type TgbpErrorCode =
   /**
    * The client signed an x402 payment, but the server reported no matching settlement. The
    * payment may still settle until `details.deadline` (Unix seconds): check the payer's balance
-   * before retrying, because a retry may pay twice.
+   * before retrying, because a retry may pay twice. A payment still pending at its deadline
+   * carries the pending `details.transaction`: check that hash on chain.
    */
   | 'PAYMENT_UNCONFIRMED'
+  /**
+   * The x402 server says this payment already settled and bought a response, which this call
+   * did not receive. The payment went through: do not pay for the same request again.
+   */
+  | 'PAYMENT_ALREADY_SETTLED'
   /**
    * The test tGBP faucet sent nothing. `details.reason` says why; a rate limit also carries
    * `details.retryAfterSeconds`.

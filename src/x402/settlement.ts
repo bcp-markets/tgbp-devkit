@@ -10,16 +10,18 @@ import type {
 } from '@x402/core/types'
 import { SettleError } from '@x402/core/types'
 
-import { MAX_PAYMENT_WINDOW_SECONDS } from './token.js'
+import {
+  MAX_PAYMENT_WINDOW_SECONDS,
+  PAYMENT_ALREADY_SETTLED,
+  SETTLEMENT_PENDING,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
+} from './token.js'
 
-/** The `errorReason` for a settlement submitted but not yet confirmed. */
-export const SETTLEMENT_PENDING = 'settlement_pending'
-
-/** The `errorReason` for a payment that has already bought a response. */
-export const PAYMENT_ALREADY_SETTLED = 'payment_already_settled'
-
-/** How long a buyer waits before it retries a pending payment, in seconds. */
-export const SETTLEMENT_RETRY_AFTER_SECONDS = 2
+export {
+  PAYMENT_ALREADY_SETTLED,
+  SETTLEMENT_PENDING,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
+} from './token.js'
 
 // A record outlives its payment's deadline by this much. Permit2 refuses a
 // transfer after its deadline, so by then a pending settlement has landed or
