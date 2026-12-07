@@ -567,7 +567,8 @@ is what the payer signed for. A receipt's settled outcome records the reported a
 
 Under upto the payer trusts the seller to report usage honestly: the seller can charge any amount
 up to the signed maximum, and only to its own `payTo`. A payment that charged nothing leaves its
-signature unused, so it stays valid until its deadline.
+signature unused, so it stays valid until its deadline. Run an upto seller as one process: the
+record that makes a retry settle the first attempt's usage lives in that process.
 
 A seller whose settlement is still pending answers 503 with `Retry-After`. The client waits as
 told and resends the same signed payment, never a new one, until it settles or reaches the

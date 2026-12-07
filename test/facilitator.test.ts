@@ -242,6 +242,27 @@ describe('handle', () => {
     log.mockRestore()
   })
 
+  it('settles again after an upto charge of zero, which moved nothing and is not remembered', async () => {
+    const facilitator = fakeFacilitator()
+    facilitator.settle.mockResolvedValueOnce({
+      success: true,
+      transaction: '',
+      network: 'eip155:8453',
+      amount: '0',
+    })
+    const shared = deps({}, facilitator)
+    const body = { paymentPayload: payload, paymentRequirements: requirements() }
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    expect(await (await handle(post('/settle', body), shared)).json()).toMatchObject({
+      success: true,
+      amount: '0',
+    })
+    await handle(post('/settle', body), shared)
+    expect(facilitator.settle).toHaveBeenCalledTimes(2)
+    log.mockRestore()
+  })
+
   it('settles again after a failed settlement, which it does not remember', async () => {
     const facilitator = fakeFacilitator()
     facilitator.settle.mockResolvedValueOnce({

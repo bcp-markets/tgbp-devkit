@@ -393,12 +393,20 @@ describe('tgbpPaymentMiddleware upto', () => {
     const app = express()
     app.use(
       tgbpPaymentMiddleware({
-        routes: { 'GET /metered': { pence: 5, payTo: PAY_TO, scheme: 'upto' } },
+        routes: {
+          'GET /metered': { pence: 5, payTo: PAY_TO, scheme: 'upto' },
+          'GET /fixed': { pence: 5, payTo: PAY_TO },
+        },
         facilitator: fake.facilitator,
       }),
     )
     app.get('/metered', (_req, res) => {
       if (usage !== undefined) setTgbpUsage(res, usage)
+      res.json({ rows: 3 })
+    })
+    // A seller mistake: usage reported on an exact route.
+    app.get('/fixed', (_req, res) => {
+      setTgbpUsage(res, 3)
       res.json({ rows: 3 })
     })
     server = await serve(app)
@@ -430,6 +438,21 @@ describe('tgbpPaymentMiddleware upto', () => {
       ],
       extensions: { eip2612GasSponsoring: expect.any(Object) },
     })
+  })
+
+  it('names setTgbpUsage in the seller log when an exact route reports usage', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await fetch(`${server.url}/fixed`, {
+        headers: { 'PAYMENT-SIGNATURE': await paymentFor(`${server.url}/fixed`) },
+      })
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining('exact route reported usage with setTgbpUsage'),
+        expect.objectContaining({ usage: THREE_PENCE.toString(), maximum: FIVE_PENCE.toString() }),
+      )
+    } finally {
+      logged.mockRestore()
+    }
   })
 
   it('settles the usage the handler reports, below the signed maximum', async () => {

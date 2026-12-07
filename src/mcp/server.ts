@@ -560,6 +560,10 @@ export function createTgbpMcpServer(options: TgbpMcpServerOptions): McpServer {
           }
           const payment = {
             amount: formatAmount(paid.amount, decimals),
+            // Under upto, amount is what the seller reported charging and maximum what was signed for.
+            ...(paid.maximum === undefined
+              ? {}
+              : { maximum: formatAmount(paid.maximum, decimals) }),
             payTo: paid.payTo,
             transaction: paid.settlement.transaction,
             network: paid.settlement.network,

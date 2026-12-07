@@ -210,7 +210,9 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
       const done = await deps.settled.get(key)
       if (done) return { result: done, cached: true }
       const fresh = await facilitator.settle(paymentPayload, paymentRequirements)
-      if (fresh.success) await deps.settled.set(key, fresh)
+      // An upto charge of zero moves nothing and leaves the payment unspent, so it is not kept:
+      // a later settle of the same payment must charge its usage.
+      if (fresh.success && fresh.transaction !== '') await deps.settled.set(key, fresh)
       return { result: fresh, cached: false }
     })
     logSettlement(paymentRequirements, result, cached)
@@ -301,6 +303,8 @@ function logSettlement(
       asset: requirements.asset,
       payTo: requirements.payTo,
       amount: requirements.amount,
+      // Under upto the facilitator reports what it charged, which a retry can name differently.
+      settledAmount: result.amount,
       payer: result.payer,
       transaction: result.transaction,
       errorReason: result.errorReason,

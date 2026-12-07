@@ -277,28 +277,43 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 
 /**
  * The requirements to settle, with an upto charge above the signed maximum cut
- * to the maximum: the facilitator would refuse it, and the buyer already has
- * the response. The payment's `accepted` terms matched the route's, so its
- * amount is the route's maximum.
+ * to the maximum. The facilitator would refuse it, and the buyer would get
+ * nothing for work the route has done; the payer signed for the maximum. The
+ * library matched the payment's `accepted` terms to the route's, and verify
+ * checks the signature against them, so its amount is the route's maximum.
+ * An exact route's charge is its price: a reported usage there makes the
+ * facilitator refuse every payment, so the seller's log names the cause.
  */
 function cappedAtSigned(
   payment: PaymentPayload,
   requirements: PaymentRequirements,
 ): PaymentRequirements {
   const maximum = payment.accepted?.amount
-  if (
-    requirements.scheme !== 'upto' ||
-    !/^\d+$/.test(requirements.amount) ||
-    typeof maximum !== 'string' ||
-    !/^\d+$/.test(maximum) ||
-    BigInt(requirements.amount) <= BigInt(maximum)
-  ) {
+  if (!/^\d+$/.test(requirements.amount) || typeof maximum !== 'string' || !/^\d+$/.test(maximum)) {
     return requirements
   }
-  console.error('tGBP x402: reported usage is above the signed maximum; charging the maximum', {
+  const context = {
+    key: paymentKey(payment),
+    payTo: requirements.payTo,
     usage: requirements.amount,
     maximum,
-  })
+  }
+  if (requirements.scheme === 'exact') {
+    if (BigInt(requirements.amount) !== BigInt(maximum)) {
+      console.error(
+        'tGBP x402: an exact route reported usage with setTgbpUsage; the facilitator will refuse the payment',
+        context,
+      )
+    }
+    return requirements
+  }
+  if (requirements.scheme !== 'upto' || BigInt(requirements.amount) <= BigInt(maximum)) {
+    return requirements
+  }
+  console.error(
+    'tGBP x402: reported usage is above the signed maximum; charging the maximum',
+    context,
+  )
   return { ...requirements, amount: maximum }
 }
 

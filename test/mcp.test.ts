@@ -1007,7 +1007,7 @@ describe('tgbp_x402_pay', () => {
       status: 200,
       body: JSON.stringify({ quote: 'paid' }),
       truncated: false,
-      paid: { amount: '0.05', payTo: PAY_TO, transaction: SETTLE_HASH },
+      paid: { amount: '0.05', maximum: '0.05', payTo: PAY_TO, transaction: SETTLE_HASH },
     })
     expect(fake.calls.settle).toHaveLength(1)
     const [entry] = (await ledger()).trim().split('\n')

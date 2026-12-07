@@ -31,6 +31,9 @@ transaction; see [Batch settlement](#batch-settlement).
 - **Reads from the gas key.** The upto proxy lets only the facilitator a payment names settle it,
   and the library simulates each settlement with a read before it sends it. `facilitatorSigner`
   sends those reads from the gas key; a read from no address fails as `UnauthorizedFacilitator`.
+- **Upto charges of zero are not remembered.** A settled payment is remembered by its payload, so
+  a repeat returns the same answer. An upto charge of zero moves nothing and leaves the payment
+  unspent, so a later settle of the same payment charges its usage instead.
 - **Low-gas alert.** Every 15 minutes a cron trigger reads the key's ETH balance. Below
   `MIN_GAS_ETH` (0.001 ETH) it posts `{"text": "…"}` to `ALERT_WEBHOOK_URL` and logs an error.
   It repeats at most every 6 hours while the balance stays low; a top-up re-arms it.
