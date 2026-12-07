@@ -91,8 +91,10 @@ console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; u
       request returns. That outcome record names the receipt it closes in <code>receipt</code>,
       and says <code>settled</code> with the transaction hash the server reported,
       <code>failed</code> with the error code, or <code>unconfirmed</code> when the payment was
-      sent and the kit could not tell whether it settled. The kit checks that it can write a
-      receipt before the guard decides, and signs nothing without one.
+      sent and the kit could not tell whether it settled. Before the guard decides, the kit
+      checks that it holds the ledger's key and can open the ledger to append, and it signs
+      nothing without a receipt. A write that still fails after the guard decided leaves the
+      payment counted against the caps, unsigned.
     </p>
     <p>
       A <code>failed</code> or <code>unconfirmed</code> payment that was signed carries its
@@ -125,8 +127,10 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
       to catch that.
     </p>
     <p>
-      The kit refuses to add to a receipt ledger with a line it cannot read, and refuses to make
-      a new key for a ledger that already holds records. Either way every payment is refused
+      A missing file verifies as empty, so compare <code>records</code> and <code>head</code>
+      with values you kept. The kit refuses to add to a receipt ledger with a line it cannot
+      read or a line signed by another key, and refuses to make a new key for a ledger that
+      already holds records. Either way every payment is refused
       with <code>rule: "receipts"</code>. To go on, move the ledger aside, keep it as evidence,
       and let the kit start a new one.
     </p>

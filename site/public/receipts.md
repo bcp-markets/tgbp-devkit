@@ -26,7 +26,7 @@ console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; u
 
 ## Two records per payment
 
-The receipt is written when the guard decides, before anything is signed. A refused payment ends there, with `outcome: "refused"` and the rule that refused it. An allowed payment gets `outcome: "authorized"`, and a second record follows once the paid request returns. That outcome record names the receipt it closes in `receipt`, and says `settled` with the transaction hash the server reported, `failed` with the error code, or `unconfirmed` when the payment was sent and the kit could not tell whether it settled. The kit checks that it can write a receipt before the guard decides, and signs nothing without one.
+The receipt is written when the guard decides, before anything is signed. A refused payment ends there, with `outcome: "refused"` and the rule that refused it. An allowed payment gets `outcome: "authorized"`, and a second record follows once the paid request returns. That outcome record names the receipt it closes in `receipt`, and says `settled` with the transaction hash the server reported, `failed` with the error code, or `unconfirmed` when the payment was sent and the kit could not tell whether it settled. Before the guard decides, the kit checks that it holds the ledger's key and can open the ledger to append, and it signs nothing without a receipt. A write that still fails after the guard decided leaves the payment counted against the caps, unsigned.
 
 A `failed` or `unconfirmed` payment that was signed carries its `deadline`, and may still settle until then. The spend guard counts every allowed payment against its caps whatever the outcome, so the spend ledger may overstate the day's spend but never understate it.
 
@@ -46,7 +46,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
 
 Lines removed from the end leave a shorter chain that still verifies. Keep the `head` from an earlier check, or a receipt id and signature the tool returned, to catch that.
 
-The kit refuses to add to a receipt ledger with a line it cannot read, and refuses to make a new key for a ledger that already holds records. Either way every payment is refused with `rule: "receipts"`. To go on, move the ledger aside, keep it as evidence, and let the kit start a new one.
+A missing file verifies as empty, so compare `records` and `head` with values you kept. The kit refuses to add to a receipt ledger with a line it cannot read or a line signed by another key, and refuses to make a new key for a ledger that already holds records. Either way every payment is refused with `rule: "receipts"`. To go on, move the ledger aside, keep it as evidence, and let the kit start a new one.
 
 ## The fields, and Mastercard Verifiable Intent
 

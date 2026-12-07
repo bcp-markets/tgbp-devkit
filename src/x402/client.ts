@@ -316,7 +316,7 @@ export function createTgbpPaymentFetch({
     } catch (error) {
       if (receipts && receipt) {
         // A failure to record the outcome must not hide why the payment failed.
-        await receipts.recordOutcome(failedOutcome(receipt.id, error)).then(
+        await receipts.recordOutcome(failedOutcome(receipt.id, error, request.signal)).then(
           (outcome) =>
             annotate(error, {
               receipt: { id: receipt.id, sig: receipt.sig, outcomeSig: outcome.sig },
@@ -739,12 +739,15 @@ function annotate(error: unknown, extra: Record<string, unknown>): void {
  * paid request is sent throws the signal's reason, recorded as `CANCELLED`; once sent, the kit
  * reports it as `PAYMENT_UNCONFIRMED`.
  */
-function failedOutcome(receipt: string, error: unknown): OutcomeFields {
+function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): OutcomeFields {
   let code = 'ERROR'
   let deadline: unknown
   if (isTgbpKitError(error)) {
     code = error.code
     deadline = error.details.deadline
+  } else if (signal.aborted && error === signal.reason) {
+    // The caller's own reason, whatever it is: a cancel names no error of the kit's.
+    code = 'CANCELLED'
   } else {
     const name = (error as { name?: unknown } | null)?.name
     if (name === 'AbortError' || name === 'TimeoutError') code = 'CANCELLED'

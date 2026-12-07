@@ -213,6 +213,21 @@ describe('ReceiptLedger', () => {
     await expect(fresh.ready()).rejects.toThrow('is missing')
   })
 
+  it('refuses to extend a ledger signed by another key', async () => {
+    await ledger.recordReceipt(FIELDS)
+    const other = new ReceiptLedger({ path: ledger.path, keyPath: join(dir, 'other-key.pem') })
+    const { privateKey } = generateKeyPairSync('ed25519')
+    await writeFile(other.keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }) as string)
+    await expect(other.recordReceipt(FIELDS)).rejects.toThrow('signed by another key')
+    await expect(other.ready()).rejects.toThrow('signed by another key')
+  })
+
+  it('refuses at the preflight while another process holds the ledger lock', async () => {
+    const held = new ReceiptLedger({ path: ledger.path, keyPath: ledger.keyPath, lockWaitMs: 50 })
+    await writeFile(`${ledger.path}.lock`, '')
+    await expect(held.ready()).rejects.toThrow('lock')
+  })
+
   it('records an unconfirmed outcome with its deadline', async () => {
     const receipt = await ledger.recordReceipt(FIELDS)
     await ledger.recordOutcome({
@@ -222,7 +237,7 @@ describe('ReceiptLedger', () => {
       deadline: 1_800_000_000,
     })
     expect(await ledger.receipts()).toMatchObject([
-      { outcome: 'unconfirmed', error: 'PAYMENT_UNCONFIRMED' },
+      { outcome: 'unconfirmed', error: 'PAYMENT_UNCONFIRMED', deadline: 1_800_000_000 },
     ])
     expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({ ok: true })
   })

@@ -115,6 +115,8 @@ export interface Receipt extends Omit<ReceiptRecord, 'outcome'> {
   outcome: ReceiptOutcome | 'authorized'
   transaction_id?: string
   error?: string
+  /** A failed or unconfirmed payment may still settle until then. */
+  deadline?: number
   /** The outcome record's signature. */
   outcome_sig?: string
 }
@@ -173,12 +175,17 @@ export class ReceiptLedger {
   }
 
   /**
-   * Throws if a record could not be written now: the key cannot be loaded or made, or the ledger
-   * cannot be read or holds a line that does not parse. Call it before committing to a payment.
+   * Throws if a record could not be written now: the key cannot be loaded or made, the ledger
+   * lock is held past the wait, the ledger cannot be opened for appending, or it holds a line
+   * that does not parse or was signed by another key. Call it before committing to a payment.
    */
   async ready(): Promise<void> {
-    await this.privateKey()
-    await this.records()
+    const kid = receiptKeyId(await this.privateKey())
+    await withFileLock(this.path, 'receipt ledger', this.lockWaitMs, async () => {
+      const handle = await open(this.path, 'a', 0o600)
+      await handle.close()
+      assertOneKey(parseLines(await readLedger(this.path), this.path), kid, this.keyPath)
+    })
   }
 
   /** Writes a receipt and resolves with the signed record once it is synced to disk. */
@@ -227,6 +234,7 @@ export class ReceiptLedger {
             ? {}
             : { transaction_id: outcome.transaction_id }),
           ...(outcome.error === undefined ? {} : { error: outcome.error }),
+          ...(outcome.deadline === undefined ? {} : { deadline: outcome.deadline }),
           outcome_sig: outcome.sig,
         },
       ]
@@ -255,6 +263,7 @@ export class ReceiptLedger {
     return withFileLock(this.path, 'receipt ledger', this.lockWaitMs, async () => {
       // Parsing every line refuses to extend a ledger whose last line is torn or corrupt.
       const lines = parseLines(await readLedger(this.path), this.path)
+      assertOneKey(lines, kid, this.keyPath)
       const refusal = refuse(lines.map(({ record }) => record))
       if (refusal !== undefined) throw new Error(refusal)
       const last = lines.at(-1)
@@ -383,6 +392,19 @@ async function loadOrCreateKey(
     await unlink(temporary).catch(() => {})
   }
   return readKey(keyPath)
+}
+
+/** A ledger signed under two keys could never verify, so a key that did not sign it refuses. */
+function assertOneKey(
+  lines: { record: ReceiptLedgerRecord }[],
+  kid: string,
+  keyPath: string,
+): void {
+  if (lines.some(({ record }) => record.kid !== kid)) {
+    throw new Error(
+      `The receipt ledger was signed by another key than ${keyPath}. Restore the key that signed it, or move the ledger aside to start a new one.`,
+    )
+  }
 }
 
 async function readKey(keyPath: string): Promise<KeyObject> {

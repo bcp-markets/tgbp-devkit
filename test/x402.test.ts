@@ -690,6 +690,8 @@ describe('createTgbpPaymentFetch', () => {
         ...quoteReceipt(guard, 'firstPayment'),
         outcome: 'failed',
         error: 'PAYMENT_REFUSED',
+        // The signed payment stays valid until then, so it may still settle.
+        deadline: expect.any(Number),
         prev_hash: null,
         outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
       })
@@ -736,7 +738,7 @@ describe('createTgbpPaymentFetch', () => {
       expect((await guard.budget()).spent).toBe('0')
     })
 
-    it('signs nothing when the receipt cannot be written, and keeps the reserved spend', async () => {
+    it('refuses before the guard, reserving nothing, when the receipt ledger cannot be opened', async () => {
       const broken = new ReceiptLedger({
         path: join(dir, 'missing', 'receipts.jsonl'),
         keyPath: join(dir, 'receipt-key.pem'),
@@ -747,7 +749,7 @@ describe('createTgbpPaymentFetch', () => {
       )(`${server.url}/quote`).catch((e: unknown) => e)
       expect(error).toMatchObject({ code: 'SPEND_POLICY_DENIED', details: { rule: 'receipts' } })
       expect(fake.calls.verify).toHaveLength(0)
-      expect((await guard.budget()).spent).toBe('0.05')
+      expect((await guard.budget()).spent).toBe('0')
     })
   })
 
