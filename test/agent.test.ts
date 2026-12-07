@@ -575,7 +575,20 @@ describe('USDC payments and swap records', () => {
     await expect(g.authorize(x402('1'))).resolves.toMatchObject({ amount: '1' })
   })
 
-  it('counts a USDC payment at its pound value, and leaves the swap that buys its USDC out of the daily sum', async () => {
+  /** A record that a swap leg's USDC arrived, or that it ended unconverted. */
+  const swapRecord = (record: 'swap-converted' | 'swap-ended', swapIntentId = 'intent_1') =>
+    ({
+      record,
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '45',
+      swapIntentId,
+      usdc: '50',
+      status: record === 'swap-converted' ? 'converted' : 'expired',
+    }) as const
+
+  it('counts a USDC payment at its pound value, and leaves the swap that buys its USDC out of the daily sum once its USDC arrived', async () => {
     const g = guard({ approver: yes })
     await expect(g.authorize(usdcPayment('40'))).resolves.toMatchObject({
       asset: 'USDC',
@@ -583,8 +596,15 @@ describe('USDC payments and swap records', () => {
       rate: '0.8',
     })
     await g.authorize(swapLeg('45'))
+    // Open, the swap counts: its USDC has not been seen to arrive.
+    await expect(g.budget()).resolves.toMatchObject({ spent: '85' })
+    // Another swap's record, or its own end unconverted, leaves it counted.
+    await g.record?.(swapRecord('swap-converted', 'intent_2'))
+    await g.record?.(swapRecord('swap-ended'))
+    await expect(g.budget()).resolves.toMatchObject({ spent: '85' })
+    await g.record?.(swapRecord('swap-converted'))
     await expect(g.budget()).resolves.toMatchObject({ spent: '40' })
-    expect(await lines()).toMatchObject([
+    expect((await lines()).slice(0, 2)).toMatchObject([
       { action: 'x402', asset: 'USDC', amount: '40', usdc: '50', rate: '0.8' },
       { action: 'swap', amount: '45', swapIntentId: 'intent_1', usdc: '50', rate: '0.8' },
     ])
@@ -611,7 +631,7 @@ describe('USDC payments and swap records', () => {
     )
   })
 
-  it('checks a swap that buys USDC against the caps at its tGBP cost, though it is not counted', async () => {
+  it('checks a swap that buys USDC against the caps at its tGBP cost, and counts it until its USDC arrives', async () => {
     const g = guard({ approver: yes })
     expect(await refusal(g.authorize(swapLeg('100.01')))).toBe('perTransferCap')
     await g.authorize(transfer('100'))
@@ -619,7 +639,50 @@ describe('USDC payments and swap records', () => {
     // 140 spent, so a 20 swap would take the day to 160, over the cap of 150.
     expect(await refusal(g.authorize(swapLeg('20')))).toBe('dailyCap')
     await expect(g.authorize(swapLeg('10'))).resolves.toMatchObject({ action: 'swap' })
+    await expect(g.budget()).resolves.toMatchObject({ spent: '150' })
+    await g.record?.(swapRecord('swap-converted'))
     await expect(g.budget()).resolves.toMatchObject({ spent: '140' })
+  })
+
+  it('refuses a swap that buys USDC without its swap intent, and a ledger line that carries one', async () => {
+    const leg: SpendRequest = {
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '1',
+      usdc: '50',
+      rate: '0.8',
+    }
+    await expect(guard({ approver: yes }).authorize(leg)).rejects.toThrow('malformed swapIntentId')
+    await expect(readFile(ledgerPath)).rejects.toThrow()
+    await writeFile(
+      ledgerPath,
+      `{"at":"${NOW.toISOString()}","day":"2026-10-21","action":"swap","chain":"sepolia","destination":"${ALICE}","amount":"1","usdc":"1"}\n`,
+    )
+    expect(await refusal(guard().authorize(transfer('1')))).toBe('ledger')
+  })
+
+  it('takes a swap-closed record only with its swap intent and a reason', async () => {
+    const closed = {
+      record: 'swap-closed',
+      action: 'swap',
+      chain: 'sepolia',
+      destination: ALICE,
+      amount: '1',
+      swapIntentId: 'intent_1',
+      usdc: '1',
+    } as const
+    await expect(guard().record?.({ ...closed, reason: ' ' })).rejects.toThrow('malformed reason')
+    await expect(
+      guard().record?.({ ...closed, swapIntentId: undefined, reason: 'checked' }),
+    ).rejects.toThrow('malformed swapIntentId')
+    await expect(
+      guard().record?.({ ...closed, reason: 'checked', usdcBefore: '0.0000001' }),
+    ).rejects.toThrow('malformed usdcBefore')
+    await expect(guard().record?.({ ...closed, reason: 'checked' })).resolves.toMatchObject({
+      record: 'swap-closed',
+      reason: 'checked',
+    })
   })
 
   it('refuses a USDC asset on any action but x402, and a ledger line that carries one', async () => {

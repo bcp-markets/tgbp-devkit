@@ -27,7 +27,7 @@ export interface LedgerEntry {
   url?: string
   /** x402 payments only: the price in pence, as a decimal string. */
   pence?: string
-  /** x402 payments only: why the agent paid. */
+  /** x402 payments: why the agent paid. A `swap-closed` record: why the operator closed the swap. */
   reason?: string
   /** x402 payments only: the policy's `x402.services` match the URL paid. */
   service?: string
@@ -46,8 +46,9 @@ export interface LedgerEntry {
   asset?: 'USDC'
   /**
    * USDC payments and the swaps that buy their USDC: the USDC amount, as a decimal string. A swap
-   * that carries it is checked against the caps but left out of the day's spend: its tGBP becomes
-   * USDC the agent still holds, and the payment that spends the USDC counts.
+   * that carries it and its `swapIntentId` is checked against the caps, and counts in the day's
+   * spend until a `swap-converted` record shows its USDC arrived: from then its tGBP is USDC the
+   * agent still holds, and the payment that spends the USDC counts.
    */
   usdc?: string
   /** USDC payments and their swaps: the swap quote's effective rate, as a decimal string. */
@@ -62,10 +63,17 @@ export interface LedgerEntry {
   /** Records only: the swap intent's status when recorded. */
   status?: string
   /**
+   * A swap's `swap-deposited` record, or the `swap-not-ready` record of a deposit that may have
+   * been sent: the payer's USDC balance just before the deposit, as a decimal string. The swap's
+   * USDC has arrived once the balance, plus the USDC payments settled since, reaches it plus the
+   * USDC the swap buys.
+   */
+  usdcBefore?: string
+  /**
    * Set on an entry that records what happened rather than a spend: a swap's tGBP deposit sent, a
-   * swap that had not converted by the seller's deadline, a swap that converted, a swap that ended
-   * without converting, or a USDC payment that settled. A record counts towards no cap, budget or
-   * rate, and no rule checks it.
+   * swap whose USDC had not arrived by the seller's deadline, a swap whose USDC arrived, a swap
+   * that ended without converting, a swap an operator closed, or a USDC payment that settled. A
+   * record counts towards no cap, budget or rate, and no rule checks it.
    */
   record?: LedgerRecord
 }
@@ -75,6 +83,7 @@ export const LEDGER_RECORDS = [
   'swap-not-ready',
   'swap-converted',
   'swap-ended',
+  'swap-closed',
   'settled',
 ] as const
 export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
@@ -214,17 +223,29 @@ export function utcDay(date: Date): string {
 }
 
 /**
- * What `entries` spent on `day`, at `POLICY_DECIMALS`. Records spend nothing. A swap that buys USDC
- * for an x402 payment spends nothing either: its tGBP becomes USDC the agent still holds, and each
- * USDC payment counts at its pound value on the day it is paid.
+ * What `entries` spent on `day`, at `POLICY_DECIMALS`. Records spend nothing. A swap that bought
+ * USDC for an x402 payment spends nothing once a `swap-converted` record shows its USDC arrived:
+ * its tGBP is then USDC the agent still holds, and each USDC payment counts at its pound value on
+ * the day it is paid. Until then, and for good when it ends unconverted or an operator closes it,
+ * the swap counts, so the sum may overstate but never understates.
  */
 export function sumDay(entries: LedgerEntry[], day: string): bigint {
+  const converted = new Set(
+    entries
+      .filter((entry) => entry.record === 'swap-converted' && entry.swapIntentId !== undefined)
+      .map((entry) => entry.swapIntentId),
+  )
   return entries
     .filter(
       (entry) =>
         entry.day === day &&
         entry.record === undefined &&
-        !(entry.action === 'swap' && entry.usdc !== undefined),
+        !(
+          entry.action === 'swap' &&
+          entry.usdc !== undefined &&
+          entry.swapIntentId !== undefined &&
+          converted.has(entry.swapIntentId)
+        ),
     )
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
@@ -247,10 +268,11 @@ function isMandateRef(value: unknown): value is MandateRef {
  * when reading, so a written entry always reads back.
  */
 export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefined {
-  const { action, asset, usdc, rate, swapIntentId, transaction, status, record } = entry
+  const { action, asset, usdc, rate, swapIntentId, transaction, status, record, usdcBefore } = entry
   // Only an x402 payment is paid in USDC.
   if (asset !== undefined && (asset !== 'USDC' || action !== 'x402')) return 'asset'
   if (usdc !== undefined && !isDecimal(usdc, USDC_DECIMALS)) return 'usdc'
+  if (usdcBefore !== undefined && !isDecimal(usdcBefore, USDC_DECIMALS)) return 'usdcBefore'
   if (rate !== undefined && !isDecimal(rate, POLICY_DECIMALS)) return 'rate'
   if (swapIntentId !== undefined && !isSwapIntentId(swapIntentId)) return 'swapIntentId'
   if (
@@ -262,6 +284,12 @@ export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefi
   if (status !== undefined && typeof status !== 'string') return 'status'
   if (record !== undefined && !(LEDGER_RECORDS as readonly unknown[]).includes(record)) {
     return 'record'
+  }
+  // A swap that buys USDC is closed by its swap intent, so a leg without one could never close.
+  if (action === 'swap' && usdc !== undefined && swapIntentId === undefined) return 'swapIntentId'
+  if (record === 'swap-closed') {
+    if (swapIntentId === undefined) return 'swapIntentId'
+    if (typeof entry.reason !== 'string' || entry.reason.trim() === '') return 'reason'
   }
   return undefined
 }

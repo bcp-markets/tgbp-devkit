@@ -21,7 +21,12 @@ import {
   zeroAddress,
 } from 'viem'
 
-import type { SpendGuard, SpendRecord, SpendRequest } from '../agent/guard.js'
+import {
+  MAX_REASON_LENGTH,
+  type SpendGuard,
+  type SpendRecord,
+  type SpendRequest,
+} from '../agent/guard.js'
 import type { LedgerEntry } from '../agent/ledger.js'
 import type { MandateRef } from '../agent/mandates.js'
 import {
@@ -240,10 +245,14 @@ export type TgbpPaymentFetch<Payee extends string = Address> = (
  * quotes the swap and asks the guard about the price's pound value first,
  * which the daily cap counts. It then spends the payer's USDC, and swaps tGBP
  * for any shortfall: the guard checks that swap against the caps at its tGBP
- * cost, but does not count it. A swap that has not converted when the seller's
- * payment window closes throws `SWAP_NOT_READY` and pays nothing. The client
- * keeps one swap open at a time: the next USDC payment settles that swap
- * first, and spends what it delivers, rather than start a second.
+ * cost, and the daily cap counts it until its USDC arrives. A swap's USDC
+ * counts once the payer's balance shows it, not when the swap API reports the
+ * swap converted. A swap whose USDC has not arrived when the seller's payment
+ * window closes throws `SWAP_NOT_READY` and pays nothing. The client keeps one
+ * swap open at a time: the next USDC payment settles that swap first, and
+ * spends what it delivers, rather than start a second. A swap that ended
+ * unconverted after its deposit was sent throws `SWAP_FAILED` until an
+ * operator checks its refund and closes it with `closeSwap`.
  */
 export function createTgbpPaymentFetch({
   publicClient,
@@ -425,10 +434,12 @@ function usdcRail(
 
   /**
    * Makes sure the payer holds `amount` USDC: the USDC it holds counts first, then a swap still
-   * open from an earlier payment, then a new swap of tGBP for the shortfall. Throws
-   * `SWAP_NOT_READY`, paying nothing, when that swap has not converted by `deadline`. Resolves
-   * with the swap intent the USDC came from, undefined when the payer held it already, and why a
-   * record of the swap could not be written, when one could not.
+   * open from an earlier payment, then a new swap of tGBP for the shortfall. A swap's USDC counts
+   * only once it has provably reached the payer, not when the swap API reports it converted.
+   * Throws `SWAP_NOT_READY`, paying nothing, when that USDC has not arrived by `deadline`, and
+   * `SWAP_FAILED` while a swap that ended unconverted after its deposit was sent awaits an
+   * operator's `closeSwap`. Resolves with the swap intent the USDC came from, undefined when the
+   * payer held it already, and why a record of the swap could not be written, when one could not.
    */
   async function holdUsdc({
     swap,
@@ -457,30 +468,44 @@ function usdcRail(
     let recordError: string | undefined
     const open = await openSwap()
     if (open !== undefined) {
-      const { leg, deposit } = open
+      const { leg, deposit, depositSent, ended } = open
       const id = leg.swapIntentId
+      // It ended unconverted after its deposit was sent: only an operator closes it.
+      if (ended !== undefined) throw swapStranded(id, deposit, ended)
       const first = await readIntent(swap, id)
       if (first.status === undefined) {
         throw new TgbpKitError(
           'SWAP_NOT_READY',
-          `Swap intent ${id}, from an earlier payment, cannot be read, so this payment starts no second swap and pays nothing: ${first.error}`,
+          `Swap intent ${id}, from an earlier payment, cannot be read, so this payment starts no second swap and pays nothing: ${first.error}. If the swap API cannot read it for good, ask a human to check the intent and its deposit, then close it with closeSwap.`,
           { details: { swapIntentId: id, ...depositNote(deposit), statusError: first.error } },
         )
       }
       const read =
         first.status === 'active' ? await waitForIntent(swap, id, pollMs, deadline, signal) : first
       if (read.status === 'converted') {
+        const arrival = await awaitDelivery(leg, undefined, deadline, signal, pollMs)
+        if (!arrival.delivered) {
+          const notReady = await tryRecord(
+            swapRecord('swap-not-ready', leg, { transaction: deposit, status: 'converted' }),
+          )
+          throw annotateSwap(swapUndelivered(id, deposit, arrival, signal), recordNote(notReady))
+        }
         recordError = await tryRecord(
           swapRecord('swap-converted', leg, { transaction: deposit, status: read.status }),
         )
-        balance = await usdcBalance()
+        balance = arrival.balance
         if (balance >= amount) return { swapIntentId: id, ...recordNote(recordError) }
-        // It delivered less than this payment needs, so a new swap below buys the rest.
+        // Its USDC arrived, but less than this payment needs is left, so a new swap buys the rest.
       } else if (read.status !== undefined && ENDED_UNCONVERTED.has(read.status)) {
-        const ended = await tryRecord(
+        const endedNote = await tryRecord(
           swapRecord('swap-ended', leg, { transaction: deposit, status: read.status }),
         )
-        throw annotate(swapEnded(id, deposit, read.status), recordNote(ended))
+        throw annotateSwap(
+          depositSent
+            ? swapStranded(id, deposit, read.status)
+            : swapEnded(id, deposit, read.status),
+          recordNote(endedNote),
+        )
       } else {
         // Still converting, or unreadable, when the window closed or the caller cancelled.
         throw swapNotReady(id, deposit, read, signal)
@@ -493,6 +518,8 @@ function usdcRail(
       swap,
       shortfall,
       shortfall === amount ? quote : undefined,
+      callLimit,
+      url,
     )
     const leg: SwapLeg = {
       swapIntentId: swapped.id,
@@ -500,20 +527,15 @@ function usdcRail(
       rate: swapped.rate,
       amount: formatAmount(swapped.sourceRaw, token.decimals),
     }
-    // The deposit carries the firm quote's buffer and any swap minimum, so it is what the limit bounds.
+    // createSwap checked the deposit before it registered the intent; this checks the intent's.
     if (swapped.sourceRaw > callLimit) {
       throw await cancelIntent(
         swap,
         swapped.id,
-        new TgbpKitError(
-          'PAYMENT_OVER_LIMIT',
-          `${url} needs a swap that deposits ${swapped.sourceRaw} tGBP base units, above the limit of ${callLimit}`,
-          { details: { url, amount: swapped.sourceRaw, usdc: leg.usdc, limit: callLimit } },
-        ),
+        depositOverLimit(url, swapped.sourceRaw, leg.usdc as string, callLimit),
       )
     }
-    // The caps check the swap at its tGBP cost. The daily cap does not count it: its tGBP becomes
-    // USDC the payer holds, and the payment that spends the USDC counts.
+    // The caps check the swap at its tGBP cost, and the daily cap counts it until its USDC arrives.
     try {
       await guard.authorize(
         { action: 'swap', chain: token.chain, destination: payer, ...leg },
@@ -522,7 +544,19 @@ function usdcRail(
     } catch (error) {
       throw await cancelIntent(swap, swapped.id, error)
     }
-    // From here the ledger holds the swap leg, open until a swap-converted or swap-ended record.
+    // From here the ledger holds the swap leg, open until a swap-converted, swap-ended or
+    // swap-closed record closes it.
+
+    // A caller that gave up while the guard decided gets no deposit sent.
+    if (signal.aborted) throw await endUnsent(swapped.id, leg, signal.reason, recordError)
+    // What the payer holds before the deposit, so the swap's USDC can be seen to arrive.
+    let usdcBefore: bigint
+    try {
+      usdcBefore = await usdcBalance()
+    } catch (error) {
+      throw await endUnsent(swapped.id, leg, error, recordError)
+    }
+    const before = formatAmount(usdcBefore, USDC_BASE.decimals)
 
     let deposit: Hash
     try {
@@ -534,26 +568,19 @@ function usdcRail(
         amount: swapped.sourceRaw,
       }))
     } catch (error) {
-      if (sentNothing(error)) {
-        // Nothing moved, so the intent is cancelled and, once it is, the swap closed.
-        const { status, cancelError } = await tryCancel(swap, swapped.id)
-        const ended =
-          status === undefined
-            ? undefined
-            : await tryRecord(swapRecord('swap-ended', leg, { status }))
-        throw annotate(error, {
-          ...cancelNote(swapped.id, cancelError),
-          ...recordNote(joinErrors(recordError, ended)),
-        })
-      }
+      // Nothing moved, so the intent is cancelled and, once it is, the swap closed.
+      if (sentNothing(error)) throw await endUnsent(swapped.id, leg, error, recordError)
       // It may have been broadcast, so the intent stays, and the next payment reads it.
       const sent = isTgbpKitError(error, 'TRANSFER_UNCONFIRMED')
         ? evmTransactionHash(error.details.hash)
         : ''
       const notReady = await tryRecord(
-        swapRecord('swap-not-ready', leg, sent === '' ? {} : { transaction: sent }),
+        swapRecord('swap-not-ready', leg, {
+          usdcBefore: before,
+          ...(sent === '' ? {} : { transaction: sent }),
+        }),
       )
-      throw annotate(error, {
+      throw annotateSwap(error, {
         swapIntentId: swapped.id,
         ...recordNote(joinErrors(recordError, notReady)),
       })
@@ -562,24 +589,38 @@ function usdcRail(
     recordError = joinErrors(
       recordError,
       await tryRecord(
-        swapRecord('swap-deposited', leg, { transaction: deposit, destination: depositAddress }),
+        swapRecord('swap-deposited', leg, {
+          transaction: deposit,
+          destination: depositAddress,
+          usdcBefore: before,
+        }),
       ),
     )
 
     const read = await waitForIntent(swap, swapped.id, pollMs, deadline, signal)
     if (read.status === 'converted') {
+      const arrival = await awaitDelivery(leg, usdcBefore, deadline, signal, pollMs)
+      if (!arrival.delivered) {
+        const notReady = await tryRecord(
+          swapRecord('swap-not-ready', leg, { transaction: deposit, status: 'converted' }),
+        )
+        throw annotateSwap(
+          swapUndelivered(swapped.id, deposit, arrival, signal),
+          recordNote(joinErrors(recordError, notReady)),
+        )
+      }
       recordError = joinErrors(
         recordError,
         await tryRecord(
           swapRecord('swap-converted', leg, { transaction: deposit, status: 'converted' }),
         ),
       )
-      balance = await usdcBalance()
+      balance = arrival.balance
       if (balance < amount) {
-        throw annotate(
+        throw annotateSwap(
           new TgbpKitError(
             'SWAP_NOT_READY',
-            `Swap intent ${swapped.id} converted, but the payer holds ${balance} USDC base units, under the price of ${amount}, so nothing was paid. The USDC stays in the wallet for the next payment.`,
+            `Swap intent ${swapped.id} delivered its USDC, but the payer holds ${balance} USDC base units, under the price of ${amount}, so nothing was paid. The USDC stays in the wallet for the next payment.`,
             {
               details: {
                 swapIntentId: swapped.id,
@@ -599,8 +640,9 @@ function usdcRail(
       const ended = await tryRecord(
         swapRecord('swap-ended', leg, { transaction: deposit, status: read.status }),
       )
-      throw annotate(
-        swapEnded(swapped.id, deposit, read.status),
+      // Its deposit was sent, so the swap stays open until an operator closes it.
+      throw annotateSwap(
+        swapStranded(swapped.id, deposit, read.status),
         recordNote(joinErrors(recordError, ended)),
       )
     }
@@ -610,10 +652,120 @@ function usdcRail(
         ...(read.status === undefined ? {} : { status: read.status }),
       }),
     )
-    throw annotate(
+    throw annotateSwap(
       swapNotReady(swapped.id, deposit, read, signal),
       recordNote(joinErrors(recordError, notReady)),
     )
+  }
+
+  /**
+   * Cancels a swap intent no deposit was sent for and, once it is cancelled, closes its leg with a
+   * `swap-ended` record. Returns `error`, noting both, to throw.
+   */
+  async function endUnsent(
+    id: string,
+    leg: SwapLeg,
+    error: unknown,
+    recordError: string | undefined,
+  ): Promise<unknown> {
+    const { status, cancelError } = await tryCancel(swap, id)
+    const ended =
+      status === undefined ? undefined : await tryRecord(swapRecord('swap-ended', leg, { status }))
+    return annotateSwap(error, {
+      ...cancelNote(id, cancelError),
+      ...recordNote(joinErrors(recordError, ended)),
+    })
+  }
+
+  /**
+   * Reads the payer's USDC balance every `pollMs` until the leg's USDC has provably arrived,
+   * `deadline` passes or `signal` aborts. The USDC has arrived once the balance, plus the USDC
+   * payments settled since the deposit, reaches the balance before the deposit plus the USDC the
+   * swap buys. `before` is that earlier balance when the caller read it; otherwise the ledger's
+   * record of it counts, and without one the arrival cannot be proved.
+   */
+  async function awaitDelivery(
+    leg: SwapLeg,
+    before: bigint | undefined,
+    deadline: number,
+    signal: AbortSignal,
+    pollMs: number,
+  ): Promise<Arrival> {
+    let bought: bigint
+    try {
+      bought = parseAmount(leg.usdc ?? '', USDC_BASE.decimals)
+    } catch {
+      return { delivered: false, error: 'the swap leg records no USDC amount it buys' }
+    }
+    let last: Extract<Arrival, { delivered: false }> = { delivered: false }
+    for (;;) {
+      try {
+        const base = await deliveryBase(leg.swapIntentId, before)
+        if (base === undefined) {
+          return {
+            delivered: false,
+            error: "the ledger records no USDC balance from before the swap's deposit",
+          }
+        }
+        const balance = await usdcBalance()
+        if (balance + base.paidSince >= base.usdcBefore + bought) {
+          return { delivered: true, balance }
+        }
+        last = { delivered: false, balance }
+      } catch (cause) {
+        last = { ...last, error: errorMessage(cause) }
+      }
+      const left = deadline - Date.now()
+      if (left <= 0 || signal.aborted) return last
+      try {
+        await sleep(Math.min(pollMs, left), signal)
+      } catch {
+        // A cancel stops the wait; the caller records the swap before it throws.
+        return last
+      }
+    }
+  }
+
+  /**
+   * The payer's USDC balance before the swap's deposit, and the USDC its payments settled since,
+   * from the first record of the swap that carries the balance. `before` stands in when the ledger
+   * holds no such record, or cannot be read, with nothing settled since; undefined without it.
+   */
+  async function deliveryBase(
+    swapIntentId: string,
+    before: bigint | undefined,
+  ): Promise<{ usdcBefore: bigint; paidSince: bigint } | undefined> {
+    let all: LedgerEntry[]
+    try {
+      all = await entries()
+    } catch (error) {
+      if (before === undefined) throw error
+      return { usdcBefore: before, paidSince: 0n }
+    }
+    const at = all.findIndex(
+      (entry) =>
+        entry.action === 'swap' &&
+        entry.swapIntentId === swapIntentId &&
+        entry.record !== undefined &&
+        entry.usdcBefore !== undefined,
+    )
+    const recorded = all[at]?.usdcBefore
+    if (recorded === undefined) {
+      return before === undefined ? undefined : { usdcBefore: before, paidSince: 0n }
+    }
+    // A settled record only: a payment the guard allowed may never have paid.
+    const paidSince = all
+      .slice(at + 1)
+      .filter(
+        (entry) =>
+          entry.record === 'settled' &&
+          entry.action === 'x402' &&
+          entry.asset === 'USDC' &&
+          entry.chain === token.chain &&
+          entry.usdc !== undefined,
+      )
+      .reduce((total, entry) => total + parseAmount(entry.usdc as string, USDC_BASE.decimals), 0n)
+    return { usdcBefore: parseAmount(recorded, USDC_BASE.decimals), paidSince }
   }
 
   /**
@@ -624,15 +776,19 @@ function usdcRail(
     swap: SwapApi,
     target: bigint,
     quoted: UsdcQuote | undefined,
+    callLimit: bigint,
+    url: string,
   ): Promise<Swapped> {
     try {
-      return await createSwap(swap, target, quoted)
+      return await createSwap(swap, target, quoted, callLimit, url)
     } catch (error) {
       const minimum = await swapMinimum(swap, error)
       if (minimum === undefined || minimum <= target) throw error
       try {
-        return await createSwap(swap, minimum, undefined)
+        return await createSwap(swap, minimum, undefined, callLimit, url)
       } catch (retryError) {
+        // A minimum swap over the limit registered nothing: the limit is the reason.
+        if (isTgbpKitError(retryError, 'PAYMENT_OVER_LIMIT')) throw retryError
         const usdc = formatAmount(target, USDC_BASE.decimals)
         const minimumUsdc = formatAmount(minimum, USDC_BASE.decimals)
         throw new TgbpKitError(
@@ -654,15 +810,24 @@ function usdcRail(
     }
   }
 
-  /** Registers a firm swap intent that buys at least `target` USDC for the payer, and checks it. */
+  /**
+   * Registers a firm swap intent that buys at least `target` USDC for the payer, and checks it.
+   * Throws `PAYMENT_OVER_LIMIT`, registering nothing, when its deposit is over `callLimit`.
+   */
   async function createSwap(
     swap: SwapApi,
     target: bigint,
     quoted: UsdcQuote | undefined,
+    callLimit: bigint,
+    url: string,
   ): Promise<Swapped> {
     const { cost, rate, bufferBps } = quoted ?? (await quoteUsdc(swap, target, token.decimals))
     // A firm quote holds a buffer over the indicative one, so the deposit carries it too.
     const sourceRaw = ceilDiv(cost * BigInt(10_000 + bufferBps), 10_000n)
+    // Before the intent is registered, so a swap over the limit never registers one.
+    if (sourceRaw > callLimit) {
+      throw depositOverLimit(url, sourceRaw, formatAmount(target, USDC_BASE.decimals), callLimit)
+    }
     const id = generateIdempotencyKey()
     const { data: intent } = await swap.createSwapIntent({
       id,
@@ -699,10 +864,15 @@ function usdcRail(
   function swapRecord(
     record: 'swap-deposited' | 'swap-not-ready' | 'swap-converted' | 'swap-ended',
     leg: SwapLeg,
-    fields: { transaction?: string | undefined; status?: string; destination?: Address } = {},
+    fields: {
+      transaction?: string | undefined
+      status?: string
+      destination?: Address
+      usdcBefore?: string
+    } = {},
   ): SpendRecord {
     const { swapIntentId, usdc, rate, amount } = leg
-    const { transaction, status, destination = payer } = fields
+    const { transaction, status, destination = payer, usdcBefore } = fields
     return {
       record,
       action: 'swap',
@@ -714,38 +884,52 @@ function usdcRail(
       ...(rate === undefined ? {} : { rate }),
       ...(transaction === undefined ? {} : { transaction }),
       ...(status === undefined ? {} : { status }),
+      ...(usdcBefore === undefined ? {} : { usdcBefore }),
     }
   }
 
   /**
-   * The oldest swap leg that bought USDC for this payer and that no `swap-converted` or
-   * `swap-ended` record closes, with the last deposit transaction the ledger records for it.
+   * The oldest swap leg that bought USDC for this payer and that the ledger has not closed, with
+   * the last deposit transaction the ledger records for it. A `swap-converted` or `swap-closed`
+   * record closes a leg, and so does a `swap-ended` record when no deposit was sent for it. A leg
+   * that ended after its deposit may have been sent stays open, with `ended` its status, until an
+   * operator closes it with `closeSwap`.
    */
-  async function openSwap(): Promise<{ leg: SwapLeg; deposit?: string } | undefined> {
+  async function openSwap(): Promise<OpenSwap | undefined> {
     const swaps = (await entries()).filter(
       (entry) =>
         entry.action === 'swap' && entry.chain === token.chain && entry.swapIntentId !== undefined,
     )
-    const closed = new Set(
-      swaps
-        .filter((entry) => entry.record === 'swap-converted' || entry.record === 'swap-ended')
-        .map((entry) => entry.swapIntentId),
-    )
-    const leg = swaps.find(
-      (entry) =>
-        entry.record === undefined &&
-        entry.usdc !== undefined &&
-        sameDestination(entry.destination, payer) &&
-        !closed.has(entry.swapIntentId),
-    )
-    if (leg?.swapIntentId === undefined) return undefined
-    const deposit = swaps
-      .filter((entry) => entry.swapIntentId === leg.swapIntentId && entry.transaction !== undefined)
-      .at(-1)?.transaction
-    return {
-      leg: { ...leg, swapIntentId: leg.swapIntentId },
-      ...(deposit === undefined ? {} : { deposit }),
+    const recordsOf = (swapIntentId: string | undefined) =>
+      swaps.filter((entry) => entry.swapIntentId === swapIntentId && entry.record !== undefined)
+    for (const leg of swaps) {
+      if (
+        leg.record !== undefined ||
+        leg.usdc === undefined ||
+        leg.swapIntentId === undefined ||
+        !sameDestination(leg.destination, payer)
+      ) {
+        continue
+      }
+      const records = recordsOf(leg.swapIntentId)
+      if (records.some(({ record }) => record === 'swap-converted' || record === 'swap-closed')) {
+        continue
+      }
+      // A swap-not-ready record is written only once the deposit was sent, or may have been.
+      const depositSent = records.some(
+        ({ record }) => record === 'swap-deposited' || record === 'swap-not-ready',
+      )
+      const endedRecord = records.filter(({ record }) => record === 'swap-ended').at(-1)
+      if (endedRecord !== undefined && !depositSent) continue
+      const deposit = records.filter((entry) => entry.transaction !== undefined).at(-1)?.transaction
+      return {
+        leg: { ...leg, swapIntentId: leg.swapIntentId },
+        depositSent,
+        ...(deposit === undefined ? {} : { deposit }),
+        ...(endedRecord === undefined ? {} : { ended: endedRecord.status ?? 'ended' }),
+      }
     }
+    return undefined
   }
 
   async function usdcBalance(): Promise<bigint> {
@@ -777,6 +961,61 @@ function usdcRail(
     if (typeof guard.entries !== 'function') throw new Error('the spend guard keeps no records')
     return guard.entries()
   }
+}
+
+export interface CloseSwapOptions {
+  /** The spend guard whose ledger records the swap, from `createSpendGuard`. */
+  guard: SpendGuard
+  /** The swap intent to close, as an error's `details.swapIntentId` names it. */
+  swapIntentId: string
+  /** Why it is closed, at most `MAX_REASON_LENGTH` characters: what the operator checked. */
+  reason: string
+}
+
+/**
+ * Closes a swap that bought USDC for an x402 payment, which the payment fetch otherwise keeps
+ * open: one that ended unconverted after its tGBP deposit was sent (`SWAP_FAILED`), one whose
+ * USDC never arrived, or one whose status the swap API cannot read for good (`SWAP_NOT_READY`).
+ * While it is open, no USDC payment starts a swap. Run it only once a human has checked the swap
+ * intent and its deposit: the swap service refunded the deposit, or the USDC arrived. It appends a
+ * `swap-closed` record with `reason` and resolves with it; the next USDC payment may swap afresh.
+ * The swap's tGBP stays counted against its day's cap. Throws `RangeError` when the ledger holds no
+ * such swap, or already closed it.
+ */
+export async function closeSwap({
+  guard,
+  swapIntentId,
+  reason,
+}: CloseSwapOptions): Promise<LedgerEntry> {
+  if (typeof guard?.record !== 'function' || typeof guard.entries !== 'function') {
+    throw new Error('closeSwap needs a guard from createSpendGuard, which records each swap')
+  }
+  if (typeof reason !== 'string' || reason.trim() === '' || reason.length > MAX_REASON_LENGTH) {
+    throw new RangeError(`closeSwap needs a reason of 1 to ${MAX_REASON_LENGTH} characters`)
+  }
+  const swaps = (await guard.entries()).filter(
+    (entry) => entry.action === 'swap' && entry.swapIntentId === swapIntentId,
+  )
+  const leg = swaps.find((entry) => entry.record === undefined && entry.usdc !== undefined)
+  if (leg === undefined) {
+    throw new RangeError(`the spend ledger holds no swap that bought USDC under ${swapIntentId}`)
+  }
+  if (swaps.some(({ record }) => record === 'swap-converted' || record === 'swap-closed')) {
+    throw new RangeError(`swap intent ${swapIntentId} is already closed`)
+  }
+  const deposit = swaps.filter((entry) => entry.transaction !== undefined).at(-1)?.transaction
+  return guard.record({
+    record: 'swap-closed',
+    action: 'swap',
+    chain: leg.chain,
+    destination: leg.destination,
+    amount: leg.amount,
+    swapIntentId,
+    reason,
+    ...(leg.usdc === undefined ? {} : { usdc: leg.usdc }),
+    ...(leg.rate === undefined ? {} : { rate: leg.rate }),
+    ...(deposit === undefined ? {} : { transaction: deposit }),
+  })
 }
 
 export interface TgbpSolanaPaymentFetchOptions {
@@ -1917,6 +2156,22 @@ interface SwapLeg {
   rate?: string | undefined
 }
 
+/** A swap leg the ledger has not closed, from `openSwap`. */
+interface OpenSwap {
+  leg: SwapLeg
+  /** The last transaction the ledger records for the swap: its deposit. */
+  deposit?: string
+  /** Whether a deposit for it was sent, or may have been. */
+  depositSent: boolean
+  /** The status it ended in unconverted, after its deposit was sent. */
+  ended?: string
+}
+
+/** Whether a swap's USDC has provably reached the payer, the balance last read, and why not. */
+type Arrival =
+  | { delivered: true; balance: bigint }
+  | { delivered: false; balance?: bigint; error?: string }
+
 /** A read of a swap intent: its status, or why it could not be read. */
 interface IntentRead {
   status?: SwapStatus
@@ -2002,15 +2257,14 @@ function depositSessionProblem(
   if (session?.chainId !== USDC_BASE.swapChainId) {
     return `a deposit address on ${String(session?.chainId)}, not ${USDC_BASE.swapChainId}`
   }
-  if (session.status !== undefined && session.status !== 'active') {
+  if (session.status !== 'active') {
     return `a deposit session that is ${String(session.status)}, not active`
   }
   const tokenAddress: unknown = session.tokenAddress
   if (
-    tokenAddress !== undefined &&
-    (typeof tokenAddress !== 'string' ||
-      !isAddress(tokenAddress) ||
-      getAddress(tokenAddress) !== getAddress(token.address))
+    typeof tokenAddress !== 'string' ||
+    !isAddress(tokenAddress) ||
+    getAddress(tokenAddress) !== getAddress(token.address)
   ) {
     return `a deposit session for token ${String(tokenAddress)}, not tGBP`
   }
@@ -2032,14 +2286,14 @@ async function swapMinimum(swap: SwapApi, error: unknown): Promise<bigint | unde
     try {
       minimum = (await swap.getLimits())?.data?.minTransactionUsd
     } catch (cause) {
-      throw annotate(error, { limitsError: errorMessage(cause) })
+      throw annotateSwap(error, { limitsError: errorMessage(cause) })
     }
   }
   try {
     // A dollar minimum, bought in USDC.
     return parseAmount(typeof minimum === 'string' ? minimum : '', USDC_BASE.decimals)
   } catch {
-    throw annotate(error, {
+    throw annotateSwap(error, {
       limitsError: `the swap API names no minimum the client can read: ${String(minimum)}`,
     })
   }
@@ -2141,7 +2395,7 @@ async function tryCancel(
 /** Cancels a swap intent nothing has funded, and returns `error`, noting whether it did, to throw. */
 async function cancelIntent(swap: SwapApi, id: string, error: unknown): Promise<unknown> {
   const { cancelError } = await tryCancel(swap, id)
-  return annotate(error, cancelNote(id, cancelError))
+  return annotateSwap(error, cancelNote(id, cancelError))
 }
 
 function cancelNote(swapIntentId: string, cancelError: string | undefined) {
@@ -2190,7 +2444,7 @@ function swapNotReady(
   )
 }
 
-/** A swap that ended without converting. The next payment may swap afresh. */
+/** A swap that ended without converting, with no deposit sent for it. The next payment may swap afresh. */
 function swapEnded(
   swapIntentId: string,
   depositTransaction: string | undefined,
@@ -2198,8 +2452,65 @@ function swapEnded(
 ): TgbpKitError {
   return new TgbpKitError(
     'SWAP_NOT_READY',
-    `Swap intent ${swapIntentId} ended ${status} without converting tGBP to USDC, so nothing was paid. Its tGBP deposit, if one was sent, awaits the swap service's refund, and the next USDC payment swaps afresh.`,
+    `Swap intent ${swapIntentId} ended ${status} without converting tGBP to USDC, and the ledger records no deposit sent for it, so nothing was paid. The next USDC payment swaps afresh.`,
     { details: { swapIntentId, ...depositNote(depositTransaction), status } },
+  )
+}
+
+/**
+ * A swap that ended without converting after its deposit was sent, or may have been. It stays
+ * open, and no USDC payment swaps, until an operator closes it with `closeSwap`.
+ */
+function swapStranded(
+  swapIntentId: string,
+  depositTransaction: string | undefined,
+  status: string,
+): TgbpKitError {
+  return new TgbpKitError(
+    'SWAP_FAILED',
+    `Swap intent ${swapIntentId} is ${status} and was not converted, but its tGBP deposit${
+      depositTransaction === undefined ? '' : ` ${depositTransaction}`
+    } may already have arrived, so nothing was paid. Send nothing more for this swap; ask a human to check the intent and its deposit's refund. No USDC payment starts a swap until the swap is closed with closeSwap({ guard, swapIntentId: '${swapIntentId}', reason }).`,
+    { details: { swapIntentId, ...depositNote(depositTransaction), status } },
+  )
+}
+
+/** A swap that converted, but whose USDC had not reached the payer when the wait ended. It stays open. */
+function swapUndelivered(
+  swapIntentId: string,
+  depositTransaction: string | undefined,
+  arrival: Arrival,
+  signal: AbortSignal,
+): TgbpKitError {
+  const details = {
+    swapIntentId,
+    ...depositNote(depositTransaction),
+    status: 'converted',
+    ...(arrival.balance === undefined ? {} : { balance: arrival.balance }),
+    ...(arrival.delivered || arrival.error === undefined ? {} : { deliveryError: arrival.error }),
+    ...(signal.aborted ? { cancelled: true } : {}),
+  }
+  const ended = signal.aborted
+    ? 'when the wait for it was cancelled'
+    : "when the seller's payment window closed"
+  return new TgbpKitError(
+    'SWAP_NOT_READY',
+    `Swap intent ${swapIntentId} converted, but its USDC had not reached the payer ${ended}, so nothing was paid and no second swap starts. The next USDC payment waits for it again. If it never arrives, ask a human to check the swap, then close it with closeSwap({ guard, swapIntentId: '${swapIntentId}', reason }).`,
+    { ...(signal.aborted ? { cause: signal.reason } : {}), details },
+  )
+}
+
+/** A swap whose tGBP deposit is over the call's limit. */
+function depositOverLimit(
+  url: string,
+  sourceRaw: bigint,
+  usdc: string,
+  limit: bigint,
+): TgbpKitError {
+  return new TgbpKitError(
+    'PAYMENT_OVER_LIMIT',
+    `${url} needs a swap that deposits ${sourceRaw} tGBP base units, above the limit of ${limit}`,
+    { details: { url, amount: sourceRaw, usdc, limit } },
   )
 }
 
@@ -2323,12 +2634,19 @@ function mandateOf(value: unknown): MandateRef | null {
     : null
 }
 
-/**
- * Adds `extra` to what `error` tells its catcher, and returns the error to throw: a kit error
- * carries it in `details`, any other object as its own properties. A thrown primitive, or a frozen
- * object, is wrapped in an Error that names it as `cause`.
- */
+/** Adds `extra` to a kit error's `details`, and returns `error` to throw. Any other error is left as it is. */
 function annotate(error: unknown, extra: Record<string, unknown>): unknown {
+  if (isTgbpKitError(error)) Object.assign(error.details as Record<string, unknown>, extra)
+  return error
+}
+
+/**
+ * For the USDC swap only, whose notes say what became of a swap and must reach the catcher: adds
+ * `extra` to what `error` tells its catcher, and returns the error to throw. A kit error carries it
+ * in `details`, any other object as its own properties. A thrown primitive, or a frozen object, is
+ * wrapped in an Error that names it as `cause`.
+ */
+function annotateSwap(error: unknown, extra: Record<string, unknown>): unknown {
   if (isTgbpKitError(error)) {
     Object.assign(error.details as Record<string, unknown>, extra)
     return error

@@ -599,21 +599,42 @@ kit or not, meets the daily cap.
 
 The client then spends the USDC the payer already holds, and swaps tGBP only for the shortfall,
 at least the swap service's minimum. The tGBP it deposits, with the firm quote's buffer and any
-minimum, must fit `maxPencePerRequest`. The guard checks that swap as a `swap` action against the
-caps at its tGBP cost, on top of what the day has already spent, but does not count it: the tGBP
-becomes USDC the agent still holds, and the payment that spends the USDC counts. The payer sends
+minimum, must fit `maxPencePerRequest`, or the client refuses it before it registers a swap. The
+guard checks that swap as a `swap` action against the caps at its tGBP cost, on top of what the
+day has already spent. **The daily cap counts the swap's tGBP until its USDC has arrived.** From
+then the tGBP is USDC the agent still holds, and the payment that spends the USDC counts. A swap
+that ended without converting, or that an operator closed, stays counted. The payer sends
 the tGBP to the swap deposit address, so it needs a little ETH on Base for gas. The spend ledger
 records both legs: the tGBP spent, the deposit, the USDC paid, the rate, the swap intent and the
 seller's settlement transaction.
 
-The swap must convert within the seller's payment window, its `maxTimeoutSeconds` counted from
-the 402. If it has not, the client pays nothing and throws `SWAP_NOT_READY`, with
-`error.details.swapIntentId` and `error.details.depositTransaction`. The USDC that swap delivers
-stays in the wallet, and the ledger records the swap as not ready. The client keeps one swap
-open at a time: the next USDC payment reads that swap first. While it is still converting, the
-payment waits on it rather than start a second. Once it converts, the payment spends its USDC.
-If the swap ended without converting, the payment throws `SWAP_NOT_READY` with the status it
-ended in, and the deposit awaits the swap service's refund; the payment after that swaps afresh.
+A swap the swap API reports `converted` has not yet delivered: the USDC reaches the payer later.
+So the client reads the payer's USDC balance until it shows the swap's USDC: the balance before
+the deposit, plus the USDC the swap buys, less the USDC payments settled since. Only then does it
+record the swap converted and pay.
+
+The swap must convert, and its USDC arrive, within the seller's payment window, its
+`maxTimeoutSeconds` counted from the 402. If they have not, the client pays nothing and throws
+`SWAP_NOT_READY`, with `error.details.swapIntentId`, `error.details.depositTransaction` and the
+status it read. The USDC that swap delivers stays in the wallet, and the ledger records the swap
+as not ready. The client keeps one swap open at a time: the next USDC payment reads that swap
+first. While it is still converting, or its USDC has not arrived, the payment waits on it rather
+than start a second. Once its USDC arrives, the payment spends it.
+
+If the swap ended without converting after its deposit was sent, the payment throws `SWAP_FAILED`
+with the status it ended in, and the swap stays open: the deposit may already have arrived, and
+awaits the swap service's refund. No USDC payment starts a swap until an operator checks the
+intent and the refund, then closes the swap:
+
+```ts
+import { closeSwap } from '@bcptechnologies/tgbp-kit/x402/client'
+
+await closeSwap({ guard, swapIntentId, reason: 'deposit refunded' })
+```
+
+`closeSwap` appends a `swap-closed` record, and the payment after it swaps afresh. It also closes a
+swap whose USDC never arrives, or whose status the swap API cannot read for good. A swap that
+ended before any deposit was sent closes by itself.
 
 `pnpm x402:usdc-swap --url <endpoint> --pay-to <seller address>` runs one live payment on Base with
 every cap at £1, and writes [`examples/x402-usdc-swap/run-log.md`](examples/x402-usdc-swap/run-log.md),

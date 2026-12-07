@@ -62,19 +62,25 @@ export type TgbpErrorCode =
    */
   | 'PAYMENT_ALREADY_SETTLED'
   /**
-   * An x402 seller priced in USDC, and the swap of tGBP to USDC that pays it had not converted
-   * when the seller's payment window closed, so the client paid nothing. `details` carries
-   * `swapIntentId`, `depositTransaction` (the tGBP deposit, when one was sent) and `status`. USDC
-   * the swap still delivers stays in the wallet, and the next USDC payment spends it first. A
-   * swap that ended without converting sets `status` to how it ended; its deposit awaits the swap
-   * service's refund. `statusError` says why the swap could not be read, and `cancelled` is set
-   * when the caller cancelled the wait.
+   * An x402 seller priced in USDC, and the swap of tGBP to USDC that pays it had not converted, or
+   * its USDC had not reached the payer, when the seller's payment window closed, so the client
+   * paid nothing. `details` carries `swapIntentId`, `depositTransaction` (the tGBP deposit, when
+   * one was sent) and `status`; `converted` means the USDC had not arrived. USDC the swap still
+   * delivers stays in the wallet, and the next USDC payment spends it first. A swap that ended
+   * without converting, with no deposit sent, sets `status` to how it ended, and the next payment
+   * swaps afresh. `statusError` says why the swap could not be read, and `cancelled` is set when
+   * the caller cancelled the wait. A swap that never delivers, or cannot be read for good, stays
+   * open until an operator closes it with `closeSwap`.
    */
   | 'SWAP_NOT_READY'
   /**
-   * The swap of tGBP to USDC for an x402 seller priced in USDC could not be set up: the swap API's
-   * quote, deposit session or swap intent was unusable. No tGBP was deposited and nothing was
-   * paid. `details` carries the values refused, and `swapIntentId` once an intent was registered.
+   * The swap of tGBP to USDC for an x402 seller priced in USDC failed. Either it could not be set
+   * up: the swap API's quote, deposit session or swap intent was unusable, no tGBP was deposited,
+   * and `details` carries the values refused, and `swapIntentId` once an intent was registered.
+   * Or a swap ended without converting after its tGBP deposit was sent: `details` carries
+   * `swapIntentId`, `depositTransaction` and `status`. The deposit may have arrived, so the swap
+   * stays open, and no USDC payment swaps, until an operator checks its refund and closes it with
+   * `closeSwap`. Nothing was paid.
    */
   | 'SWAP_FAILED'
   /**

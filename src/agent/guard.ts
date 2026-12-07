@@ -72,12 +72,13 @@ export type SpendRequest =
       destination: string
       /** Pounds, as a decimal string. */
       amount: string
-      /** A swap that buys USDC for an x402 payment: its swap intent. */
+      /** A swap that buys USDC for an x402 payment: its swap intent. Required with `usdc`. */
       swapIntentId?: string
       /**
        * A swap that buys USDC for an x402 payment: the USDC it buys, as a decimal string. The caps
-       * still check the swap at its tGBP cost, but the daily cap leaves it out of the day's spend:
-       * the tGBP becomes USDC the agent still holds, and the payment that spends it counts.
+       * check the swap at its tGBP cost, and the daily cap counts it until a `swap-converted`
+       * record shows its USDC arrived: from then the tGBP is USDC the agent still holds, and the
+       * payment that spends it counts.
        */
       usdc?: string
       /** A swap that buys USDC for an x402 payment: its quote's effective rate. */
@@ -187,8 +188,8 @@ export interface SpendGuard {
   budget(): Promise<SpendBudget>
   /**
    * Appends a record to the ledger, dated by the guard's clock, and resolves with it: a swap's tGBP
-   * deposit, a swap that had not converted in time, one that converted or ended unconverted, or a
-   * USDC payment that settled. Throws `RangeError` for a record the ledger could not read back, and
+   * deposit, a swap whose USDC had not arrived in time, one whose USDC arrived, one that ended
+   * unconverted, one an operator closed, or a USDC payment that settled. Throws `RangeError` for a record the ledger could not read back, and
    * `SPEND_POLICY_DENIED` if the ledger cannot be written. The x402 client needs it to pay a seller
    * in USDC.
    */
