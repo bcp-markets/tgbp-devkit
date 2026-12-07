@@ -429,6 +429,28 @@ describe('paying a seller priced in USDC by swapping tGBP', () => {
     ).toThrow('Base mainnet only')
   })
 
+  it('refuses a USDC price under an AP2 mandate before any quote, swap or ledger entry', async () => {
+    const fetchPaid = createTgbpPaymentFetch({
+      publicClient: chain.publicClient,
+      walletClient: chain.walletClient,
+      maxPencePerRequest: 10,
+      token: TGBP,
+      guard: guardFor(),
+      fetch: seller.fetch,
+      usdcSwap: { swap: swapApi.swap, pollIntervalMs: 20 },
+    })
+    // Refused before the guard reads it, so any mandate text will do.
+    const error = await failure(fetchPaid(PAID_URL, undefined, { ...REASON, mandate: 'a.b.c' }))
+    expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED') && error.details.usdcRefusedBecause).toBe(
+      'AP2 mandates are denominated in GBP, and the kit does not pay a USDC price under one',
+    )
+    expect(swapApi.calls.quotes).toHaveLength(0)
+    expect(swapApi.calls.created).toHaveLength(0)
+    expect(chain.state.deposits).toHaveLength(0)
+    expect(seller.paid).toHaveLength(0)
+    await expect(readFile(ledgerPath)).rejects.toThrow()
+  })
+
   it.each([
     ['perTransferCap', { perTransferCap: '0.06' }],
     ['dailyCap', { dailyCap: '0.06' }],

@@ -136,7 +136,7 @@ export interface TgbpPaymentContext {
    * AP2 v0.2 mandates to pay under: a Payment Mandate, a Checkout Mandate, or
    * one of each, each a compact SD-JWT or a `~~`-joined chain. The guard
    * refuses a payment any of them does not allow. Without one, only the
-   * spend policy decides.
+   * spend policy decides. A seller priced only in USDC is refused under one.
    */
   mandate?: string | readonly string[]
 }
@@ -1309,6 +1309,20 @@ function paymentFetch<Payee extends string>(
       rail.usdc,
     )
     if (inUsdc && rail.usdc?.rail) {
+      // A mandate's amount cannot bound the tGBP a swap deposits, so none pays a USDC price.
+      if (payment.mandate !== undefined) {
+        throw new TgbpKitError(
+          'PAYMENT_NOT_OFFERED',
+          `${ledgerUrl(url)} offers only a USDC price, and this payment is made under an AP2 mandate`,
+          {
+            details: {
+              url: ledgerUrl(url),
+              usdcRefusedBecause:
+                'AP2 mandates are denominated in GBP, and the kit does not pay a USDC price under one',
+            },
+          },
+        )
+      }
       return payInUsdc(
         rail.usdc.rail,
         request,
@@ -1716,8 +1730,6 @@ function paymentFetch<Payee extends string>(
         amount: pounds,
         url: decision.url,
         reason: payment.reason,
-        // The mandate bounds the price's pound value, the amount the guard counts.
-        ...(payment.mandate === undefined ? {} : { mandate: payment.mandate }),
         ...priced,
       },
       async () => {

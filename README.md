@@ -589,7 +589,8 @@ It works on Base mainnet only: the kit supports no other chain for this. The sel
 be USDC on Base through EIP-3009, the x402 exact scheme's default for USDC. A tGBP offer always
 wins when the seller makes both, and a seller whose tGBP offer the client refuses is not paid in
 USDC instead. A refused USDC offer sets `error.details.usdcRefusedBecause` on
-`PAYMENT_NOT_OFFERED`.
+`PAYMENT_NOT_OFFERED`. A payment made under an AP2 `mandate` never pays a USDC price: mandates are
+denominated in GBP, so the client refuses it before any quote or swap.
 
 For each payment the client takes a swap quote first, and the spend guard checks the price's pound
 value at that rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
