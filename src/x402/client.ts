@@ -306,14 +306,10 @@ export function createTgbpSolanaPaymentFetch({
   const limit = penceToBaseUnits(maxPencePerRequest, token)
   let solana: Promise<{ scheme: SolanaScheme; module: typeof import('./solana.js') }> | undefined
   const load = () => {
-    solana ??= loadSolana().then(
-      (module) => ({ module, scheme: module.exactSolanaScheme(rpc, signer, token) }),
-      (error: unknown) => {
-        // The next payment tries again, so installing the packages needs no new fetch.
-        solana = undefined
-        throw error
-      },
-    )
+    solana ??= loadSolana().then((module) => ({
+      module,
+      scheme: module.exactSolanaScheme(rpc, signer, token),
+    }))
     return solana
   }
   let signing: x402HTTPClient | undefined
@@ -376,7 +372,7 @@ async function loadSolana(): Promise<typeof import('./solana.js')> {
       )
     if (!missing) throw cause
     throw new Error(
-      'x402 payments on Solana need @solana/kit and @solana-program/token; install them',
+      'x402 payments on Solana need @solana/kit and @solana-program/token; install them and restart the process',
       {
         cause,
       },
@@ -627,17 +623,28 @@ function paymentFetch<Payee extends string>(
         cause = error
       }
       // A settlement the facilitator rejected comes back as a 402 carrying a failed PAYMENT-RESPONSE.
+      let settlement: SettleResponse | undefined
       if (typeof reason !== 'string') {
         try {
-          reason = http.getPaymentSettleResponse((name) => response.headers.get(name)).errorReason
-        } catch {
-          // No settlement header either; `cause` keeps the first parse error.
+          settlement = http.getPaymentSettleResponse((name) => response.headers.get(name))
+          reason = settlement.errorReason
+        } catch (error) {
+          cause ??= error
         }
+      }
+      if (settlement !== undefined && settlement.transaction !== '') {
+        // It names a transaction, so something reached the chain.
+        throw unconfirmed(
+          `${url} could not settle the tGBP payment: ${clip(reason) ?? 'no reason given'}`,
+          until,
+          { ...signed, reason: clip(reason), settlement, response },
+          cause,
+        )
       }
       throw new TgbpKitError(
         'PAYMENT_REFUSED',
         `${url} refused the tGBP payment: ${clip(reason) ?? 'no reason given'}`,
-        { cause, details: { ...signed, reason: clip(reason), response } },
+        { cause, details: { ...signed, reason: clip(reason), settlement, response } },
       )
     }
     if (!response.headers.has('PAYMENT-RESPONSE') && !response.headers.has('X-PAYMENT-RESPONSE')) {
@@ -659,8 +666,17 @@ function paymentFetch<Payee extends string>(
         cause,
       )
     }
+    if (settlement.success !== true) {
+      throw unconfirmed(
+        `${url} has not settled the tGBP payment: ${clip(settlement.errorReason) ?? 'no reason given'}`,
+        until,
+        { ...signed, response, settlement },
+        undefined,
+      )
+    }
     if (
-      settlement.success !== true ||
+      typeof settlement.transaction !== 'string' ||
+      settlement.transaction === '' ||
       settlement.network !== network ||
       (settlement.payer !== undefined &&
         (typeof settlement.payer !== 'string' || !rail.isPayer(settlement.payer)))

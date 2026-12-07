@@ -26,6 +26,8 @@ export {
 // A record outlives its payment's deadline by this much. Permit2 refuses a
 // transfer after its deadline, so by then a pending settlement has landed or
 // failed, and the grace covers the facilitator learning which.
+/** x402's Solana facilitator answers this when sending the transaction throws, naming no transaction. */
+const SOLANA_SEND_FAILED = 'invalid_exact_svm_transaction_failed'
 const RECORD_GRACE_SECONDS = 600
 
 interface PaymentRecord {
@@ -230,8 +232,10 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
     record.transaction = result.transaction || record.transaction
     record.payer = result.payer ?? record.payer
     // A refusal for a payment that was pending, or one that names a
-    // transaction, does not prove nothing moved on chain.
-    const mayLand = wasPending || record.transaction !== ''
+    // transaction, does not prove nothing moved on chain. Nor does a Solana
+    // send that failed: the cluster may have taken the transaction anyway.
+    const mayLand =
+      wasPending || record.transaction !== '' || result.errorReason === SOLANA_SEND_FAILED
     if (!result.success && result.errorReason !== SETTLEMENT_PENDING && mayLand) {
       console.error('tGBP x402: a refusal for a payment that may still land; keeping it pending', {
         key,
@@ -245,7 +249,14 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       )
     }
     if (result.success) record.settled = true
-    else if (result.errorReason !== SETTLEMENT_PENDING) records.delete(key)
+    else if (result.errorReason !== SETTLEMENT_PENDING) {
+      console.error('tGBP x402: the facilitator refused a payment; nothing moved', {
+        key,
+        errorReason: result.errorReason,
+        payer: record.payer,
+      })
+      records.delete(key)
+    }
     return result
   }
 

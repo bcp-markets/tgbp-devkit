@@ -197,7 +197,13 @@ function exactSolanaServerScheme(): SchemeNetworkServer {
       requirements: PaymentRequirements,
       kind: SupportedKind,
     ): Promise<PaymentRequirements> {
-      return { ...requirements, extra: { ...requirements.extra, feePayer: kind.extra?.feePayer } }
+      const feePayer = kind.extra?.feePayer
+      if (!isSolanaAddress(feePayer)) {
+        throw new TypeError(
+          `the facilitator lists exact on ${kind.network} with no Solana fee payer, so it cannot take tGBP payments there`,
+        )
+      }
+      return { ...requirements, extra: { ...requirements.extra, feePayer } }
     },
   }
 }

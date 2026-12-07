@@ -55,9 +55,10 @@ export function x402Network(token: EvmTokenDeployment): `eip155:${number}`
 export function x402Network(token: SolanaTokenDeployment): `solana:${string}`
 export function x402Network(token: TokenDeployment): `eip155:${number}` | `solana:${string}`
 export function x402Network(token: TokenDeployment): `eip155:${number}` | `solana:${string}` {
-  return token.family === 'evm'
-    ? `eip155:${token.chainId}`
-    : `solana:${SOLANA_GENESIS[token.cluster]}`
+  if (token.family === 'evm') return `eip155:${token.chainId}`
+  const genesis = SOLANA_GENESIS[token.cluster]
+  if (genesis === undefined) throw new RangeError(`no x402 network for Solana ${token.cluster}`)
+  return `solana:${genesis}`
 }
 
 /**

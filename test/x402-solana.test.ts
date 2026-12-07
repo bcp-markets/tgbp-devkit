@@ -189,6 +189,22 @@ describe('tgbpPaymentMiddleware on Solana', () => {
     expect(required.extensions).toBeUndefined()
   })
 
+  it('publishes no terms when the facilitator names no Solana fee payer', async () => {
+    const app = express()
+    app.use(
+      tgbpPaymentMiddleware({
+        routes: { 'GET /quote': { pence: 5, payTo } },
+        token,
+        facilitator: fakeFacilitator(NETWORK).facilitator,
+      }),
+    )
+    app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
+    server = await serve(app)
+    const response = await fetch(`${server.url}/quote`)
+    expect(response.status).not.toBe(402)
+    expect(response.status).not.toBe(200)
+  })
+
   it('refuses a payTo that is not a Solana address, and the tGBP mint as payTo', () => {
     const middleware = (to: string) =>
       tgbpPaymentMiddleware({
@@ -522,6 +538,23 @@ describe('createTgbpSolanaPaymentFetch', () => {
       code: 'PAYMENT_REFUSED',
       details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT, payer: payer.address, payTo },
     })
+  })
+
+  it('keeps a payment whose Solana send failed pending, since the cluster may still land it', async () => {
+    fake.failSettleWith('invalid_exact_svm_transaction_failed')
+    const error = await pay()(`${server.url}/quote`).catch((e: unknown) => e)
+    expect(error).toMatchObject({
+      code: 'PAYMENT_UNCONFIRMED',
+      message: expect.stringContaining('after block height 1000'),
+      details: { lastValidBlockHeight: LAST_VALID_BLOCK_HEIGHT },
+    })
+    // The same payment, sent again, stays pending: no paid response until it lands.
+    const [sent] = fake.calls.settle
+    fake.failSettleWith('transaction_failed')
+    const again = await fetch(`${server.url}/quote`, {
+      headers: { 'PAYMENT-SIGNATURE': Buffer.from(JSON.stringify(sent)).toString('base64') },
+    })
+    expect(again.status).toBe(503)
   })
 
   it('throws PAYMENT_UNCONFIRMED until the blockhash expires when the paid request fails', async () => {
