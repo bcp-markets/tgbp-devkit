@@ -52,7 +52,11 @@ import { createSpendGuard } from '../../src/agent/guard.js'
 import type { LedgerEntry } from '../../src/agent/ledger.js'
 import type { SpendPolicy } from '../../src/agent/policy.js'
 import { formatAmount } from '../../src/amount.js'
-import { openTgbpSolanaSession, TGBP_SOLANA_DEVNET } from '../../src/mpp/solana-session.js'
+import {
+  openTgbpSolanaSession,
+  TGBP_SOLANA_DEVNET,
+  type TgbpSolanaSession,
+} from '../../src/mpp/solana-session.js'
 import { getBalance } from '../../src/solana/index.js'
 import { penceToBaseUnits } from '../../src/x402/token.js'
 import { sellerApp } from '../x402-seller/seller.js'
@@ -189,6 +193,9 @@ async function main(): Promise<void> {
   }
   const ledgerPath = join(ledgerDir, 'ledger.jsonl')
 
+  // Both keys live only in memory, so a run that stops before the close strands the deposit.
+  let open: TgbpSolanaSession | undefined
+  let closedOnce = false
   try {
     const session = await openTgbpSolanaSession({
       url,
@@ -199,8 +206,13 @@ async function main(): Promise<void> {
       reason: 'a metered data stream',
       rpcUrl: RPC_URL,
     })
-    console.log(`Session ${session.channelId} open: ${explorer(session.openSignature)}`)
-    check(await confirmed(session.openSignature), 'the open transaction succeeded on Solana devnet')
+    open = session
+    const openSignature = session.openSignature ?? ''
+    console.log(`Session ${session.channelId} open: ${explorer(openSignature)}`)
+    check(
+      openSignature !== '' && (await confirmed(openSignature)),
+      'the open transaction succeeded on Solana devnet',
+    )
 
     let served = 0
     for (let unit = 1; unit <= UNITS; unit += 1) {
@@ -212,8 +224,12 @@ async function main(): Promise<void> {
     check(session.spent === paid, `the vouchers total ${UNITS * UNIT_PENCE}p`)
 
     const closed = await session.close()
+    closedOnce = true
     console.log(`Session closed: ${explorer(closed.signature)}`)
-    check(closed.ledgerError === undefined, 'the spend ledger recorded the close')
+    check(
+      closed.ledgerError === undefined,
+      `the spend ledger recorded the close${closed.ledgerError ? ` (${closed.ledgerError.message})` : ''}`,
+    )
     check(await confirmed(closed.signature), 'the close transaction succeeded on Solana devnet')
     check(
       closed.refunded === deposit - paid,
@@ -226,8 +242,7 @@ async function main(): Promise<void> {
       .send()
     const signatures = touched.map(({ signature }) => String(signature)).sort()
     check(
-      JSON.stringify(signatures) ===
-        JSON.stringify([session.openSignature, closed.signature].sort()),
+      JSON.stringify(signatures) === JSON.stringify([openSignature, closed.signature].sort()),
       `exactly two transactions touched the channel: the open and the close (${touched.length} found)`,
     )
     check(
@@ -257,12 +272,20 @@ async function main(): Promise<void> {
         entries[0]?.amount === pounds &&
         entries[1]?.session === session.channelId &&
         entries[1]?.amount === '0' &&
+        entries[1]?.record === 'session-closed' &&
         entries[1]?.sessionSpent === formatAmount(paid, token.decimals),
       'the spend ledger holds the deposit entry and the close record with the final spend',
     )
-    console.log(`Open:  ${explorer(session.openSignature)}`)
+    console.log(`Open:  ${explorer(openSignature)}`)
     console.log(`Close: ${explorer(closed.signature)}`)
   } finally {
+    if (open !== undefined && !closedOnce) {
+      // Close what was opened, so the deposit less the units paid returns to the payer.
+      await open.close().then(
+        (closed) => console.log(`Closed session ${open?.channelId}: ${explorer(closed.signature)}`),
+        (error: unknown) => console.error(`Could not close session ${open?.channelId}:`, error),
+      )
+    }
     server.closeAllConnections()
     server.close()
     // A failed clean-up must not hide the error that ended the run.

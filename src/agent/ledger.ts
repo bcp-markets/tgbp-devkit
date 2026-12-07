@@ -72,7 +72,7 @@ export interface LedgerEntry {
   /**
    * Set on an entry that records what happened rather than a spend: a swap's tGBP deposit sent, a
    * swap whose USDC had not arrived by the seller's deadline, a swap whose USDC arrived, a swap
-   * that ended without converting, a swap an operator closed, or a USDC payment that settled. A
+   * that ended without converting, a swap an operator closed, a USDC payment that settled, or an MPP session that closed. A
    * record counts towards no cap, budget or rate, and no rule checks it.
    */
   record?: LedgerRecord
@@ -86,12 +86,12 @@ export interface LedgerEntry {
   credential?: LedgerCredential
   /**
    * MPP sessions only: the session's payment channel id. The entry that opens a session
-   * carries the whole deposit as its `amount`; the record that closes it carries
+   * carries the whole deposit as its `amount`; its `session-closed` record carries
    * `sessionSpent` and an `amount` of `0`.
    */
   session?: string
   /**
-   * MPP sessions only, on the close record: what the session spent, in pounds. It is a note,
+   * MPP sessions only, on the `session-closed` record: what the session spent, in pounds. It is a note,
    * never a refund: the open entry keeps counting the whole deposit against every cap.
    */
   sessionSpent?: string
@@ -120,6 +120,7 @@ export const LEDGER_RECORDS = [
   'swap-closed',
   'settled',
   'agent-revoked',
+  'session-closed',
 ] as const
 export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
 
@@ -357,6 +358,11 @@ export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefi
   }
   // A swap that buys USDC is closed by its swap intent, so a leg without one could never close.
   if (action === 'swap' && usdc !== undefined && swapIntentId === undefined) return 'swapIntentId'
+  // A session spend belongs on its close record only, and a close record names its session.
+  if ((entry.sessionSpent !== undefined) !== (record === 'session-closed')) return 'sessionSpent'
+  if (record === 'session-closed' && (typeof entry.session !== 'string' || entry.session === '')) {
+    return 'session'
+  }
   if (record === 'swap-closed') {
     if (swapIntentId === undefined) return 'swapIntentId'
     if (typeof entry.reason !== 'string' || entry.reason.trim() === '') return 'reason'

@@ -7,12 +7,34 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { generateKeyPairSigner, type KeyPairSigner } from '@solana/kit'
+import {
+  AccountRole,
+  address,
+  appendTransactionMessageInstructions,
+  type Blockhash,
+  compileTransaction,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getBase64EncodedWireTransaction,
+  type Instruction,
+  type KeyPairSigner,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from '@solana/kit'
+import { serializeSessionCredential } from '@solana/mpp/client'
 import express from 'express'
-import { Challenge, Credential } from 'mppx'
+import { Challenge, Credential, Receipt } from 'mppx'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { VOUCHER_NOT_RISING, VOUCHER_REPLAYED } from '../examples/x402-seller/mpp-session.js'
+import {
+  ACTION_NOT_ACCEPTED,
+  CHANNEL_UNKNOWN,
+  OPEN_TRANSACTION_REFUSED,
+  openTransactionProblem,
+  VOUCHER_NOT_RISING,
+  VOUCHER_REPLAYED,
+} from '../examples/x402-seller/mpp-session.js'
 import { sellerApp } from '../examples/x402-seller/seller.js'
 import {
   createSpendGuard,
@@ -21,7 +43,11 @@ import {
   type SpendGuard,
   type SpendPolicy,
 } from '../src/agent/index.js'
-import { openTgbpSolanaSession, TGBP_SOLANA_DEVNET } from '../src/mpp/solana-session.js'
+import {
+  openTgbpSolanaSession,
+  PAYMENT_CHANNELS_PROGRAM,
+  TGBP_SOLANA_DEVNET,
+} from '../src/mpp/solana-session.js'
 import { fakeFacilitator, serve } from './x402-fakes.js'
 
 const token = TGBP_SOLANA_DEVNET
@@ -110,6 +136,54 @@ function voucherTotal(authorization: string | null): bigint {
   }
   if (payload.action !== 'voucher' || !payload.voucher) throw new Error(`a ${payload.action}`)
   return BigInt(payload.voucher.data.cumulativeAmount)
+}
+
+type ChallengeRequest = Record<string, unknown>
+
+/** A fetch that rewrites each 402's session challenge, as a hostile seller would send it. */
+function tamperingFetch(change: (request: ChallengeRequest) => ChallengeRequest): typeof fetch {
+  return async (input, init) => {
+    const response = await fetch(input, init)
+    if (response.status !== 402) return response
+    const headers = new Headers(response.headers)
+    headers.delete('www-authenticate')
+    for (const challenge of Challenge.fromResponseList(response)) {
+      const request = change(challenge.request as ChallengeRequest)
+      headers.append('WWW-Authenticate', Challenge.serialize({ ...challenge, request } as never))
+    }
+    return new Response(await response.text(), { status: 402, headers })
+  }
+}
+
+/** A fetch whose close answer carries a receipt that names `reference`, or none. */
+function closeReceiptFetch(reference: (channelId: string) => string | undefined): typeof fetch {
+  return async (input, init) => {
+    const response = await fetch(input, init)
+    const authorization = new Headers(init?.headers).get('authorization')
+    if (authorization === null) return response
+    const { payload } = Credential.deserialize(authorization) as {
+      payload: { action: string; channelId?: string }
+    }
+    if (payload.action !== 'close' || payload.channelId === undefined) return response
+    const headers = new Headers(response.headers)
+    const header = headers.get('payment-receipt')
+    const named = reference(payload.channelId)
+    headers.delete('payment-receipt')
+    if (header !== null && named !== undefined) {
+      headers.set(
+        'payment-receipt',
+        Receipt.serialize({ ...Receipt.deserialize(header), reference: named }),
+      )
+    }
+    return new Response(await response.text(), { status: response.status, headers })
+  }
+}
+
+/** Sends a session credential with `payload` against a fresh challenge from the seller. */
+async function sendCredential(payload: Record<string, unknown>): Promise<Response> {
+  const [challenge] = Challenge.fromResponseList(await fetch(`${server.url}/stream`))
+  const authorization = serializeSessionCredential({ challenge, payload } as never)
+  return fetch(`${server.url}/stream`, { headers: { Authorization: authorization } })
 }
 
 async function refusal(promise: Promise<unknown>): Promise<unknown> {
@@ -325,6 +399,71 @@ describe('openTgbpSolanaSession', () => {
     expect(totals).toEqual([ONE_PENNY, 2n * ONE_PENNY, 3n * ONE_PENNY])
   })
 
+  it.each<[string, (r: ChallengeRequest) => ChallengeRequest, string]>([
+    [
+      'another program',
+      (r: ChallengeRequest) => ({ ...r, programId: '11111111111111111111111111111111' }),
+      'runs on program',
+    ],
+    [
+      'splits',
+      (r: ChallengeRequest) => ({ ...r, splits: [{ bps: 5000, recipient: payer.address }] }),
+      'splits the payment',
+    ],
+    [
+      'the payer as operator',
+      (r: ChallengeRequest) => ({ ...r, operator: payer.address }),
+      'cannot pay for the open',
+    ],
+  ])('refuses a challenge with %s before anything is signed or sent', async (_, change, why) => {
+    const error = await refusal(
+      openTgbpSolanaSession({
+        url: `${server.url}/stream`,
+        signer: payer,
+        guard: guardFor(),
+        depositPence: 50,
+        reason: 'a metered data stream',
+        fetch: tamperingFetch(change),
+      }),
+    )
+    expect(isTgbpKitError(error, 'PAYMENT_NOT_OFFERED')).toBe(true)
+    expect((error as Error).message).toMatch(why)
+    expect(sent).toEqual([])
+    expect(await ledger()).toEqual([])
+  })
+
+  it('pays no voucher once the spend policy has expired', async () => {
+    const session = await openTgbpSolanaSession({
+      url: `${server.url}/stream`,
+      signer: payer,
+      guard: guardFor({ expiresAt: '2099-01-01T00:00:00Z' }),
+      depositPence: 10,
+      reason: 'a metered data stream',
+    })
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2099-01-01T00:00:00Z'))
+    const error = await refusal(session.next())
+    expect(isTgbpKitError(error, 'SPEND_POLICY_DENIED')).toBe(true)
+    expect(session.spent).toBe(0n)
+  })
+
+  it.each([
+    ['no receipt', () => undefined],
+    ['a receipt that names the channel, not a transaction', (channelId: string) => channelId],
+  ])('keeps a close with %s open and unconfirmed, and records nothing', async (_, reference) => {
+    const session = await openTgbpSolanaSession({
+      url: `${server.url}/stream`,
+      signer: payer,
+      guard: guardFor(),
+      depositPence: 10,
+      reason: 'a metered data stream',
+      fetch: closeReceiptFetch(reference),
+    })
+    await session.next()
+    const error = await refusal(session.close())
+    expect(isTgbpKitError(error, 'PAYMENT_UNCONFIRMED')).toBe(true)
+    expect(await ledger()).toHaveLength(1)
+  })
+
   it('closes in one more transaction, returns the unused deposit, and records the final spend', async () => {
     const session = await openTgbpSolanaSession({
       url: `${server.url}/stream`,
@@ -351,6 +490,7 @@ describe('openTgbpSolanaSession', () => {
       sessionSpent: '0.03',
       url: `${server.url}/stream`,
       destination: seller.address,
+      record: 'session-closed',
     })
     await expect(session.next()).rejects.toThrow('is closed')
   })
@@ -385,6 +525,75 @@ describe('the seller checks each voucher', () => {
     // Neither refusal ran the route: the next unit served is the third.
     expect(await (await session.next()).json()).toMatchObject({ unit: 3 })
   })
+
+  it('takes no topUp, no open without its transaction, and no voucher for a channel it never opened', async () => {
+    const answers = [
+      await sendCredential({
+        action: 'topUp',
+        channelId: payer.address,
+        newDeposit: '100',
+        signature: OPEN_SIGNATURE,
+      }),
+      await sendCredential({
+        action: 'open',
+        channelId: payer.address,
+        approvedAmount: '100',
+        authorizedSigner: payer.address,
+      }),
+      await sendCredential({
+        action: 'voucher',
+        voucher: {
+          data: { channelId: payer.address, cumulativeAmount: ONE_PENNY.toString() },
+          signature: OPEN_SIGNATURE,
+        },
+      }),
+    ]
+    expect(answers.map((answer) => answer.status)).toEqual([402, 402, 402])
+    expect(await Promise.all(answers.map((answer) => answer.json()))).toEqual([
+      { error: ACTION_NOT_ACCEPTED },
+      { error: OPEN_TRANSACTION_REFUSED },
+      { error: CHANNEL_UNKNOWN },
+    ])
+    expect(sent).toEqual([])
+  })
+
+  it('signs an open transaction only when it does nothing but open a channel the buyer funds', async () => {
+    const wire = (...instructions: Instruction[]) =>
+      getBase64EncodedWireTransaction(
+        compileTransaction(
+          pipe(
+            createTransactionMessage({ version: 0 }),
+            (m) => setTransactionMessageFeePayer(seller.address, m),
+            (m) =>
+              setTransactionMessageLifetimeUsingBlockhash(
+                { blockhash: BLOCKHASH as Blockhash, lastValidBlockHeight: 0n },
+                m,
+              ),
+            (m) => appendTransactionMessageInstructions(instructions, m),
+          ),
+        ),
+      )
+    const open = (funder: string): Instruction => ({
+      programAddress: address(PAYMENT_CHANNELS_PROGRAM),
+      accounts: [{ address: address(funder), role: AccountRole.WRITABLE_SIGNER }],
+      data: new Uint8Array([0]),
+    })
+    const drain: Instruction = {
+      programAddress: address('11111111111111111111111111111111'),
+      accounts: [{ address: seller.address, role: AccountRole.WRITABLE_SIGNER }],
+      data: new Uint8Array([2]),
+    }
+    expect(openTransactionProblem(wire(open(payer.address)), seller.address)).toBeUndefined()
+    expect(openTransactionProblem(wire(open(payer.address), drain), seller.address)).toBe(
+      'its transaction is not one instruction',
+    )
+    expect(openTransactionProblem(wire(drain), seller.address)).toMatch('runs program 1111')
+    expect(openTransactionProblem(wire(open(seller.address)), seller.address)).toBe(
+      'the seller would fund its deposit',
+    )
+    expect(openTransactionProblem('not base64 at all', seller.address)).toMatch('does not decode')
+    expect(openTransactionProblem(undefined, seller.address)).toBe('it carries no transaction')
+  })
 })
 
 describe('session records in the spend ledger', () => {
@@ -416,8 +625,13 @@ describe('session records in the spend ledger', () => {
   it('writes a close record that counts nothing toward the daily cap', async () => {
     const g = guard()
     await g.authorize(open('chan1'))
-    const record = await g.recordSessionClose(close('chan1', '0.2'))
-    expect(record).toMatchObject({ amount: '0', session: 'chan1', sessionSpent: '0.2' })
+    const record = await g.recordSessionClose?.(close('chan1', '0.2'))
+    expect(record).toMatchObject({
+      amount: '0',
+      session: 'chan1',
+      sessionSpent: '0.2',
+      record: 'session-closed',
+    })
     expect((await g.budget()).spent).toBe('1')
     expect((await ledger()).at(-1)).toEqual(record)
   })
@@ -431,17 +645,50 @@ describe('session records in the spend ledger', () => {
       },
     })
     await g.authorize(open('chan1'))
-    await g.recordSessionClose(close('chan1', '0.5'))
+    await g.recordSessionClose?.(close('chan1', '0.5'))
     await expect(g.authorize(open('chan2'))).resolves.toMatchObject({ session: 'chan2' })
   })
 
   it('refuses a close for an unknown session, a spend above the deposit, or a negative spend', async () => {
     const g = guard()
     await g.authorize(open('chan1'))
-    await expect(g.recordSessionClose(close('chan2', '0.1'))).rejects.toThrow(RangeError)
-    await expect(g.recordSessionClose(close('chan1', '1.01'))).rejects.toThrow('above its deposit')
-    await expect(g.recordSessionClose(close('chan1', '-1'))).rejects.toThrow(RangeError)
+    await expect(g.recordSessionClose?.(close('chan2', '0.1'))).rejects.toThrow(RangeError)
+    await expect(g.recordSessionClose?.(close('chan1', '1.01'))).rejects.toThrow(
+      'above its deposit',
+    )
+    await expect(g.recordSessionClose?.(close('chan1', '-1'))).rejects.toThrow(RangeError)
     expect(await ledger()).toHaveLength(1)
+  })
+
+  it('writes a session close only through recordSessionClose', async () => {
+    const g = guard()
+    await g.authorize(open('chan1'))
+    await expect(
+      g.record?.({
+        action: 'x402',
+        chain: 'solana-devnet',
+        destination: seller.address,
+        amount: '0',
+        session: 'chan1',
+        sessionSpent: '0.1',
+        record: 'session-closed',
+      }),
+    ).rejects.toThrow('recordSessionClose')
+    expect(await ledger()).toHaveLength(1)
+  })
+
+  it('refuses a second close, or one that names another payee or URL', async () => {
+    const g = guard()
+    await g.authorize(open('chan1'))
+    await expect(
+      g.recordSessionClose?.({ ...close('chan1', '0.1'), destination: payer.address }),
+    ).rejects.toThrow('another chain, payee or URL')
+    await expect(
+      g.recordSessionClose?.({ ...close('chan1', '0.1'), url: `${server.url}/other` }),
+    ).rejects.toThrow('another chain, payee or URL')
+    await g.recordSessionClose?.(close('chan1', '0.1'))
+    await expect(g.recordSessionClose?.(close('chan1', '0.1'))).rejects.toThrow('already records')
+    expect(await ledger()).toHaveLength(2)
   })
 
   it('refuses a ledger whose session spend or session id is corrupt', async () => {
@@ -458,6 +705,8 @@ describe('session records in the spend ledger', () => {
       { ...entry, sessionSpent: 'lots' },
       { ...entry, sessionSpent: 5 },
       { ...entry, session: 7 },
+      { ...entry, record: 'session-closed' },
+      { ...entry, record: 'session-closed', sessionSpent: '0.1', session: '' },
     ]) {
       await writeFile(ledgerPath, `${JSON.stringify(corrupt)}\n`)
       const error = await refusal(guard().budget())

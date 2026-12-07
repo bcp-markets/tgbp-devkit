@@ -248,7 +248,7 @@ export interface SpendGuard {
    * happened. Throws `RangeError` when `spent` is malformed, negative or above the session's
    * deposit, or when the ledger holds no entry that opened the session.
    */
-  recordSessionClose(record: SessionCloseRecord): Promise<LedgerEntry>
+  recordSessionClose?(record: SessionCloseRecord): Promise<LedgerEntry>
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60_000
@@ -349,10 +349,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         { category: service.category, spentInCategory: spentText },
       )
     }
-    // A session's close record is not a payment: its open entry already counted once.
-    const paidSince = (ms: number) =>
-      x402Since(ms).filter((entry) => entry.sessionSpent === undefined)
-    if (paidSince(MINUTE_MS).length >= x402.paymentsPerMinute) {
+    if (x402Since(MINUTE_MS).length >= x402.paymentsPerMinute) {
       return denied(
         'paymentsPerMinute',
         `the spend policy allows ${x402.paymentsPerMinute} x402 payments a minute`,
@@ -714,6 +711,10 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     // The guard's clock dates every record: a caller's own `at` or `day` never reaches the ledger.
     const entry: LedgerEntry = { ...fields, at: at.toISOString(), day: utcDay(at) }
     if (entry.record === undefined) throw new RangeError('malformed record')
+    // A close is checked against the session it closes, so it goes through recordSessionClose.
+    if (entry.record === 'session-closed') {
+      throw new RangeError('record a session close with recordSessionClose')
+    }
     // Checked as the ledger reads it, so a record written here always reads back.
     try {
       parseEntry(JSON.stringify(entry), `the ${entry.record} record`)
@@ -736,8 +737,8 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     }
   }
 
-  async function recordSessionClose(record: SessionCloseRecord): Promise<LedgerEntry> {
-    const { chain, destination, url, session, spent } = record ?? ({} as SessionCloseRecord)
+  async function recordSessionClose(close: SessionCloseRecord): Promise<LedgerEntry> {
+    const { chain, destination, url, session, spent } = close ?? ({} as SessionCloseRecord)
     if (typeof session !== 'string' || session === '') {
       throw new RangeError('a session close needs the session id')
     }
@@ -750,21 +751,29 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       action: 'x402',
       chain,
       destination,
-      // Counts nothing: the open entry already counts the whole deposit.
+      // A record counts towards no cap: the open entry already counts the whole deposit.
       amount: '0',
       url,
       session,
       sessionSpent: formatAmount(spentUnits, POLICY_DECIMALS),
+      record: 'session-closed',
     }
     let result: ReserveResult<RangeError>
     try {
       result = await ledger.reserve(entry, (recorded) => {
         const opened = recorded.find(
-          (one) =>
-            one.action === 'x402' && one.session === session && one.sessionSpent === undefined,
+          (one) => one.action === 'x402' && one.record === undefined && one.session === session,
         )
         if (opened === undefined) {
           return new RangeError(`the ledger holds no entry that opened session ${session}`)
+        }
+        if (opened.chain !== chain || opened.destination !== destination || opened.url !== url) {
+          return new RangeError(
+            `the close of session ${session} names another chain, payee or URL than its open entry`,
+          )
+        }
+        if (recorded.some((one) => one.record === 'session-closed' && one.session === session)) {
+          return new RangeError(`the ledger already records the close of session ${session}`)
         }
         if (spentUnits > toPolicyUnits(opened.amount)) {
           return new RangeError(
@@ -777,14 +786,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         return undefined
       })
     } catch (error) {
-      throw new TgbpKitError(
-        'SPEND_POLICY_DENIED',
-        `The spend ledger ${ledger.path} cannot be read or written, so the close of session ${session} was not recorded`,
-        {
-          cause: error,
-          details: { rule: 'ledger', ledgerPath: ledger.path, ledgerError: errorMessage(error) },
-        },
-      )
+      throw recordDenied(ledger.path, `the close of session ${session} was not recorded`, error)
     }
     if (!result.ok) throw result.refusal
     return entry

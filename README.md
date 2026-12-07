@@ -901,7 +901,9 @@ funds the payer.
 `session`, on Solana devnet. `openTgbpSolanaSession` escrows a deposit in a payment channel once;
 each `next()` then pays one unit with an off-chain voucher, a signed running total, and `close()`
 settles the last voucher and returns the rest of the deposit. The open and the close are the only
-two on-chain transactions, and the seller pays both fees, so the payer needs test tGBP but no SOL.
+two on-chain transactions, and the seller, as the channel's operator, pays both fees (in
+`@solana/mpp` 0.7.0 the open names the operator fee payer and rent payer, and the seller sends the
+close), so the payer needs test tGBP but no SOL.
 It needs `@solana/kit`, `@solana/mpp` and `mppx`, and loads them when a session opens.
 
 ```ts
@@ -921,7 +923,9 @@ const { signature, spent, refunded } = await session.close()
 The spend guard authorizes the whole deposit once, before anything is signed, as one x402
 payment that names the session; the ledger keeps counting all of it, and `close()` adds a record
 of what the session spent that counts nothing. `next()` throws `PAYMENT_OVER_LIMIT`, and signs
-nothing, once another unit would pass the deposit. The example seller sells `GET /stream` this
+nothing, once another unit would pass the deposit. The kit opens a channel only on the
+payment-channels program `CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX`, with no split to another
+recipient, because the payer signs the open. The example seller sells `GET /stream` this
 way; `pnpm x402:solana-session` runs a whole session on devnet and checks it on chain. The
 [sessions page](https://dev.tokenisedgbp.com/sessions) has the details.
 

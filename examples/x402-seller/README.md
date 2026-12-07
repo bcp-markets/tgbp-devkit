@@ -97,16 +97,29 @@ route. The command line does not start sessions, because they need that key in t
   off-chain voucher, a signed running total. Closing settles the highest voucher and returns the
   rest of the deposit in one transaction.
 - **Who pays which fee.** The seller is the channel's operator: it pays the open transaction's
-  fee and the channel's rent, which the close returns to it, and it signs and pays for the close.
+  fee and the channel's rent, and it signs and pays for the close (`@solana/mpp` 0.7.0:
+  `buildOpenPaymentChannelTransaction` names the operator fee payer and rent payer;
+  `handleClose` sends the close).
   The buyer needs the deposit in tGBP and no SOL. One seller key is operator, merchant and
   recipient, and needs about 0.05 devnet SOL.
 - **Voucher checks.** Before the session method runs, the seller refuses a voucher that does not
   rise by at least the unit price over the last one it served on that channel: a replay gets
   `402` with `{"error":"voucher-replayed"}`, a lower one `{"error":"voucher-not-rising"}`, each
   with a fresh challenge, and the route does not run. The session method alone would serve a
-  replayed voucher again.
+  replayed voucher again. The floor is the store's watermark or the highest voucher served,
+  whichever is higher, and a voucher for a channel the store does not hold gets
+  `{"error":"channel-unknown"}`.
+- **Actions.** The seller takes `open`, `voucher` and `close` only (`action-not-accepted`
+  otherwise). It signs an open transaction as fee payer only when it holds one instruction, the
+  payment-channels open, with a payer other than the seller (`open-transaction-refused`
+  otherwise): the session method trusts a bare `open`, raises a deposit on any `topUp`
+  transaction that succeeded, and checks only the open instruction of a transaction it co-signs.
+  A `close` needs only the channel id, so anyone who knows it can close the channel early; that
+  settles what was paid and refunds the rest.
 
-The seller keeps each channel's state in memory, so a restart forgets open sessions. Its
-`@solana/mpp` is patched (`patches/`) so that a devnet close pays the devnet build's treasury.
+The seller keeps each channel's state in memory unless you pass a `store`, so a restart forgets
+open sessions. Its `@solana/mpp` is patched (`patches/`) so that a devnet close pays the devnet
+treasury owner; a seller outside this repo needs the same patch, and the kit's buyer side does
+not.
 [`examples/x402-demo/solana-session.ts`](../x402-demo/solana-session.ts) runs a whole session
 against it on devnet.

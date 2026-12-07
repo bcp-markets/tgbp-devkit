@@ -111,9 +111,12 @@ console.log(`https://explorer.solana.com/tx/${signature}?cluster=devnet`, spent,
       <li>
         <strong>The terms.</strong> It takes the seller's Solana <code>session</code> challenge
         only for the tGBP mint, 9 decimals and devnet, in pull mode with client-signed vouchers,
-        with a unit price in <code>minVoucherDelta</code>. Anything else throws
-        <code>PAYMENT_NOT_OFFERED</code>. A deposit above the challenge's <code>cap</code> throws
-        <code>PAYMENT_OVER_LIMIT</code>.
+        with a unit price in <code>minVoucherDelta</code>. The channel must run on the
+        payment-channels program <code>CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX</code>, pay no
+        split to another recipient, and have an operator other than the buyer: the buyer signs
+        the open, so another program could spend more than the deposit. Anything else throws
+        <code>PAYMENT_NOT_OFFERED</code>, before the spend guard is asked. A deposit above the
+        challenge's <code>cap</code> throws <code>PAYMENT_OVER_LIMIT</code>.
       </li>
       <li>
         <strong>The spend policy, once.</strong> Before anything is signed, the spend guard
@@ -126,13 +129,20 @@ console.log(`https://explorer.solana.com/tx/${signature}?cluster=devnet`, spent,
         <strong>One voucher per unit.</strong> Each <code>next()</code> signs a running total one
         unit price higher than the last, and stops with <code>PAYMENT_OVER_LIMIT</code>, signing
         nothing, once another unit would pass the deposit. Calls run one at a time, so no two
-        vouchers share a total. A <code>402</code> with a fresh challenge gets the same voucher
-        once more; a second <code>402</code> throws <code>PAYMENT_REFUSED</code>.
+        vouchers share a total. A <code>402</code> with a fresh challenge for the same seller,
+        price and program gets the same voucher once more; any other <code>402</code> throws
+        <code>PAYMENT_REFUSED</code>. Once the spend policy expires, <code>next()</code> throws
+        <code>SPEND_POLICY_DENIED</code> and signs nothing. The <code>signal</code> passed to
+        <code>openTgbpSolanaSession</code> cancels the open only, so a deadline on the open never
+        stops the close; pass <code>next()</code> its own signal.
       </li>
       <li>
         <strong>The close.</strong> <code>close()</code> asks the seller to settle. Its receipt
         names the close transaction, and the spend ledger then records what the session spent,
-        in a record that counts nothing against the caps.
+        in a <code>session-closed</code> record that counts nothing against the caps, once per
+        session. A receipt that names no transaction throws <code>PAYMENT_UNCONFIRMED</code>, and
+        the session stays open, so <code>close()</code> can be called again. A ledger that cannot
+        record the close comes back as <code>ledgerError</code>, because the session closed.
       </li>
     </ul>
 
@@ -150,13 +160,17 @@ console.log(`https://explorer.solana.com/tx/${signature}?cluster=devnet`, spent,
       The seller is the channel's operator. The buyer signs the open transaction, which moves the
       deposit into the channel's escrow; the seller adds its signature, submits it, and pays its
       fee and the channel's rent. The close settles the highest voucher and returns the rest of
-      the deposit in one transaction, which the seller signs and pays for, and it returns the
-      rent to the seller. The buyer needs the deposit in tGBP and no SOL.
+      the deposit in one transaction, which the seller signs and pays for. The buyer needs the
+      deposit in tGBP and no SOL. Source: <code>@solana/mpp</code> 0.7.0, whose
+      <code>buildOpenPaymentChannelTransaction</code> names the operator fee payer and rent payer,
+      and whose server <code>handleClose</code> signs and sends the close.
     </p>
     <p>
       The seller refuses a voucher that does not rise by at least the unit price over the last one
       it served, with <code>402</code>, a fresh challenge and <code>voucher-replayed</code> or
-      <code>voucher-not-rising</code>. The
+      <code>voucher-not-rising</code>. It takes only the <code>open</code>, <code>voucher</code>
+      and <code>close</code> actions, an open only with a transaction that does nothing but open
+      a channel the buyer funds, and a voucher only for a channel it opened. The
       <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/x402-demo">x402
       demo</a>'s <code>pnpm x402:solana-session</code> runs a whole session on devnet, 150 units
       against a 200p deposit, and checks both transactions on chain.
