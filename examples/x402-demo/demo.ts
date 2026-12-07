@@ -1,5 +1,5 @@
 /**
- * An agent pays 5p of test tGBP for an API call over x402 on Base Sepolia,
+ * An agent pays 5p of test tGBP for an API call over x402 (or MPP) on Base Sepolia,
  * from a wallet that holds no ETH. The API is the example seller in
  * `examples/x402-seller`, run in this process. This is also the end-to-end
  * test of `@bcptechnologies/tgbp-kit/x402`: it exits 1 if any check fails.
@@ -7,6 +7,7 @@
  *   pnpm x402:demo --fund-from <foundry keystore account>
  *   pnpm x402:demo --pay-to <address>        # fund the printed payer yourself
  *   pnpm x402:demo --pay-to <address> --mcp  # pay through the MCP server's tgbp_x402_pay
+ *   pnpm x402:demo --pay-to <address> --mpp  # pay over MPP with the custom `tgbp` method
  *
  * The payer is a fresh key made in memory for this run and never written down.
  * With `--fund-from`, `cast` sends it the price from that keystore (it asks for
@@ -25,6 +26,8 @@ import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
 import { HTTPFacilitatorClient } from '@x402/core/server'
+import { Receipt } from 'mppx'
+import { Mppx } from 'mppx/client'
 import {
   createPublicClient,
   createWalletClient,
@@ -45,6 +48,7 @@ import { createTgbpMcpServer } from '../../src/mcp/server.js'
 import { getEvmToken } from '../../src/registry/index.js'
 import { createTgbpPaymentFetch } from '../../src/x402/client.js'
 import { penceToBaseUnits } from '../../src/x402/server.js'
+import { tgbpMppClientMethod } from '../x402-seller/mpp.js'
 import { QUOTE_PENCE, sellerApp } from '../x402-seller/seller.js'
 
 const { values } = parseArgs({
@@ -52,6 +56,7 @@ const { values } = parseArgs({
     'fund-from': { type: 'string' },
     'pay-to': { type: 'string' },
     mcp: { type: 'boolean' },
+    mpp: { type: 'boolean' },
     chain: { type: 'string', default: 'base-sepolia' },
     pence: { type: 'string', default: String(QUOTE_PENCE) },
     facilitator: { type: 'string' },
@@ -63,6 +68,8 @@ if (values.chain !== 'base' && values.chain !== 'base-sepolia') {
 }
 const mainnet = values.chain === 'base'
 if (mainnet && values.mcp) throw new Error('--mcp runs on Base Sepolia only')
+if (mainnet && values.mpp) throw new Error('--mpp runs on Base Sepolia only')
+if (values.mcp && values.mpp) throw new Error('pass --mcp or --mpp, not both')
 const PENCE = Number(values.pence)
 const token = getEvmToken(values.chain)
 const price = penceToBaseUnits(PENCE, token)
@@ -178,9 +185,24 @@ async function approveFirstPayment(): Promise<boolean> {
   return true
 }
 
-/** Pays for `url` with the payment fetch, or with `--mcp` through the MCP server's `tgbp_x402_pay`. */
+/**
+ * Pays for `url` with the payment fetch, with `--mcp` through the MCP server's `tgbp_x402_pay`,
+ * or with `--mpp` over MPP: the mppx client answers the seller's `tgbp` challenge.
+ */
 async function payFor(url: string, policy: SpendPolicy, ledgerPath: string): Promise<Paid> {
   const reason = 'a sterling quote'
+  if (values.mpp) {
+    const { fetch: mppFetch } = Mppx.create({
+      methods: [tgbpMppClientMethod({ publicClient, walletClient, token, maxAmount: price })],
+      polyfill: false,
+    })
+    const response = await mppFetch(url)
+    const receipt = response.headers.has('Payment-Receipt')
+      ? Receipt.fromResponse(response)
+      : undefined
+    if (receipt) console.log('Payment-Receipt:', JSON.stringify(receipt))
+    return { status: response.status, body: await response.text(), hash: receipt?.reference }
+  }
   if (!values.mcp) {
     const pay = createTgbpPaymentFetch({
       publicClient,
@@ -304,10 +326,13 @@ async function main(): Promise<void> {
       (await publicClient.getBalance({ address: account.address })) === 0n,
       'the payer still holds 0 ETH: the facilitator paid the gas',
     )
-    check(
-      (await createSpendGuard({ policy, ledgerPath }).budget()).remaining === '0',
-      'the spend ledger counted the payment against the daily cap',
-    )
+    // The mppx client pays without the kit's spend guard, so only the x402 paths fill the ledger.
+    if (!values.mpp) {
+      check(
+        (await createSpendGuard({ policy, ledgerPath }).budget()).remaining === '0',
+        'the spend ledger counted the payment against the daily cap',
+      )
+    }
   } finally {
     server.closeAllConnections()
     server.close()

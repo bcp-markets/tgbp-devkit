@@ -108,8 +108,13 @@ function pending(
  * Payments are remembered in this process only, until ten minutes after
  * their deadline. A payment forgotten unconfirmed is logged for the seller to
  * reconcile against its transaction.
+ *
+ * A facilitator this already wraps is returned as it is, so a seller can pass
+ * one wrapped facilitator to every protocol it serves and they share its
+ * records.
  */
 export function settleOnce(facilitator: FacilitatorClient, now = Date.now): FacilitatorClient {
+  if (wrapped.has(facilitator)) return facilitator
   const records = new Map<string, PaymentRecord>()
 
   const sweep = () => {
@@ -206,7 +211,7 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
     return result
   }
 
-  return {
+  const once: FacilitatorClient = {
     getSupported: () => facilitator.getSupported(),
 
     async verify(payment, requirements): Promise<VerifyResponse> {
@@ -256,7 +261,11 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       }
     },
   }
+  wrapped.add(once)
+  return once
 }
+
+const wrapped = new WeakSet<FacilitatorClient>()
 
 /**
  * The x402 HTTP server, with a pending settlement answered as HTTP 503 and
