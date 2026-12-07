@@ -8,6 +8,7 @@
  *   pnpm x402:demo --pay-to <address>        # fund the printed payer yourself
  *   pnpm x402:demo --pay-to <address> --mcp  # pay through the MCP server's tgbp_x402_pay
  *   pnpm x402:demo --pay-to <address> --mpp  # pay over MPP with the custom `tgbp` method
+ *   pnpm x402:demo --pay-to <address> --faucet  # the test tGBP faucet funds the payer
  *
  * The payer is a fresh key made in memory for this run and never written down.
  * With `--fund-from`, `cast` sends it the price from that keystore (it asks for
@@ -44,6 +45,7 @@ import { createSpendGuard } from '../../src/agent/guard.js'
 import type { SpendPolicy } from '../../src/agent/policy.js'
 import { formatAmount } from '../../src/amount.js'
 import { tgbpAbi } from '../../src/evm/abi.js'
+import { requestTestTgbp } from '../../src/faucet/index.js'
 import { createTgbpMcpServer } from '../../src/mcp/server.js'
 import { getEvmToken } from '../../src/registry/index.js'
 import { createTgbpPaymentFetch } from '../../src/x402/client.js'
@@ -57,6 +59,7 @@ const { values } = parseArgs({
     'pay-to': { type: 'string' },
     mcp: { type: 'boolean' },
     mpp: { type: 'boolean' },
+    faucet: { type: 'boolean' },
     chain: { type: 'string', default: 'base-sepolia' },
     pence: { type: 'string', default: String(QUOTE_PENCE) },
     facilitator: { type: 'string' },
@@ -70,6 +73,10 @@ const mainnet = values.chain === 'base'
 if (mainnet && values.mcp) throw new Error('--mcp runs on Base Sepolia only')
 if (mainnet && values.mpp) throw new Error('--mpp runs on Base Sepolia only')
 if (values.mcp && values.mpp) throw new Error('pass --mcp or --mpp, not both')
+if (mainnet && values.faucet) throw new Error('--faucet runs on Base Sepolia only')
+if (values.faucet && values['fund-from'] !== undefined) {
+  throw new Error('pass --faucet or --fund-from, not both')
+}
 const PENCE = Number(values.pence)
 const token = getEvmToken(values.chain)
 const price = penceToBaseUnits(PENCE, token)
@@ -159,8 +166,13 @@ async function fundWithCast(keystoreAccount: string): Promise<`0x${string}`> {
 }
 
 async function waitForFunding(): Promise<void> {
-  console.log(`Send ${formatAmount(price, token.decimals)} ${tgbp} to ${account.address}`)
-  if (!mainnet) console.log(`  npx -p @bcptechnologies/tgbp-kit tgbp-faucet ${account.address}`)
+  if (values.faucet) {
+    const drip = await requestTestTgbp({ address: account.address })
+    console.log(`Faucet sent ${drip.amount} ${tgbp}: ${drip.explorerUrl}`)
+  } else {
+    console.log(`Send ${formatAmount(price, token.decimals)} ${tgbp} to ${account.address}`)
+    if (!mainnet) console.log(`  npx -p @bcptechnologies/tgbp-kit tgbp-faucet ${account.address}`)
+  }
   const deadline = Date.now() + 15 * 60_000
   while (Date.now() < deadline) {
     try {
