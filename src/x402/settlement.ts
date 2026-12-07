@@ -239,9 +239,9 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
       return facilitator.verify(payment, requirements)
     },
 
-    async settle(payment, offered): Promise<SettleResponse> {
+    async settle(payment, requirements): Promise<SettleResponse> {
       sweep()
-      const requirements = cappedAtSigned(payment, offered)
+      noteExactRouteUsage(payment, requirements)
       const key = paymentKey(payment)
       const existing = records.get(key)
       if (existing?.settled) return alreadySettled(requirements, existing)
@@ -276,45 +276,31 @@ export function settleOnce(facilitator: FacilitatorClient, now = Date.now): Faci
 }
 
 /**
- * The requirements to settle, with an upto charge above the signed maximum cut
- * to the maximum. The facilitator would refuse it, and the buyer would get
- * nothing for work the route has done; the payer signed for the maximum. The
- * library matched the payment's `accepted` terms to the route's, and verify
- * checks the signature against them, so its amount is the route's maximum.
- * An exact route's charge is its price: a reported usage there makes the
- * facilitator refuse every payment, so the seller's log names the cause.
+ * Names a seller mistake in its log: an exact route's charge is its price, so
+ * usage reported with `setTgbpUsage` makes the facilitator refuse every
+ * payment. Under upto, the library refuses usage above the signed maximum
+ * before settlement starts.
  */
-function cappedAtSigned(
-  payment: PaymentPayload,
-  requirements: PaymentRequirements,
-): PaymentRequirements {
-  const maximum = payment.accepted?.amount
-  if (!/^\d+$/.test(requirements.amount) || typeof maximum !== 'string' || !/^\d+$/.test(maximum)) {
-    return requirements
-  }
-  const context = {
-    key: paymentKey(payment),
-    payTo: requirements.payTo,
-    usage: requirements.amount,
-    maximum,
-  }
-  if (requirements.scheme === 'exact') {
-    if (BigInt(requirements.amount) !== BigInt(maximum)) {
-      console.error(
-        'tGBP x402: an exact route reported usage with setTgbpUsage; the facilitator will refuse the payment',
-        context,
-      )
-    }
-    return requirements
-  }
-  if (requirements.scheme !== 'upto' || BigInt(requirements.amount) <= BigInt(maximum)) {
-    return requirements
+function noteExactRouteUsage(payment: PaymentPayload, requirements: PaymentRequirements): void {
+  const price = payment.accepted?.amount
+  if (
+    requirements.scheme !== 'exact' ||
+    typeof price !== 'string' ||
+    !/^\d+$/.test(price) ||
+    !/^\d+$/.test(requirements.amount) ||
+    BigInt(requirements.amount) === BigInt(price)
+  ) {
+    return
   }
   console.error(
-    'tGBP x402: reported usage is above the signed maximum; charging the maximum',
-    context,
+    'tGBP x402: an exact route reported usage with setTgbpUsage; the facilitator will refuse the payment',
+    {
+      key: paymentKey(payment),
+      payTo: requirements.payTo,
+      usage: requirements.amount,
+      maximum: price,
+    },
   )
-  return { ...requirements, amount: maximum }
 }
 
 /**

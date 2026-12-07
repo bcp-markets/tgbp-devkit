@@ -479,16 +479,11 @@ describe('tgbpPaymentMiddleware upto', () => {
     expect(fake.calls.settled.map((r) => r.amount)).toEqual(['0'])
   })
 
-  it('charges no more than the signed maximum when the handler reports more', async () => {
+  it('refuses the payment, charging nothing, when the handler reports more than the maximum', async () => {
     usage = 9
-    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
-      expect((await send(await paymentFor(`${server.url}/metered`))).status).toBe(200)
-      expect(fake.calls.settled.map((r) => r.amount)).toEqual([FIVE_PENCE.toString()])
-      expect(logged).toHaveBeenCalled()
-    } finally {
-      logged.mockRestore()
-    }
+    const response = await send(await paymentFor(`${server.url}/metered`))
+    expect(response.status).toBe(402)
+    expect(fake.calls.settle).toHaveLength(0)
   })
 
   it('settles a retry of a pending payment at the first usage, whatever the retry reports', async () => {

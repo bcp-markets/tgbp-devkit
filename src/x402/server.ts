@@ -156,9 +156,9 @@ export function tgbpPaymentMiddleware({
 /**
  * Reports what an `upto` request used, in whole pence, from the route
  * handler, before it sends the response. The facilitator charges this rather
- * than the signed maximum; zero charges nothing. Usage above the maximum is
- * charged at the maximum, and the seller's log records it; the buyer sees only
- * the maximum charged. It applies to an x402 payment on an `upto` route only:
+ * than the signed maximum; zero charges nothing. Usage above the maximum
+ * fails the payment: the buyer pays nothing and gets no response, so report
+ * at most the maximum. It applies to an x402 payment on an `upto` route only:
  * on an exact route the facilitator refuses the payment, and a request paid
  * over MPP or not paid ignores it.
  */

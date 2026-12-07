@@ -552,7 +552,8 @@ app.get('/rows', (req, res) => {
 
 - `setTgbpUsage(res, pence)` takes whole pence. Zero charges nothing. A route that reports no
   usage charges the full maximum.
-- Usage above the maximum is charged at the maximum, and the seller's log records it.
+- Usage above the maximum fails the payment: the buyer pays nothing and gets no response, so
+  report at most the maximum.
 - A retry of a pending payment settles the usage of the first attempt, whatever the retry reports.
 - The payer's signature names the facilitator that may settle it, which the facilitator's
   `/supported` answer supplies. x402.org supports upto on Base Sepolia, and

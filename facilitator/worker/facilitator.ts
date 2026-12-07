@@ -113,7 +113,7 @@ export function facilitatorSigner(
   address: Address,
   publicClient: PublicClient,
   walletClient: WalletClient,
-): FacilitatorEvmSigner {
+) {
   return toFacilitatorEvmSigner({
     address,
     readContract: (args) => publicClient.readContract({ ...args, account: address } as never),
