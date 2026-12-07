@@ -76,10 +76,7 @@ export async function bookDeposit({
     })
     const transaction = settlement?.transaction
     return {
-      booking: (await paidJson(
-        response,
-        `${merchant} was paid by settlement ${transaction}`,
-      )) as Booking,
+      booking: (await paidJson(response, transaction, `${merchant} was paid`)) as Booking,
       route: 'x402',
       transaction,
     }
@@ -101,7 +98,8 @@ export async function bookDeposit({
   const transaction = bought.settlement?.transaction
   const issued = (await paidJson(
     bought.response,
-    `the card issuer was paid ${pence}p by settlement ${transaction}`,
+    transaction,
+    `the card issuer was paid ${pence}p`,
   )) as SandboxCard
   if (issued.limitPence !== pence || issued.merchant !== merchant) {
     throw new Error(
@@ -129,19 +127,30 @@ export async function bookDeposit({
     )
   }
   return {
-    booking: (await paidJson(charged, `${merchant} charged ${loaded}`)) as Booking,
+    booking: (await paidJson(charged, transaction, `${merchant} charged ${loaded}`)) as Booking,
     route: 'card',
     transaction,
     cardLast4: number.slice(-4),
   }
 }
 
-/** Reads the JSON a paid request returned; a failure names what was already paid. */
-async function paidJson(response: Response, paid: string): Promise<unknown> {
+/**
+ * Reads the JSON a paid request returned; a failure names what was already paid. With no
+ * settlement, the site never asked for payment, so nothing was paid.
+ */
+async function paidJson(
+  response: Response,
+  transaction: string | undefined,
+  paid: string,
+): Promise<unknown> {
   try {
     return await json(response)
   } catch (error) {
-    throw new Error(`${paid}, but the answer was not usable`, { cause: error })
+    const message =
+      transaction === undefined
+        ? `${response.url} answered ${response.status} without asking for payment; nothing was paid`
+        : `${paid} by settlement ${transaction}, but the answer was not usable`
+    throw new Error(message, { cause: error })
   }
 }
 

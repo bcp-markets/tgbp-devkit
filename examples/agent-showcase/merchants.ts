@@ -91,6 +91,11 @@ export function restaurantApp({
     app.get(`/deposit/${party}`, (req, res) => book(party, req, res))
 
   function book(party: number, req: express.Request, res: express.Response): void {
+    // Express answers HEAD from a GET handler, but the middleware prices only GET.
+    if (req.method !== 'GET') {
+      res.status(405).set('Allow', 'GET').json({ error: 'use GET' })
+      return
+    }
     // The middleware runs this again when the buyer retries a pending settlement, so the
     // reference comes from the payment: a retry confirms the same booking.
     const payment = req.get('PAYMENT-SIGNATURE')

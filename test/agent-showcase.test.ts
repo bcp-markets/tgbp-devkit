@@ -259,6 +259,13 @@ describe('bookDeposit', () => {
     expect(fake.calls.settle).toHaveLength(1)
   })
 
+  it('says nothing was paid when no load of that size is for sale', async () => {
+    await expect(book(venue.url, 2)).rejects.toThrow(
+      /answered 404 without asking for payment; nothing was paid/,
+    )
+    expect(fake.calls.verify).toHaveLength(0)
+  })
+
   it('refuses to buy a card for a card-only site the owner never approved', async () => {
     const unapproved = await serve(
       venueApp({ name: 'Elsewhere Live', perPersonPence: 300, maxParty: 8, charge: issuer.charge }),
@@ -276,6 +283,11 @@ describe('bookDeposit', () => {
       })
       expect(response.status, path).toBe(404)
     }
+    const head = await fetch(`${restaurant.url}/deposit/2`, {
+      method: 'HEAD',
+      headers: { 'PAYMENT-SIGNATURE': 'junk' },
+    })
+    expect(head.status).toBe(405)
     for (const path of ['/cards/3e2', '/cards/0300', '/cards/300.0', '/cards/0x12c']) {
       const response = await fetch(`${issuerServer.url}${path}?merchant=http://venue.test`, {
         method: 'POST',
