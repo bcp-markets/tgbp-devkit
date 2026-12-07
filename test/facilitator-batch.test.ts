@@ -666,6 +666,35 @@ describe('batch-settlement settle', () => {
     expect(claimCalls()).toHaveLength(1)
   })
 
+  it("refuses a caller's refund whose channel or claims name a managed channel", async () => {
+    const s = scheme()
+    const managed = channel(PAYER_A)
+    const own = channel(PAYER_B)
+    fund(managed)
+    fund(own)
+    await pay(s, managed, 0n)
+    const req = requirements(0n, SELLER, { voucherManager: 'server' })
+    const refund = (ch: ReturnType<typeof channel>, claims: unknown[] = []) =>
+      ({
+        x402Version: 2,
+        accepted: req,
+        payload: {
+          type: 'refund',
+          channelConfig: ch,
+          voucher: { channelId: ch.id, maxClaimableAmount: '0', signature: '0x01' },
+          claims,
+        },
+      }) as unknown as PaymentPayload
+    const row = { voucher: { channel: managed, maxClaimableAmount: '0' }, signature: '0x01' }
+    for (const pmt of [refund(managed), refund(own, [row])]) {
+      expect((await s.verify(pmt, req)).invalidReason).toBe(REASONS.channelManaged)
+      expect((await s.settle(pmt, req)).errorReason).toBe(REASONS.channelManaged)
+    }
+    expect(settleSpy).not.toHaveBeenCalled()
+    // A refund of a channel the facilitator does not keep goes to the library.
+    expect((await s.verify(refund(own), req)).isValid).toBe(true)
+  })
+
   it('does not move the claimed total back when a claim lands between the check and the commit', async () => {
     const s = scheme({ claimAt: PENNY })
     const ch = channel(PAYER_A)
@@ -940,11 +969,157 @@ describe('batch-settlement claims', () => {
     }
     expect(sweepCalls()).toHaveLength(2)
     expect(sweepCalls().at(-1)).toEqual({ type: 'settle', receiver: SELLER, token: TOKEN.address })
-    // A claim read back from the chain is recorded with no transaction of its own.
+    // A claim read back from the chain is recorded with the hash of the claim sent for it.
     expect(paidRows(s).map((r) => [r.transaction, r.readBack, r.channels.length])).toEqual([
-      ['', true, 1],
-      ['', true, 1],
+      ['0xabc', true, 1],
+      ['0xabc', true, 1],
     ])
+  })
+
+  it('keeps rows for the whole claimed total when a pending claim mines and the payer pays again before the retry', async () => {
+    const s = scheme({ claimAt: PENNY })
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    pendingClaim()
+    await s.claimDue(serialize, NETWORK)
+    // The claim was mined after all, and the payer pays again before the retry.
+    ;(chain.get(ch.id) as ChainChannel).totalClaimed = PENNY
+    clock += 1_000
+    expect((await pay(s, ch, PENNY)).success).toBe(true)
+    expect(stored(s, ch)).toMatchObject({
+      totalClaimed: PENNY.toString(),
+      charges: [{ cumulative: (2n * PENNY).toString() }],
+    })
+    expect(stored(s, ch)?.lastClaimError).toBeUndefined()
+    clock += CLAIM_RETRY_MS
+    await s.claimDue(serialize, NETWORK)
+    expect(chain.get(ch.id)?.totalClaimed).toBe(2n * PENNY)
+    const rows = paidRows(s)
+    expect(rows.map((r) => [r.transaction, r.readBack])).toEqual([
+      ['0xabc', true],
+      ['0xc1a1', undefined],
+    ])
+    const sum = rows
+      .flatMap((r) => r.channels as Array<{ from: string; to: string }>)
+      .reduce((total, c) => total + BigInt(c.to) - BigInt(c.from), 0n)
+    expect(sum).toBe(2n * PENNY)
+  })
+
+  it('alerts once a claim has gone unconfirmed three times in a row, and at once while the payer is withdrawing', async () => {
+    const s = scheme({ claimAt: PENNY })
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    for (const wait of [0, CLAIM_RETRY_MS, 2 * CLAIM_RETRY_MS]) {
+      clock += wait
+      pendingClaim()
+      await s.claimDue(serialize, NETWORK)
+    }
+    expect(claimCalls()).toHaveLength(3)
+    expect(stored(s, ch)?.lastClaimError).toMatchObject({ attempts: 3, transaction: '0xabc' })
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toContain('failed 3 times')
+    expect(alerts[0]).toContain('settlement_pending')
+
+    const other = channel(PAYER_B)
+    fund(other)
+    await pay(s, other, 0n)
+    ;(chain.get(other.id) as ChainChannel).withdrawRequestedAt = 123
+    await s.verify(payment(other, 2n * PENNY, PENNY), requirements(PENNY))
+    alerts = []
+    // The first channel waits out its retry, so this claim is the withdrawing channel's alone.
+    pendingClaim()
+    await s.claimDue(serialize, NETWORK)
+    expect(alerts).toEqual([expect.stringContaining('while the payer is withdrawing')])
+  })
+
+  it('reads a sweep sent without a receipt back as landed when the next sweep finds nothing to settle', async () => {
+    const s = scheme({ claimAt: PENNY })
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    const library = settleSpy.getMockImplementation() as BatchSettlementEvmScheme['settle']
+    let held = true
+    settleSpy.mockImplementation(async (payload, req) => {
+      if ((payload.payload as { type: string }).type === 'settle' && held) {
+        held = false
+        // It mines after the facilitator stops waiting.
+        unswept.delete(SELLER)
+        return {
+          success: false,
+          errorReason: 'settlement_pending',
+          transaction: '0x5e00',
+          network: req.network,
+        }
+      }
+      return library(payload, req)
+    })
+    await s.claimDue(serialize, NETWORK)
+    expect(s.storage.map.get(`bs:sweeppending:${SELLER}`)).toBe('0x5e00')
+    expect(s.storage.map.get('bs:sweep')).toEqual([SELLER])
+    await s.claimDue(serialize, NETWORK)
+    expect(sweepCalls()).toHaveLength(2)
+    const swept = [...s.storage.map].filter(([key]) => key.startsWith(`bs:swept:${SELLER}:`))
+    expect(swept.map(([, row]) => row)).toEqual([
+      { at: clock, transaction: '0x5e00', readBack: true },
+    ])
+    expect(s.storage.map.has(`bs:sweeppending:${SELLER}`)).toBe(false)
+    expect(s.storage.map.get('bs:sweep')).toEqual([])
+  })
+
+  it('stops the run on a full settlement queue at the sweep without counting it as a failed sweep', async () => {
+    const s = scheme({ claimAt: PENNY })
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    let calls = 0
+    // The claim gets through the queue; the sweep finds it full.
+    const full = <T>(run: () => Promise<T>): Promise<T> =>
+      ++calls === 1 ? run() : Promise.reject(busy())
+    await expect(s.claimDue(full, NETWORK)).rejects.toMatchObject({ name: 'Busy' })
+    expect(claimCalls()).toHaveLength(1)
+    expect(s.storage.map.has(`bs:sweepfail:${SELLER}`)).toBe(false)
+    expect(s.storage.map.get('bs:sweep')).toEqual([SELLER])
+  })
+
+  it('takes the next payment after the seller claims above the ledger on chain itself, once', async () => {
+    const s = scheme()
+    const ch = channel(PAYER_A)
+    fund(ch)
+    await pay(s, ch, 0n)
+    // The seller claims a voucher on chain that the facilitator verified but never charged.
+    ;(chain.get(ch.id) as ChainChannel).totalClaimed = 3n * PENNY
+    const pmt = payment(ch, 4n * PENNY, PENNY)
+    const verified = await s.verify(pmt, requirements(PENNY))
+    expect(verified).toMatchObject({
+      isValid: true,
+      extra: { chargedCumulativeAmount: (3n * PENNY).toString() },
+    })
+    const inner = { ...(pmt.payload as object), pendingId: verified.extra?.pendingId }
+    const settled = await s.settle(
+      { ...pmt, payload: inner } as PaymentPayload,
+      requirements(PENNY),
+    )
+    expect(settled.success).toBe(true)
+    expect(stored(s, ch)).toMatchObject({
+      chargedCumulativeAmount: (4n * PENNY).toString(),
+      totalClaimed: (3n * PENNY).toString(),
+      charges: [{ cumulative: (4n * PENNY).toString() }],
+    })
+    expect(paidRows(s)).toEqual([
+      {
+        at: clock,
+        transaction: '',
+        readBack: true,
+        channels: [{ channelId: ch.id, from: '0', to: (3n * PENNY).toString() }],
+      },
+    ])
+    expect(await s.settle(pmt, requirements(PENNY))).toMatchObject({
+      success: false,
+      errorReason: REASONS.cumulativeMismatch,
+    })
+    expect(paidRows(s)).toHaveLength(1)
   })
 
   it('counts a failed claim of one channel as claimed when the chain shows it landed', async () => {
@@ -1153,6 +1328,23 @@ describe('handle with batch-settlement', () => {
       d,
     )
     expect(d.serialize).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a payTo that is the claim authorizer, as for the gas key', async () => {
+    const s = scheme()
+    const ch = channel(PAYER_A)
+    fund(ch)
+    const req = requirements(PENNY, authorizer.address)
+    const body = { paymentPayload: payment(ch, PENNY, PENNY), paymentRequirements: req }
+    expect(await (await handle(post('/verify', body), deps(s))).json()).toEqual({
+      isValid: false,
+      invalidReason: 'invalid_pay_to',
+    })
+    expect(await (await handle(post('/settle', body), deps(s))).json()).toMatchObject({
+      success: false,
+      errorReason: 'invalid_pay_to',
+    })
+    expect(verifySpy).not.toHaveBeenCalled()
   })
 
   it('queues a self-managed deposit even when it is marked cancel', async () => {

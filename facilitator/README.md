@@ -64,7 +64,9 @@ The spec has two modes, and the facilitator serves both.
   voucher and the charged total per channel in Durable Object storage. It decides when to claim.
   The seller only calls `/verify` and `/settle`, as for any scheme. This mode needs
   `FACILITATOR_AUTHORIZER_KEY`, which signs claims as every managed channel's
-  `receiverAuthorizer`. That key holds nothing and must not be the gas key.
+  `receiverAuthorizer`. That key holds nothing and must not be the gas key; a `payTo` equal to
+  it is refused. Use one `FACILITATOR_AUTHORIZER_KEY` per chain deployment, since that key can
+  call the contract's `claim()` and `refund()` on every channel that names it.
 - **Self-managed** (`voucherManager: "server"`). The seller keeps its vouchers, decides when
   to claim, and sends `claim` and `settle` to `/settle` itself. The facilitator only verifies and
   submits.
@@ -101,9 +103,11 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
   batch in halves until it finds the channel that cannot be claimed, so other payers still
   settle. It records the failure on that channel and tries again after a minute, then a minute
   more per attempt, up to an hour. A claim sent but not confirmed (`settlement_pending`) is not
-  split or resent: the next run reads the channel's claimed total from the chain first. After
-  three failures in a row, or any failure while the payer is withdrawing, it posts to
-  `ALERT_WEBHOOK_URL`. A sweep that fails three times in a row does the same.
+  split. The next run reads the channel's claimed total from the chain first and, if the claim
+  has not landed, sends it again; the contract treats the second claim as a no-op once the
+  first lands. An unconfirmed claim counts as a failure. After three failures in a row, or any
+  failure while the payer is withdrawing, it posts to `ALERT_WEBHOOK_URL`. A sweep that fails
+  three times in a row does the same.
 - **Money moved but not recorded.** If a deposit lands on chain and the facilitator
   then fails to record it, it logs and alerts with the transaction hash before it answers.
 - **The seller sees what is unsettled.** `GET /batch-settlement/unsettled?payTo=<seller>`
@@ -126,6 +130,10 @@ seller. `claimAfterSecs` must be 60 to 43,200: half the one-day withdrawal delay
   facilitator's own key, so the facilitator refuses managed refunds
   (`invalid_batch_settlement_evm_managed_refund_unsupported`) until it signs them itself after
   checking the seller's consent. Meanwhile a payer's exit is the timed withdrawal.
+- **The seller can act on chain directly.** The channel's receiver can call the contract's
+  `refund()` and `claim()` itself, outside the facilitator's records. A direct refund gives up
+  the seller's unclaimed charges. The facilitator reads a direct claim back from the chain at
+  the channel's next payment and keeps a row of it.
 
 ### Choices the spec leaves open
 

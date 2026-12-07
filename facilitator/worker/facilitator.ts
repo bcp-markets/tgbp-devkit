@@ -147,7 +147,12 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
       return json(400, { error: 'send JSON with paymentPayload and paymentRequirements' })
     }
     const { paymentPayload, paymentRequirements } = body
-    const signers = Object.values(facilitator.getSupported().signers).flat()
+    const supported = facilitator.getSupported()
+    // The claim authorizer, advertised only with FACILITATOR_AUTHORIZER_KEY set, holds nothing either.
+    const authorizers = supported.kinds.flatMap((kind) =>
+      typeof kind.extra?.receiverAuthorizer === 'string' ? [kind.extra.receiverAuthorizer] : [],
+    )
+    const signers = [...Object.values(supported.signers).flat(), ...authorizers]
     const refusal = refuse(paymentRequirements, deps.token, signers)
     if (action === 'verify') {
       if (refusal) return json(200, { isValid: false, invalidReason: refusal })
@@ -240,7 +245,7 @@ export function refuse(
   ) {
     return 'unsupported_asset'
   }
-  // Paying the gas key would mix tGBP into a key that must hold none.
+  // Paying the gas key or the claim authorizer would mix tGBP into a key that must hold none.
   const { payTo } = requirements
   if (
     typeof payTo !== 'string' ||
@@ -275,12 +280,17 @@ function logSettlement(
   )
 }
 
-/** A copy without URLs in the library's messages: viem puts the RPC URL, API key and all, in them. */
+/**
+ * A copy without URLs in the library's messages, and cut short: viem puts the RPC
+ * URL, API key and all, in them, and may quote calldata with signatures in it.
+ */
 function redact<T extends Record<string, unknown>>(result: T): T {
   const copy: Record<string, unknown> = { ...result }
   for (const field of ['invalidMessage', 'errorMessage']) {
     const value = copy[field]
-    if (typeof value === 'string') copy[field] = value.replace(/https?:\/\/\S+/g, '<url>')
+    if (typeof value === 'string') {
+      copy[field] = value.replace(/https?:\/\/\S+/g, '<url>').slice(0, 300)
+    }
   }
   return copy as T
 }
