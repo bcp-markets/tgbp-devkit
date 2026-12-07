@@ -16,12 +16,19 @@
 #        "npx wrangler@4.119.0"), FUNDER_PASSWORD_FILE (default: prompt).
 set -euo pipefail
 
+fail() {
+  echo "faucet-wallet: $*" >&2
+  exit 1
+}
+
 dry_run=false
 if [[ "${1:-}" == --dry-run ]]; then
   dry_run=true
   shift
 fi
-funder="${1:?usage: scripts/faucet-wallet.sh [--dry-run] <funder keystore name or path>}"
+# Exactly one argument, so a trailing --dry-run never runs for real.
+[[ $# -eq 1 && "$1" != -* ]] || fail "usage: scripts/faucet-wallet.sh [--dry-run] <funder keystore name or path>"
+funder="$1"
 # A path names a keystore file; a bare name is a Foundry account name.
 if [[ "$funder" == */* ]]; then signer=(--keystore "$funder"); else signer=(--account "$funder"); fi
 
@@ -33,11 +40,6 @@ fund_eth="${FAUCET_FUND_ETH:-0.02}"
 read -r -a wrangler <<<"${WRANGLER:-npx wrangler@4.119.0}"
 site="$(cd "$(dirname "$0")/../site" && pwd)"
 
-fail() {
-  echo "faucet-wallet: $*" >&2
-  exit 1
-}
-
 if ! $dry_run; then
   : "${CLOUDFLARE_ACCOUNT_ID:?set CLOUDFLARE_ACCOUNT_ID to the Cloudflare account of the site Worker}"
 fi
@@ -48,7 +50,7 @@ chain_id="$(cast chain-id --rpc-url "$rpc")"
 # keystore reads below. FUNDER_PASSWORD_FILE skips the prompt.
 password_file="${FUNDER_PASSWORD_FILE:-}"
 if [[ -z "$password_file" ]]; then
-  read -r -s -p "Password for the funder keystore $funder: " password
+  read -r -s -p "Password for the funder keystore $funder: " password || fail "no funder password given; set FUNDER_PASSWORD_FILE"
   echo
   password_file="$(mktemp)"
   trap 'rm -f "$password_file"' EXIT
@@ -97,6 +99,6 @@ cast send "${signer[@]}" --rpc-url "$rpc" --chain "$chain" "$token" 'transfer(ad
 got_tgbp="$(balance_of "$address")"
 got_eth="$(cast balance "$address" --rpc-url "$rpc")"
 if ! { at_least "$got_tgbp" "$need_tgbp" && at_least "$got_eth" "$need_eth"; }; then
-  fail "$address holds $got_tgbp tGBP wei and $got_eth ETH wei, short of the amounts sent"
+  fail "$address holds $got_tgbp tGBP wei and $got_eth ETH wei, short of the amounts sent. The Worker already uses it; send it the rest by hand."
 fi
 echo "faucet wallet $address holds $(cast from-wei "$got_tgbp") tGBP and $(cast from-wei "$got_eth") ETH"
