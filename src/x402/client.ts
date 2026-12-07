@@ -830,7 +830,11 @@ function failedOutcome(receipt: string, error: unknown, signal: AbortSignal): Ou
   }
   return {
     receipt,
-    outcome: code === 'PAYMENT_UNCONFIRMED' ? 'unconfirmed' : 'failed',
+    // The seller reports an already settled payment as gone through, so "failed" would understate it.
+    outcome:
+      code === 'PAYMENT_UNCONFIRMED' || code === 'PAYMENT_ALREADY_SETTLED'
+        ? 'unconfirmed'
+        : 'failed',
     error: code,
     ...(typeof deadline === 'number' ? { deadline } : {}),
   }

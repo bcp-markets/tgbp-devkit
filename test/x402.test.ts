@@ -732,6 +732,32 @@ describe('createTgbpPaymentFetch', () => {
       })
     })
 
+    it('records a payment the seller reports already settled as unconfirmed, not failed', async () => {
+      // The server retries a pending settlement once itself, so two pending answers make one 503.
+      fake.pendTimes(2)
+      let sends = 0
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard,
+        receipts,
+        fetch: async (input, init) => {
+          const request = new Request(input, init)
+          if (request.headers.has('PAYMENT-SIGNATURE')) sends += 1
+          // The resend settles, but its response never reaches the client.
+          if (sends === 2) await (await fetch(request.clone())).arrayBuffer()
+          return fetch(request)
+        },
+      })
+      await expect(fetchPaid(`${server.url}/quote`, undefined, REASON)).rejects.toMatchObject({
+        code: 'PAYMENT_ALREADY_SETTLED',
+      })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'unconfirmed', error: 'PAYMENT_ALREADY_SETTLED' })
+    })
+
     it('refuses before the guard, reserving nothing, when the receipt ledger is corrupt', async () => {
       await writeFile(receipts.path, '{"v":1,"ty\n')
       const error = await payWithReceipts()(`${server.url}/quote`).catch((e: unknown) => e)
