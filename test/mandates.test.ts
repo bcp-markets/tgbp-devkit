@@ -376,6 +376,28 @@ describe('spend guard under a mandate', () => {
     expect(entry?.mandate).toMatchObject({ type: 'checkout', stage: 'closed' })
   })
 
+  it('pays one transaction once, whether its Checkout or its Payment Mandate comes', async () => {
+    const checkout = closedCheckout(PAY_TO, 5)
+    await pay(rootMandate(checkout, user))
+    const payment = closedPayment(PAY_TO, 5, { transaction_id: checkout.checkout_hash })
+    expect(await refusal(pay(rootMandate(payment, user)))).toEqual({
+      rule: 'mandate',
+      constraint: 'closed',
+    })
+  })
+
+  it('refuses a mandate that is not valid yet, or pays through a PISP', async () => {
+    const later = Math.floor(Date.now() / 1000) + 86_400
+    expect(await refusal(pay(rootMandate(closedPayment(PAY_TO, 5, { nbf: later }), user)))).toEqual(
+      { rule: 'mandate', constraint: 'nbf' },
+    )
+    const pisp = { legal_name: 'A PISP Ltd', brand_name: 'A PISP', domain_name: 'pisp.example' }
+    expect(await refusal(pay(rootMandate(closedPayment(PAY_TO, 5, { pisp }), user)))).toEqual({
+      rule: 'mandate',
+      constraint: 'pisp',
+    })
+  })
+
   it('refuses a Checkout Mandate alone that sets no amount the person signed', async () => {
     const open = rootMandate(openCheckout(PAY_TO, agent), user)
     for (const mandate of [open, delegate(open, closedCheckout(PAY_TO, 5), agent)]) {
@@ -446,7 +468,13 @@ describe('spend guard under a mandate', () => {
       ),
       user.privateKey,
     )
-    for (const mandate of [md5, proto]) {
+    // A withheld `exp` looks like a decoy digest, so a mandate may carry neither.
+    const exp = Buffer.from(JSON.stringify(['salt', 'exp', 1])).toString('base64url')
+    const hiddenExp = issue(
+      { delegate_payload: [closedPayment(PAY_TO, 5)], _sd: [mandateHash(exp)] },
+      user.privateKey,
+    )
+    for (const mandate of [md5, proto, hiddenExp]) {
       expect(await refusal(pay(mandate))).toMatchObject({ rule: 'mandate' })
     }
     expect(

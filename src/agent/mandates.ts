@@ -212,7 +212,13 @@ export function checkMandates(
         if (error instanceof Refused) {
           return { constraint: error.constraint, reason: error.message, mandate: hop.ref }
         }
-        throw error
+        // A bug or an impossible value, not a verdict: refuse, so it never pays.
+        const reason = error instanceof Error ? error.message : String(error)
+        return {
+          constraint: 'mandate',
+          reason: `the kit could not check the mandate: ${quoted(reason)}`,
+          mandate: hop.ref,
+        }
       }
     }
   }
@@ -236,10 +242,10 @@ function checkHop(
     throw new Refused('exp', `the mandate expired at ${new Date(hop.expires).toISOString()}`)
   }
   // By id: the signed part of a mandate, which no reordering or re-encoding of it changes.
+  // Not by type: a closed Payment Mandate's transaction_id is its closed checkout's
+  // checkout_hash, and the two name one payment.
   const uses = history.filter((use) =>
-    use.mandates?.some(
-      (used) => used.stage === ref.stage && used.type === ref.type && used.id === ref.id,
-    ),
+    use.mandates?.some((used) => used.stage === ref.stage && used.id === ref.id),
   )
   if (ref.stage === 'closed') {
     if (uses.length > 0) {
@@ -337,6 +343,9 @@ function checkConstraint(
       if (uses.length === 0) return
       const last = uses.reduce((latest, use) => Math.max(latest, Date.parse(use.at)), 0)
       const next = nextAllowed(last, constraint.frequency as (typeof FREQUENCIES)[number])
+      if (!Number.isFinite(next)) {
+        throw new Refused(type, "the mandate's last payment has no time the kit can count from")
+      }
       if (payment.at.getTime() < next) {
         throw new Refused(
           type,
@@ -396,6 +405,10 @@ function checkClosedPayment(
 ): void {
   checkPayee('payee', claims.payee as Record<string, unknown>, payment)
   checkAmount('payment_amount', claims.payment_amount as Record<string, unknown>, payment)
+  // A tGBP payment over x402 goes through no payment initiation service provider.
+  if (claims.pisp !== undefined) {
+    throw new Refused('pisp', 'the kit cannot pay through a payment initiation service provider')
+  }
   if (claims.execution_date !== undefined) checkExecutionDate(claims.execution_date, payment)
   // AP2 makes transaction_id the closed checkout's checkout_hash.
   const checkout = context.checkouts[0]?.hops.at(-1)?.ref
@@ -500,7 +513,7 @@ function readHop(hop: VerifiedHop, now: Date): MandateHop {
 
 function checkTimes(claims: Record<string, unknown>, now: Date): void {
   const seconds = now.getTime() / 1000
-  for (const name of ['iat', 'exp'] as const) {
+  for (const name of ['iat', 'nbf', 'exp'] as const) {
     if (claims[name] !== undefined && !Number.isSafeInteger(claims[name])) {
       throw new Refused(name, `"${name}" must be a whole number of seconds`)
     }
@@ -510,6 +523,12 @@ function checkTimes(claims: Record<string, unknown>, now: Date): void {
   }
   if (typeof claims.iat === 'number' && claims.iat > seconds + IAT_SKEW_SECONDS) {
     throw new Refused('iat', 'the mandate was issued in the future')
+  }
+  if (typeof claims.nbf === 'number' && claims.nbf > seconds + IAT_SKEW_SECONDS) {
+    throw new Refused(
+      'nbf',
+      `the mandate is not valid before ${new Date(claims.nbf * 1000).toISOString()}`,
+    )
   }
 }
 

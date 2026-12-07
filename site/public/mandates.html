@@ -134,8 +134,8 @@ console.log(paid.receipt)</code></pre>
     <p>
       First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one
       under the key the one before it names, the AP2 v0.2 schema, <code>iat</code> and
-      <code>exp</code>. The agent may withhold no disclosure inside a mandate: a constraint it
-      hid would be one it escaped. Then the payment. A merchant's <code>id</code> must be the
+      <code>exp</code>. The agent may withhold no disclosure, so a mandate's SD-JWTs carry no
+      decoy digests: a constraint or an <code>exp</code> it hid would be one it escaped. Then the payment. A merchant's <code>id</code> must be the
       payee address, and amounts are in GBP: in pence, except <code>payment.budget</code>'s
       <code>max</code>, which AP2 gives in pounds.
     </p>
@@ -144,7 +144,7 @@ console.log(paid.receipt)</code></pre>
         <tr><th>Mandate</th><th>A payment passes only when</th><th>How often</th></tr>
       </thead>
       <tbody>
-        <tr><td>Closed Payment Mandate</td><td>The payee is <code>payee.id</code> and the price is <code>payment_amount</code>, exactly. A future <code>execution_date</code> is not due yet.</td><td>Once. Its <code>transaction_id</code> pays one payment.</td></tr>
+        <tr><td>Closed Payment Mandate</td><td>The payee is <code>payee.id</code> and the price is <code>payment_amount</code>, exactly. A future <code>execution_date</code> is not due yet. It names no <code>pisp</code>.</td><td>Once. Its <code>transaction_id</code> pays one payment, and so does the closed Checkout Mandate whose <code>checkout_hash</code> it is.</td></tr>
         <tr><td>Open Payment Mandate</td><td>The price is inside <code>payment.amount_range</code>, which it must have. The payee is in <code>payment.allowed_payees</code>, and now is inside <code>payment.execution_date</code>, when it has them. The Checkout Mandate its <code>payment.reference</code> names comes with it.</td><td>Once, or as <code>payment.agent_recurrence</code> and <code>payment.budget</code> allow. A recurrence needs a budget.</td></tr>
         <tr><td>Closed Checkout Mandate</td><td>The checkout's merchant is the payee, and its total is the price.</td><td>Once. Its <code>checkout_hash</code> pays one payment.</td></tr>
         <tr><td>Open Checkout Mandate</td><td>The payee is in <code>checkout.allowed_merchants</code>.</td><td>As often as the Payment Mandate that comes with it allows.</td></tr>
@@ -201,7 +201,9 @@ console.log(paid.receipt)</code></pre>
       </li>
       <li>
         Payment instruments and payment initiation providers. A tGBP payment over x402 has
-        neither, so a mandate that limits them is refused.
+        neither, so an open mandate that limits them, or a closed one that names a
+        <code>pisp</code>, is refused. A closed mandate's <code>payment_instrument</code> is not
+        matched: the kit pays from its own wallet.
       </li>
     </ul>
   </main>

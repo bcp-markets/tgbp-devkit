@@ -189,7 +189,7 @@ function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry
   } catch (error) {
     throw new Error(`${path}:${lineNumber} is not valid JSON`, { cause: error })
   }
-  const { at, day, amount, action, service, category, mandates } = (entry ??
+  const { at, day, amount, action, service, category, mandate, mandates } = (entry ??
     {}) as Partial<LedgerEntry>
   if (
     // An unknown action, service or category would drop out of the x402 windows.
@@ -197,6 +197,7 @@ function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry
     (service !== undefined && typeof service !== 'string') ||
     (category !== undefined && typeof category !== 'string') ||
     // A malformed mandate record would drop out of a mandate's single use and budget.
+    (mandate !== undefined && !isMandateRef(mandate)) ||
     (mandates !== undefined && !(Array.isArray(mandates) && mandates.every(isMandateRef))) ||
     typeof at !== 'string' ||
     // A time that does not parse would drop out of every rolling window.
