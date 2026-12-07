@@ -338,14 +338,14 @@ export function createTgbpPaymentFetch({
       usdc:
         swapping === undefined
           ? {
-              tgbp: token.address,
+              tgbpAddress: token.address,
               refusedBecause:
                 usdcSwap === undefined
                   ? 'no usdcSwap was passed to createTgbpPaymentFetch'
                   : 'the spend policy does not set x402.swapToUsdc',
             }
           : {
-              tgbp: token.address,
+              tgbpAddress: token.address,
               rail: usdcRail(swapping, {
                 token,
                 network,
@@ -1230,7 +1230,7 @@ interface PaymentRail<Payee extends string> {
  */
 type UsdcTerms = {
   /** The rail's tGBP address: terms that name it are never paid around in USDC. */
-  tgbp: Address
+  tgbpAddress: Address
 } & ({ rail: UsdcRail; refusedBecause?: undefined } | { rail?: undefined; refusedBecause: string })
 
 type SignPayment = (
@@ -2031,7 +2031,7 @@ async function readTerms(
     if (
       usdc === undefined ||
       !isTgbpKitError(error, 'PAYMENT_NOT_OFFERED') ||
-      offersAsset(paymentRequired, usdc["tgbp"]) ||
+      offersAsset(paymentRequired, usdc.tgbpAddress) ||
       !offersAsset(paymentRequired, USDC_BASE.address)
     ) {
       throw error
