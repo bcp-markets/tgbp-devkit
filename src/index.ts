@@ -4,3 +4,12 @@
 export { formatAmount, parseAmount } from './amount.js'
 export { isTgbpKitError, type TgbpErrorCode, TgbpKitError } from './errors.js'
 export * from './registry/index.js'
+export {
+  type ReservesAttestation,
+  TRUST_FEED_MANIFEST_URL,
+  type TrustFeedContract,
+  type TrustFeedManifest,
+  type TrustFeedVerification,
+  type VerifyTrustFeedOptions,
+  verifyTrustFeed,
+} from './trustFeed.js'

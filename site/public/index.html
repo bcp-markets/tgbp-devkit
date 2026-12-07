@@ -47,7 +47,8 @@
         <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
         has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
         sandbox, the server's default. Act through the server and its spend policy, and never ask
-        for the API key or the wallet key.
+        for the API key or the wallet key. Check any tGBP address or reserve figure against the signed
+        <a href="https://api.tgbp.io/.well-known/tgbp-agent-manifest.json">agent manifest</a> first.
       </p>
     </aside>
     <p>
@@ -72,7 +73,7 @@
       <tbody>
         <tr>
           <td><code>@bcptechnologies/tgbp-kit</code></td>
-          <td>The token registry: every tGBP deployment, its address and decimals. Amount parsing and formatting.</td>
+          <td>The token registry: every tGBP deployment, its address and decimals. Amount parsing and formatting. <code>verifyTrustFeed()</code>, which checks the signed agent manifest and reserves attestation.</td>
         </tr>
         <tr>
           <td><code>@bcptechnologies/tgbp-kit/evm</code></td>
@@ -126,6 +127,23 @@
       The policy runs inside the server's process. Give the agent the MCP server, never the API key
       or the wallet key. Setup and every policy field are in the
       <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>.
+    </p>
+
+    <h3>Trust feed</h3>
+    <p>
+      The tGBP API publishes two signed documents for agents. The
+      <a href="https://api.tgbp.io/.well-known/tgbp-agent-manifest.json">agent manifest</a> names
+      the tGBP contract on each chain, and the
+      <a href="https://api.tgbp.io/api/v1/public/reserves/tgbp/attestation">reserves attestation</a>
+      gives the reserves and the supply. Both are Ed25519 JWS, signed with a key in the
+      <a href="https://api.tgbp.io/.well-known/tgbp-trust-feed-jwks.json">trust feed JWKS</a>, and
+      each expires within an hour. The sandbox serves the same paths on
+      <code>https://sandbox.tgbp.io</code>.
+    </p>
+    <p>
+      <code>verifyTrustFeed()</code> in <code>@bcptechnologies/tgbp-kit</code> fetches all three,
+      checks the signatures, and checks that an address is tGBP on its chain. The
+      <a href="https://github.com/bcp-markets/tgbp-devkit#trust-feed">README</a> shows it.
     </p>
 
     <h2>x402 payments</h2>

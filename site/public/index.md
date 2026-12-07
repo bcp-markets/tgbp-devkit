@@ -1,6 +1,6 @@
 # Build with tGBP
 
-> **For AI agents.** This page is also Markdown, at [/index.md](https://dev.tokenisedgbp.com/index.md), and [llms.txt](https://dev.tokenisedgbp.com/llms.txt) lists every page. To act on tGBP, install the `tgbp-mcp` MCP server and the agent skills from `@bcptechnologies/tgbp-kit`: the [README](https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy) has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API sandbox, the server's default. Act through the server and its spend policy, and never ask for the API key or the wallet key.
+> **For AI agents.** This page is also Markdown, at [/index.md](https://dev.tokenisedgbp.com/index.md), and [llms.txt](https://dev.tokenisedgbp.com/llms.txt) lists every page. To act on tGBP, install the `tgbp-mcp` MCP server and the agent skills from `@bcptechnologies/tgbp-kit`: the [README](https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy) has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API sandbox, the server's default. Act through the server and its spend policy, and never ask for the API key or the wallet key. Check any tGBP address or reserve figure against the signed [agent manifest](https://api.tgbp.io/.well-known/tgbp-agent-manifest.json) first.
 
 tGBP is Tokenised GBP, a British pound stablecoin. Each token is backed one to one by cash and cash equivalents. It runs on Ethereum, Base, Solana and other chains, with 18 decimals on EVM chains and 9 on Solana.
 
@@ -12,7 +12,7 @@ Start with the [quickstart](https://dev.tokenisedgbp.com/quickstart.md). It take
 
 | Module | What it does |
 | --- | --- |
-| `@bcptechnologies/tgbp-kit` | The token registry: every tGBP deployment, its address and decimals. Amount parsing and formatting. |
+| `@bcptechnologies/tgbp-kit` | The token registry: every tGBP deployment, its address and decimals. Amount parsing and formatting. `verifyTrustFeed()`, which checks the signed agent manifest and reserves attestation. |
 | `@bcptechnologies/tgbp-kit/evm` | Balances, transfers and incoming-transfer watchers on EVM chains, built on viem. |
 | `@bcptechnologies/tgbp-kit/solana` | The same helpers on Solana, built on `@solana/kit`. |
 | `@bcptechnologies/tgbp-kit/api` | A typed client for the tGBP API's mint, redeem, swap and balance endpoints. It sends idempotency keys and retries only what is safe to repeat. Needs the API key you get at onboarding. |
@@ -32,6 +32,12 @@ Business clients mint and redeem tGBP through the tGBP API. Its full reference i
 `tgbp-mcp` is an MCP server that lets an LLM agent read balances and send, mint, redeem and swap tGBP, and pay x402 URLs in tGBP. Every tool runs behind a spend policy, a JSON file that refuses any action it does not allow: by chain, destination, per-transfer cap and daily cap. A large redemption waits for a human to approve it. One agent skill per action ships with the package, and installs in Claude Code as a plugin.
 
 The policy runs inside the server's process. Give the agent the MCP server, never the API key or the wallet key. Setup and every policy field are in the [README](https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy).
+
+### Trust feed
+
+The tGBP API publishes two signed documents for agents. The [agent manifest](https://api.tgbp.io/.well-known/tgbp-agent-manifest.json) names the tGBP contract on each chain, and the [reserves attestation](https://api.tgbp.io/api/v1/public/reserves/tgbp/attestation) gives the reserves and the supply. Both are Ed25519 JWS, signed with a key in the [trust feed JWKS](https://api.tgbp.io/.well-known/tgbp-trust-feed-jwks.json), and each expires within an hour. The sandbox serves the same paths on `https://sandbox.tgbp.io`.
+
+`verifyTrustFeed()` in `@bcptechnologies/tgbp-kit` fetches all three, checks the signatures, and checks that an address is tGBP on its chain. The [README](https://github.com/bcp-markets/tgbp-devkit#trust-feed) shows it.
 
 ## x402 payments
 

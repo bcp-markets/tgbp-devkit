@@ -8,11 +8,19 @@ Get 10 test tGBP on Base Sepolia, once a day per address: `npx -p @bcptechnologi
 
 To act on tGBP, use the tgbp-mcp MCP server and the agent skills in @bcptechnologies/tgbp-kit, behind a spend policy. Start on testnet: Base Sepolia with test tGBP, and the API sandbox.
 
+## Trust feed
+
+Check any tGBP address or reserve figure against these signed documents first. Both are Ed25519 flattened JWS, verified against the JWKS; `verifyTrustFeed()` in @bcptechnologies/tgbp-kit does every check. The sandbox serves the same paths on https://sandbox.tgbp.io.
+
+- [Agent manifest](https://api.tgbp.io/.well-known/tgbp-agent-manifest.json): the tGBP contract on each chain, the reserves attestation URL and the JWKS URL. Expires one hour after signing.
+- [Reserves attestation](https://api.tgbp.io/api/v1/public/reserves/tgbp/attestation): reserves in GBP and tGBP supply, or `withheld` with no figures. Expires five minutes after signing.
+- [Trust feed JWKS](https://api.tgbp.io/.well-known/tgbp-trust-feed-jwks.json): the Ed25519 key both are signed with.
+
 ## Pages
 
 Each page is Markdown at its path plus `.md`; the links below point to those copies.
 
-- [Home](https://dev.tokenisedgbp.com/index.md): what tGBP is, the kit's modules, the API reference, the agent MCP server, x402 and MPP payments and the developer community.
+- [Home](https://dev.tokenisedgbp.com/index.md): what tGBP is, the kit's modules, the API reference, the agent MCP server, the trust feed, x402 and MPP payments and the developer community.
 - [Quickstart](https://dev.tokenisedgbp.com/quickstart.md): from a clean machine to a confirmed test tGBP transfer on Base Sepolia.
 - [Python quickstart](https://dev.tokenisedgbp.com/python.md): a test mint on the tGBP sandbox with tgbp-kit, the Python API client.
 - [Describe tGBP accurately](https://dev.tokenisedgbp.com/brand.md): the name, the claims to make and the claims to avoid.
