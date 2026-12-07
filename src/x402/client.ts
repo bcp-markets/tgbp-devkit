@@ -146,13 +146,18 @@ export interface TgbpPaymentReceipt {
  *
  * A server whose settlement is still pending answers 503 with `Retry-After`
  * and `settlement_pending`. The client waits as told and resends the same
- * signed payment, never a new one, until the payment settles or its deadline
- * leaves no time for another retry. Then it throws `PAYMENT_UNCONFIRMED` with
- * the pending `details.transaction`. A server that answers 402
- * `payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the payment went
- * through, but this call got no response for it. Do not pay for it again.
+ * signed payment, never a new one, until the payment settles or reaches its
+ * deadline. The last resend goes out at the deadline. A payment still pending
+ * then throws `PAYMENT_UNCONFIRMED` with `details.transaction`, the hash the
+ * server reported: check it on chain before paying again. Later calls on the
+ * same function wait while it retries. A server that answers 402
+ * `payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the server
+ * reports that the payment went through, but this call got no response for
+ * it. Check the payer's balance, and do not pay for it again while it shows
+ * the payment. A 402 for a payment that was pending, or that names its
+ * transaction, throws `PAYMENT_UNCONFIRMED`, not `PAYMENT_REFUSED`.
  *
- * Once the paid request is sent, any other outcome than a reported settlement
+ * Once the paid request is sent, any outcome other than a reported settlement
  * throws `PAYMENT_REFUSED` or `PAYMENT_UNCONFIRMED`, a cancel included.
  * Neither proves the payment did not happen: the signature stays valid until
  * `details.deadline`. Retrying before then may pay twice, so check the payer's
@@ -415,22 +420,26 @@ export function createTgbpPaymentFetch({
     // A signature that never leaves the process pays nothing, even through a fetch that ignores the signal.
     request.signal.throwIfAborted()
     let response = await sendPaid()
+    // Set once the server reports this payment pending: from then on it may land, whatever comes next.
+    let pending = false
     // While the server reports the settlement pending, wait as told and send the same payment again.
     for (;;) {
       const pendingAnswer = readPending(response, http)
       if (pendingAnswer === undefined) break
+      pending = true
       transaction = pendingAnswer.transaction || transaction
-      const wait = retryAfterSeconds(response.headers.get('Retry-After'))
-      // The response carries nothing the client uses, so a failure to cancel it changes nothing.
-      await response.body?.cancel().catch(() => undefined)
-      // Permit2 refuses the transfer after the deadline, so a retry then can only repeat the answer.
-      if (Date.now() / 1000 + wait > signed.deadline) {
+      // Permit2 refuses the transfer after the deadline, so the last resend goes out at the deadline.
+      const left = signed.deadline - Date.now() / 1000
+      if (left < 1) {
         throw unconfirmed(
           `${url} still reports the payment settling at its deadline`,
           { ...withTransaction(signed, transaction), reason: SETTLEMENT_PENDING, response },
           undefined,
         )
       }
+      const wait = Math.min(retryAfterSeconds(response.headers.get('Retry-After')), left)
+      // The response carries nothing the client uses, so a failure to cancel it changes nothing.
+      await response.body?.cancel().catch(() => undefined)
       try {
         await sleep(wait * 1000, request.signal)
       } catch (cause) {
@@ -455,18 +464,27 @@ export function createTgbpPaymentFetch({
         cause = error
       }
       // A settlement the facilitator rejected comes back as a 402 carrying a failed PAYMENT-RESPONSE.
-      if (typeof reason !== 'string') {
-        try {
-          reason = http.getPaymentSettleResponse((name) => response.headers.get(name)).errorReason
-        } catch {
-          // No settlement header either; `cause` keeps the first parse error.
-        }
+      let refusal: SettleResponse | undefined
+      try {
+        refusal = http.getPaymentSettleResponse((name) => response.headers.get(name))
+      } catch {
+        // No settlement header; `cause` keeps the first parse error.
       }
+      if (typeof reason !== 'string') reason = refusal?.errorReason
+      transaction = transactionHash(refusal?.transaction) || transaction
       if (reason === PAYMENT_ALREADY_SETTLED) {
         throw new TgbpKitError(
           'PAYMENT_ALREADY_SETTLED',
-          `${url} reports this payment already settled and bought a response this call did not receive; do not pay for it again`,
-          { details: { ...withTransaction(signed, transaction), reason, response } },
+          `${url} reports this payment already settled and bought a response this call did not receive; check the payer's balance, and do not pay for it again while it shows the payment`,
+          { cause, details: { ...withTransaction(signed, transaction), reason, response } },
+        )
+      }
+      // A refusal of a payment that was pending, or one that names its transaction, does not prove nothing moved.
+      if (pending || reason === SETTLEMENT_PENDING || transaction !== '') {
+        throw unconfirmed(
+          `${url} answered 402 (${clip(reason) ?? 'no reason given'}) for a payment that may still land`,
+          { ...withTransaction(signed, transaction), reason: clip(reason), response },
+          cause,
         )
       }
       throw new TgbpKitError(
@@ -475,10 +493,12 @@ export function createTgbpPaymentFetch({
         { cause, details: { ...signed, reason: clip(reason), response } },
       )
     }
+    // Every outcome from here names the transaction the server reported while the payment was pending.
+    const sent = withTransaction(signed, transaction)
     if (!response.headers.has('PAYMENT-RESPONSE') && !response.headers.has('X-PAYMENT-RESPONSE')) {
       throw unconfirmed(
         `${url} answered ${response.status} with no settlement`,
-        { ...signed, response },
+        { ...sent, response },
         undefined,
       )
     }
@@ -488,7 +508,7 @@ export function createTgbpPaymentFetch({
     } catch (cause) {
       throw unconfirmed(
         `${url} sent a settlement the client cannot read`,
-        { ...signed, response },
+        { ...sent, response },
         cause,
       )
     }
@@ -500,7 +520,7 @@ export function createTgbpPaymentFetch({
     ) {
       throw unconfirmed(
         `${url} reported a settlement that does not match this payment`,
-        { ...signed, response, settlement },
+        { ...sent, response, settlement },
         undefined,
       )
     }
@@ -878,8 +898,17 @@ function withTransaction(
 }
 
 /**
+ * `value` when it has the shape of an EVM transaction hash, else ''. The
+ * server's settlement is unvalidated JSON that reaches an agent's context, so
+ * anything else is dropped.
+ */
+function transactionHash(value: unknown): string {
+  return typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value) ? value : ''
+}
+
+/**
  * The settlement a 503 reports as still pending, or undefined for any other
- * answer. Its transaction is the server's unvalidated string, or ''.
+ * answer. Its transaction is the hash the server reported, or ''.
  */
 function readPending(
   response: Response,
@@ -893,9 +922,10 @@ function readPending(
     // A 503 without a readable settlement is not a pending payment; the caller reports it.
     return undefined
   }
-  if (settlement?.errorReason !== SETTLEMENT_PENDING) return undefined
-  const transaction = settlement.transaction
-  return { transaction: typeof transaction === 'string' ? (clip(transaction) ?? '') : '' }
+  if (settlement?.success !== false || settlement.errorReason !== SETTLEMENT_PENDING) {
+    return undefined
+  }
+  return { transaction: transactionHash(settlement.transaction) }
 }
 
 /**
@@ -908,7 +938,8 @@ function retryAfterSeconds(header: string | null, now = Date.now()): number {
   let seconds = SETTLEMENT_RETRY_AFTER_SECONDS
   if (header !== null && /^\s*\d+\s*$/.test(header)) {
     seconds = Number(header)
-  } else if (header !== null) {
+  } else if (header !== null && /[A-Za-z]/.test(header)) {
+    // Only an HTTP date has letters; Date.parse would read a bare number such as "1.5" as a date.
     const date = Date.parse(header)
     if (Number.isFinite(date)) seconds = (date - now) / 1000
   }

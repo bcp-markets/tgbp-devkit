@@ -31,7 +31,7 @@ export function fakeFacilitator(network: string) {
       calls.settle.push(payload)
       if (throwOnSettle) throw throwOnSettle
       if (pendSettle || pendLeft > 0) {
-        pendLeft -= 1
+        if (pendLeft > 0) pendLeft -= 1
         return {
           success: false,
           errorReason: 'settlement_pending',

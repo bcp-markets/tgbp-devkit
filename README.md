@@ -528,15 +528,17 @@ returns the tGBP offer's `amount` in base units, `payTo` and `network`, or `free
 route does not answer 402. It signs nothing and does not ask the spend guard.
 
 A seller whose settlement is still pending answers 503 with `Retry-After`. The client waits as
-told and resends the same signed payment, never a new one, until it settles or the payment's
-deadline leaves no time for another retry. Then it throws `PAYMENT_UNCONFIRMED` with the pending
-`error.details.transaction`: check that hash on chain. A seller that answers
-`payment_already_settled` throws `PAYMENT_ALREADY_SETTLED`: the payment went through, but this
-call got no response for it, so do not pay for it again.
+told and resends the same signed payment, never a new one, until it settles or reaches the
+payment's deadline. Later calls on the same payment fetch wait meanwhile. A payment still pending
+at its deadline throws `PAYMENT_UNCONFIRMED` with `error.details.transaction`, the hash the seller
+reported: check it on chain before you pay again. A seller that answers `payment_already_settled`
+throws `PAYMENT_ALREADY_SETTLED`: the seller reports the payment went through, but this call got
+no response for it. Check the payer's balance, and do not pay for it again while it shows the
+payment.
 
 A cancel before the paid request goes out throws the signal's reason, and nothing leaves the
 process. Once the paid request is sent, the client throws `PAYMENT_REFUSED` or
-`PAYMENT_UNCONFIRMED` for any other outcome than a reported settlement. **Neither proves the payment did not happen.** The signature can still
+`PAYMENT_UNCONFIRMED` for any outcome other than a reported settlement. **Neither proves the payment did not happen.** The signature can still
 settle until `error.details.deadline` (Unix seconds). Check the payer's balance, or wait for the
 deadline, before you retry. A retry before then may pay twice. The `settlement` the client returns
 is what the facilitator reported, so read its transaction receipt before you treat it as final.
@@ -596,7 +598,7 @@ Failures the kit can explain throw a `TgbpKitError` with a `code`:
 | `PAYMENT_OVER_LIMIT` | An x402 price is above the client's `maxPencePerRequest`. |
 | `PAYMENT_REFUSED` | The x402 server rejected a signed payment; `details.reason` says why. |
 | `PAYMENT_UNCONFIRMED` | The client signed an x402 payment, but no matching settlement came back. |
-| `PAYMENT_ALREADY_SETTLED` | The x402 payment already settled, but this call got no response for it. Do not pay again. |
+| `PAYMENT_ALREADY_SETTLED` | The x402 seller reports the payment already settled, but this call got no response for it. |
 | `FAUCET_REFUSED` | The test tGBP faucet sent nothing. `details.reason` says why. |
 
 After a 5xx or `API_UNREACHABLE`, a create may have taken effect. Retry it only with
