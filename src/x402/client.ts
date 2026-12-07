@@ -1383,10 +1383,7 @@ function paymentFetch<Payee extends string>(
 
     // A caller that gave up during the checks gets nothing signed and no ledger entry.
     request.signal.throwIfAborted()
-    const rules = guard.policy.x402
-    // Before the guard, so a payee the policy refuses reserves nothing from the caps.
-    const screening = await untilAborted(screenPayee(api, token, payTo, rules), request.signal)
-    const decision = {
+    const decision = await screenOrRefuse(request, payTo, {
       agent: `${network}:${payer}`,
       payee: { id: payTo },
       asset: token.address,
@@ -1397,27 +1394,8 @@ function paymentFetch<Payee extends string>(
       },
       url: ledgerUrl(url),
       reason: payment.reason,
-      screening,
-    }
-    const refusal = refusePayee(screening, rules, decision.url, payTo)
-    if (refusal) {
-      // A refusal is a decision, so it gets a receipt, as a guard's refusal does.
-      if (receipts) {
-        const rule = refusal.details.rule as string
-        await receipts
-          .recordReceipt({
-            ...decision,
-            // Refused before the guard, so no mandate verified and none was used.
-            authority: authority(policyHash, rule, null),
-            outcome: 'refused',
-          })
-          .then(
-            (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
-            (cause) => annotate(refusal, { receiptError: errorMessage(cause) }),
-          )
-      }
-      throw refusal
-    }
+    })
+    const { screening } = decision
     return authorizeAndSend(
       request,
       decision,
@@ -1436,6 +1414,40 @@ function paymentFetch<Payee extends string>(
         screening,
       }),
     )
+  }
+
+  /**
+   * Screens `payTo` through the tGBP API and returns `decision` with the screen. A payee the policy
+   * refuses throws `PAYEE_HIGH_RISK` or `PAYEE_UNSCREENED`, with a refused receipt carrying the
+   * screen. It runs before the guard, so a refused payee reserves nothing from the caps, and
+   * nothing is swapped, deposited or signed for it.
+   */
+  async function screenOrRefuse(
+    request: Request,
+    payTo: string,
+    decision: Decision,
+  ): Promise<Decision & { screening: PayeeScreening }> {
+    const rules = guard.policy.x402
+    const screening = await untilAborted(screenPayee(api, token, payTo, rules), request.signal)
+    const screened = { ...decision, screening }
+    const refusal = refusePayee(screening, rules, screened.url, payTo)
+    if (!refusal) return screened
+    // A refusal is a decision, so it gets a receipt, as a guard's refusal does.
+    if (receipts) {
+      const rule = refusal.details.rule as string
+      await receipts
+        .recordReceipt({
+          ...screened,
+          // Refused before the guard, so no mandate verified and none was used.
+          authority: authority(policyHash, rule, null),
+          outcome: 'refused',
+        })
+        .then(
+          (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
+          (cause) => annotate(refusal, { receiptError: errorMessage(cause) }),
+        )
+    }
+    throw refusal
   }
 
   /**
@@ -1772,7 +1784,9 @@ function paymentFetch<Payee extends string>(
 
     request.signal.throwIfAborted()
     const pounds = formatAmount(quote.cost, token.decimals)
-    const decision: Decision = {
+    // The quote is only read. The screen comes before the guard and the swap, so a refused payee
+    // reserves nothing, and no tGBP is deposited for it.
+    const decision = await screenOrRefuse(request, payTo, {
       agent: `${network}:${payer}`,
       payee: { id: payTo },
       asset: USDC_BASE.address,
@@ -1780,7 +1794,8 @@ function paymentFetch<Payee extends string>(
       payment_amount: { amount: formatAmount(quote.cost, token.decimals - 2), currency: 'GBP' },
       url: ledgerUrl(url),
       reason: payment.reason,
-    }
+    })
+    const { screening } = decision
     const priced = { asset: 'USDC' as const, usdc, rate: quote.rate }
     return authorizeAndSend(
       request,
@@ -1793,6 +1808,7 @@ function paymentFetch<Payee extends string>(
         url: decision.url,
         reason: payment.reason,
         ...priced,
+        screening,
       },
       async () => {
         const held = await usdcRail.hold({
@@ -1821,12 +1837,13 @@ function paymentFetch<Payee extends string>(
             ...(swapIntentId === undefined ? {} : { swapIntentId }),
             ...(transaction === '' ? {} : { transaction }),
           })
-          return { ...paid, asset: 'USDC', ...recordNote(held.recordError) }
+          return { ...paid, asset: 'USDC', screening, ...recordNote(held.recordError) }
         } catch (cause) {
           // The payment settled: report it, or the caller would pay again.
           return {
             ...paid,
             asset: 'USDC',
+            screening,
             recordError: joinErrors(held.recordError, errorMessage(cause)),
           }
         }

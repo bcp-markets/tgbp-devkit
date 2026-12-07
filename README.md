@@ -508,7 +508,8 @@ payment the guard decides; a payment whose receipt cannot be written is refused 
 ### Payee screening
 
 Before it asks the guard, the client screens the offer's `payTo` through the tGBP API's address
-screening endpoint, with the API client you pass as `api`:
+screening endpoint, with the API client you pass as `api`. It screens every x402 payment: in tGBP
+on EVM or Solana, and in USDC to a [USDC-priced seller](#paying-usdc-priced-sellers).
 
 ```ts
 import { createTgbpClient } from '@bcptechnologies/tgbp-kit/api'
@@ -619,10 +620,12 @@ the seller in USDC. It is off by default. To turn it on:
 - allow the `swap` action and the `base` chain, and list the payer's own address in
   `destinations`, because the swap pays the USDC to the payer
 - pass tGBP on Base mainnet as `token`, and a swap client as `usdcSwap`
+- pass an API client as `api`, so the client can [screen the seller](#payee-screening): on Base
+  mainnet a client with no `api` refuses every seller unless the policy allows unscreened payees
 
 ```ts
 import { getEvmToken } from '@bcptechnologies/tgbp-kit'
-import { createTgbpSwapClient } from '@bcptechnologies/tgbp-kit/api'
+import { createTgbpClient, createTgbpSwapClient } from '@bcptechnologies/tgbp-kit/api'
 
 const pay = createTgbpPaymentFetch({
   publicClient, // both clients on Base mainnet
@@ -630,6 +633,7 @@ const pay = createTgbpPaymentFetch({
   maxPencePerRequest: 10,
   token: getEvmToken('base'),
   guard,
+  api: createTgbpClient({ apiKey: process.env.TGBP_API_KEY, environment: 'production' }),
   usdcSwap: { swap: createTgbpSwapClient({ apiKey: process.env.TGBP_API_KEY }) },
 })
 ```
@@ -641,8 +645,10 @@ USDC instead. A refused USDC offer sets `error.details.usdcRefusedBecause` on
 `PAYMENT_NOT_OFFERED`. A payment made under an AP2 `mandate` never pays a USDC price: mandates are
 denominated in GBP, so the client refuses it before any quote or swap.
 
-For each payment the client takes a swap quote first, and the spend guard checks the price's pound
-value at that rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
+For each payment the client takes a swap quote first, then [screens the seller](#payee-screening)
+as it screens a tGBP payee: a seller it refuses gets no swap, no deposit, no reserve from the caps
+and no signature, and its refused receipt carries the screen. Then the spend guard checks the
+price's pound value at the quote's rate against `perTransferCap`, `dailyCap`, the category budget and the other x402
 rules. A price over any of them is refused before any swap. **Each USDC payment counts against
 the daily cap at its pound value, on the day it is paid**, so USDC from anywhere, swapped by the
 kit or not, meets the daily cap.
