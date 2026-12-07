@@ -252,7 +252,7 @@ describe('bookDeposit', () => {
     servers.push(declining)
 
     await expect(book(declining.url, 1)).rejects.toThrow(
-      new RegExp(`did not take card ending \\d{4}, loaded with 300p by settlement ${SETTLE_HASH}`),
+      new RegExp(`declined card ending \\d{4}, loaded with 300p by settlement ${SETTLE_HASH}`),
     )
     // The card was paid for once; the decline paid nothing more.
     expect(fake.calls.settle).toHaveLength(1)

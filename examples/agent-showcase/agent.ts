@@ -65,10 +65,14 @@ export async function bookDeposit({
       reason,
       maxPence: pence,
     })
+    const transaction = settlement?.transaction
     return {
-      booking: (await json(response)) as Booking,
+      booking: (await paidJson(
+        response,
+        `${merchant} was paid by settlement ${transaction}`,
+      )) as Booking,
       route: 'x402',
-      transaction: settlement?.transaction,
+      transaction,
     }
   }
 
@@ -83,7 +87,10 @@ export async function bookDeposit({
     { reason: `single-use card for ${reason}`, maxPence: pence },
   )
   const transaction = bought.settlement?.transaction
-  const issued = (await json(bought.response)) as SandboxCard
+  const issued = (await paidJson(
+    bought.response,
+    `the card issuer was paid ${pence}p by settlement ${transaction}`,
+  )) as SandboxCard
   if (issued.limitPence !== pence || issued.merchant !== merchant) {
     throw new Error(
       `the card issuer returned a card for ${issued.limitPence}p at ${issued.merchant}, ` +
@@ -91,26 +98,38 @@ export async function bookDeposit({
     )
   }
   const { number, expiry, cvc } = issued
-  const charged = await fetch(chargeUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ card: { number, expiry, cvc } }),
-    redirect: 'error',
-  })
+  const loaded = `card ending ${number.slice(-4)}, loaded with ${pence}p by settlement ${transaction}`
+  let charged: Response
   try {
-    return {
-      booking: (await json(charged)) as Booking,
-      route: 'card',
-      transaction,
-      cardLast4: number.slice(-4),
-    }
+    charged = await fetch(chargeUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ card: { number, expiry, cvc } }),
+      redirect: 'error',
+    })
   } catch (error) {
-    // The card is paid for and still unused: name it, so the owner can reconcile the load.
+    // The card is paid for and may be unused: name it, so the owner can reconcile the load.
+    throw new Error(`could not reach ${merchant} to charge ${loaded}`, { cause: error })
+  }
+  if (!charged.ok) {
     throw new Error(
-      `${merchant} did not take card ending ${number.slice(-4)}, loaded with ${pence}p ` +
-        `by settlement ${transaction}`,
-      { cause: error },
+      `${merchant} declined ${loaded}: ${charged.status} ${await charged.text().catch(() => '')}`,
     )
+  }
+  return {
+    booking: (await paidJson(charged, `${merchant} charged ${loaded}`)) as Booking,
+    route: 'card',
+    transaction,
+    cardLast4: number.slice(-4),
+  }
+}
+
+/** Reads the JSON a paid request returned; a failure names what was already paid. */
+async function paidJson(response: Response, paid: string): Promise<unknown> {
+  try {
+    return await json(response)
+  } catch (error) {
+    throw new Error(`${paid}, but the answer was not usable`, { cause: error })
   }
 }
 

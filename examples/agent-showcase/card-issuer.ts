@@ -102,7 +102,12 @@ export function cardIssuer({
       return
     }
     // The middleware runs this again when a buyer retries a pending settlement.
-    const payment = req.get('PAYMENT-SIGNATURE') ?? ''
+    const payment = req.get('PAYMENT-SIGNATURE')
+    if (!payment) {
+      // The middleware lets no unpaid request through; a 5xx cancels any settlement.
+      res.status(500).json({ error: 'paid route reached without a payment' })
+      return
+    }
     const key = createHash('sha256').update(`${payment}|${merchant}`).digest('hex')
     let card = byPayment.get(key)
     if (!card) {

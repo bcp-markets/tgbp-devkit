@@ -93,11 +93,17 @@ export function restaurantApp({
     }
     // The middleware runs this again when the buyer retries a pending settlement, so the
     // reference comes from the payment: a retry confirms the same booking.
+    const payment = req.get('PAYMENT-SIGNATURE')
+    if (!payment) {
+      // The middleware lets no unpaid request through; a 5xx cancels any settlement.
+      res.status(500).json({ error: 'paid route reached without a payment' })
+      return
+    }
     const booking: Booking = {
       booked: true,
       merchant: name,
       party,
-      reference: referenceFor(req.get('PAYMENT-SIGNATURE') ?? ''),
+      reference: referenceFor(payment),
       depositPence: party * perPersonPence,
     }
     res.json(booking)

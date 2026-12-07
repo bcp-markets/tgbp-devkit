@@ -93,16 +93,24 @@ async function listen(app: express.Express) {
 /** Waits for the top-up to show in the agent's wallet. */
 async function waitForBalance(atLeast: bigint): Promise<bigint> {
   const deadline = Date.now() + 15 * 60_000
+  let balance: bigint | undefined
+  let lastError: unknown
   while (Date.now() < deadline) {
     try {
-      const balance = await balanceOf(agent.address)
+      balance = await balanceOf(agent.address)
       if (balance >= atLeast) return balance
     } catch (error) {
+      lastError = error
       console.warn('Balance read failed; polling again', error)
     }
     await new Promise((resolve) => setTimeout(resolve, 5_000))
   }
-  throw new Error('the top-up did not arrive within 15 minutes')
+  const held = balance === undefined ? 'an unknown balance' : formatAmount(balance, token.decimals)
+  throw new Error(
+    `the top-up did not arrive within 15 minutes: the wallet holds ${held} tGBP, ` +
+      `needs ${formatAmount(atLeast, token.decimals)}`,
+    { cause: lastError },
+  )
 }
 
 async function main(): Promise<void> {
@@ -338,7 +346,8 @@ async function expectRefusal(rule: string, booking: () => Promise<unknown>): Pro
   } catch (error) {
     const refused =
       isTgbpKitError(error) && error.code === 'SPEND_POLICY_DENIED' && error.details?.rule === rule
-    console.log(`Refused: ${error instanceof Error ? error.message : String(error)}`)
+    if (refused) console.log(`Refused: ${error.message}`)
+    else console.error('Not the refusal expected:', error)
     check(refused, `the spend guard refused the payment (${rule}), before signing`)
   }
   check((await balanceOf(agent.address)) === before, 'no tGBP left the wallet')
