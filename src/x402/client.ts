@@ -19,6 +19,7 @@ import {
 
 import type { SpendGuard } from '../agent/guard.js'
 import type { LedgerEntry } from '../agent/ledger.js'
+import type { MandateRef } from '../agent/mandates.js'
 import { matchService, type X402Service } from '../agent/policy.js'
 import {
   type OutcomeFields,
@@ -91,6 +92,13 @@ export interface TgbpPaymentContext {
   reason: string
   /** Lowers `maxPencePerRequest` for this call only, in whole pence. */
   maxPence?: number | bigint
+  /**
+   * AP2 v0.2 mandates to pay under: a Payment Mandate, a Checkout Mandate, or
+   * one of each, each a compact SD-JWT or a `~~`-joined chain. The guard
+   * refuses a payment any of them does not allow. Without one, only the
+   * spend policy decides.
+   */
+  mandate?: string | readonly string[]
 }
 
 export interface TgbpPaidResponse<Payee extends string = Address> {
@@ -550,6 +558,7 @@ function paymentFetch<Payee extends string>(
           amount: formatAmount(amount, token.decimals),
           url: decision.url,
           reason: payment.reason,
+          ...(payment.mandate === undefined ? {} : { mandate: payment.mandate }),
         },
         request.signal,
       )
@@ -560,7 +569,11 @@ function paymentFetch<Payee extends string>(
         await receipts
           .recordReceipt({
             ...decision,
-            authority: authority(policyHash, typeof rule === 'string' ? rule : 'unknown'),
+            authority: authority(
+              policyHash,
+              typeof rule === 'string' ? rule : 'unknown',
+              mandateOf(error.details.mandate),
+            ),
             outcome: 'refused',
           })
           .then(
@@ -579,6 +592,7 @@ function paymentFetch<Payee extends string>(
           authority: authority(
             policyHash,
             entry === undefined ? 'unknown' : entry.firstPayment ? 'firstPayment' : 'services',
+            mandateOf(entry?.mandate),
           ),
           outcome: 'authorized',
         })
@@ -1148,9 +1162,21 @@ function withoutFragment(url: string): string {
   return parsed.href
 }
 
-/** The authority a receipt records. Mandates are not accepted yet, so `mandate` is null. */
-function authority(policyHash: string, rule: string): ReceiptAuthority {
-  return { policy_hash: policyHash, rule, mandate: null }
+/** The authority a receipt records. */
+function authority(policyHash: string, rule: string, mandate: MandateRef | null): ReceiptAuthority {
+  return { policy_hash: policyHash, rule, mandate }
+}
+
+/** The mandate a guard reported, or null. A custom guard's value is checked, never trusted. */
+function mandateOf(value: unknown): MandateRef | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { id, type, stage, hash } = value as Record<string, unknown>
+  return typeof id === 'string' &&
+    typeof hash === 'string' &&
+    (type === 'checkout' || type === 'payment') &&
+    (stage === 'open' || stage === 'closed')
+    ? { id, type, stage, hash }
+    : null
 }
 
 /** Adds what the receipt ledger recorded to a kit error's details; other errors carry none. */

@@ -8,6 +8,7 @@
 import { readFile } from 'node:fs/promises'
 
 import { parseAmount } from '../amount.js'
+import { type PublicJwk, publicKeyOf } from './sdjwt.js'
 
 export const SPEND_ACTIONS = ['balance', 'transfer', 'mint', 'redeem', 'swap', 'x402'] as const
 export type SpendAction = (typeof SPEND_ACTIONS)[number]
@@ -37,6 +38,19 @@ export interface SpendPolicy {
   redemptionApprovalAbove: string
   /** Which services x402 pays, from which budget, and how often. Required when `actions` has `x402`. */
   x402?: X402Rules
+  /**
+   * The AP2 mandates the guard accepts. Without it, a payment that comes with
+   * a mandate is refused.
+   */
+  mandates?: MandateRules
+}
+
+export interface MandateRules {
+  /**
+   * The public keys of the people whose AP2 mandates the guard accepts, as EC
+   * P-256 JWKs. A mandate's root must verify under one of them.
+   */
+  keys: PublicJwk[]
 }
 
 export interface X402Rules {
@@ -73,7 +87,7 @@ const FIELDS = [
   'dailyCap',
   'redemptionApprovalAbove',
 ] as const
-const OPTIONAL_FIELDS = ['x402'] as const
+const OPTIONAL_FIELDS = ['x402', 'mandates'] as const
 const X402_FIELDS = ['services', 'categoryBudgets', 'paymentsPerMinute'] as const
 
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/
@@ -119,6 +133,7 @@ export function parseSpendPolicy(input: unknown): SpendPolicy {
   else if (policy.actions.includes('x402')) {
     throw invalid('a policy that allows "x402" needs "x402" rules')
   }
+  if (raw.mandates !== undefined) policy.mandates = parseMandateRules(raw.mandates)
   return policy
 }
 
@@ -258,6 +273,29 @@ function parseX402Rules(value: unknown): X402Rules {
     throw invalid('"x402.paymentsPerMinute" must be a whole number of at least 1')
   }
   return { services: parsed, categoryBudgets: budgets, paymentsPerMinute }
+}
+
+function parseMandateRules(value: unknown): MandateRules {
+  if (!isRecord(value)) throw invalid('"mandates" must be an object')
+  for (const key of Object.keys(value)) {
+    if (key !== 'keys') throw invalid(`unknown field "mandates.${key}"`)
+  }
+  if (!Array.isArray(value.keys) || value.keys.length === 0) {
+    throw invalid('"mandates.keys" must be a list of at least one public key')
+  }
+  const keys = value.keys.map((key, index): PublicJwk => {
+    try {
+      publicKeyOf(key)
+    } catch (error) {
+      throw invalid(`"mandates.keys[${index}]": ${(error as Error).message}`)
+    }
+    const { kty, crv, x, y, kid } = key as PublicJwk
+    if (kid !== undefined && typeof kid !== 'string') {
+      throw invalid(`"mandates.keys[${index}].kid" must be a string`)
+    }
+    return { kty, crv, x, y, ...(kid === undefined ? {} : { kid }) }
+  })
+  return { keys }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

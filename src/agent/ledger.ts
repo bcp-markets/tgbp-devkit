@@ -8,6 +8,7 @@
 import { open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
+import type { MandateRef } from './mandates.js'
 import { SPEND_ACTIONS, type SpendAction, toPolicyUnits } from './policy.js'
 
 export interface LedgerEntry {
@@ -32,6 +33,10 @@ export interface LedgerEntry {
   category?: string
   /** x402 payments only: set on the first payment to a service, which its owner approved. */
   firstPayment?: true
+  /** x402 payments under AP2 mandates only: the mandate the payment was made under. */
+  mandate?: MandateRef
+  /** x402 payments under AP2 mandates only: every hop of every mandate it came with. */
+  mandates?: MandateRef[]
 }
 
 export type ReserveResult<R> = { ok: true } | { ok: false; refusal: R }
@@ -165,6 +170,18 @@ export function sumDay(entries: LedgerEntry[], day: string): bigint {
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
 
+function isMandateRef(value: unknown): value is MandateRef {
+  const ref = value as Partial<MandateRef> | null
+  return (
+    typeof ref === 'object' &&
+    ref !== null &&
+    typeof ref.id === 'string' &&
+    typeof ref.hash === 'string' &&
+    (ref.type === 'checkout' || ref.type === 'payment') &&
+    (ref.stage === 'open' || ref.stage === 'closed')
+  )
+}
+
 function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry {
   let entry: unknown
   try {
@@ -172,12 +189,15 @@ function parseEntry(line: string, lineNumber: number, path: string): LedgerEntry
   } catch (error) {
     throw new Error(`${path}:${lineNumber} is not valid JSON`, { cause: error })
   }
-  const { at, day, amount, action, service, category } = (entry ?? {}) as Partial<LedgerEntry>
+  const { at, day, amount, action, service, category, mandates } = (entry ??
+    {}) as Partial<LedgerEntry>
   if (
     // An unknown action, service or category would drop out of the x402 windows.
     !(SPEND_ACTIONS as readonly unknown[]).includes(action) ||
     (service !== undefined && typeof service !== 'string') ||
     (category !== undefined && typeof category !== 'string') ||
+    // A malformed mandate record would drop out of a mandate's single use and budget.
+    (mandates !== undefined && !(Array.isArray(mandates) && mandates.every(isMandateRef))) ||
     typeof at !== 'string' ||
     // A time that does not parse would drop out of every rolling window.
     Number.isNaN(Date.parse(at)) ||

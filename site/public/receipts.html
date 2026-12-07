@@ -154,7 +154,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>agent</code></td><td>The paying wallet as a CAIP-10 account, such as <code>eip155:84532:0x…</code>.</td><td>None. The closest is the agent key in the intent layer's <code>cnf.jwk</code>.</td></tr>
         <tr><td><code>authority.policy_hash</code></td><td>The SHA-256 of the spend policy, its keys sorted.</td><td>None. The closest is the intent layer's <code>constraints</code>.</td></tr>
         <tr><td><code>authority.rule</code></td><td>The rule that refused the payment, or <code>firstPayment</code> or <code>services</code> for an allowed one. <code>unknown</code> when a custom guard does not say.</td><td>None. The closest are the constraint types, such as <code>mandate.payment.budget</code>.</td></tr>
-        <tr><td><code>authority.mandate</code></td><td>Null until the kit accepts mandates.</td><td>The intent layer's mandate objects.</td></tr>
+        <tr><td><code>authority.mandate</code></td><td>The <a href="/mandates">AP2 mandate</a> the payment was made under: its <code>id</code>, <code>type</code>, <code>stage</code> and <code>hash</code>. Null without one.</td><td>The intent layer's mandate objects.</td></tr>
         <tr><td><code>payee.id</code></td><td>The payee address.</td><td><code>payee.id</code>.</td></tr>
         <tr><td><code>asset</code></td><td>The tGBP contract address.</td><td>None. <code>payment_amount.currency</code> names the currency only.</td></tr>
         <tr><td><code>network</code></td><td>The CAIP-2 network, such as <code>eip155:84532</code>.</td><td>None. The closest is <code>payment_instrument.type</code>.</td></tr>

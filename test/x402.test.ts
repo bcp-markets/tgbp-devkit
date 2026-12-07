@@ -38,6 +38,7 @@ import { createTgbpPaymentFetch, quoteTgbpPayment } from '../src/x402/client.js'
 import { TGBP_BASE_SEPOLIA, tgbpPaymentMiddleware, tgbpPrice } from '../src/x402/server.js'
 import { paymentKey, settleOnce } from '../src/x402/settlement.js'
 import { startAnvil } from './anvil.js'
+import { closedPayment, mandateHash, rootMandate, testKey } from './ap2-fakes.js'
 import { mockTgbpAbi, mockTgbpBytecode } from './fixtures/mock-tgbp.js'
 import { fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
 
@@ -631,6 +632,44 @@ describe('createTgbpPaymentFetch', () => {
       reason: REASON.reason,
       kid: expect.stringMatching(/^[\w-]{43}$/),
       sig: expect.stringMatching(/^[\w-]{86}$/),
+    })
+
+    it("records the mandate a payment was made under in the receipt's mandate field", async () => {
+      const user = testKey()
+      const mandated = createSpendGuard({
+        policy: { ...policy(), mandates: { keys: [user.jwk] } },
+        ledgerPath,
+        approver: async () => true,
+      })
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token,
+        guard: mandated,
+        receipts,
+      })
+      const mandate = rootMandate(
+        closedPayment(PAY_TO, 5, { transaction_id: 'quote-checkout' }),
+        user,
+      )
+      await fetchPaid(`${server.url}/quote`, undefined, { ...REASON, mandate })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'settled' })
+      expect(receipt?.authority).toEqual({
+        policy_hash: spendPolicyHash(mandated.policy),
+        rule: 'firstPayment',
+        mandate: {
+          id: 'quote-checkout',
+          type: 'payment',
+          stage: 'closed',
+          hash: mandateHash(mandate),
+        },
+      })
+      // The receipt is signed over the mandate it names.
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+      })
     })
 
     it('writes a settled receipt with the transaction, and returns its id and signature', async () => {

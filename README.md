@@ -268,6 +268,13 @@ edited, deleted or reordered line. A paid call returns `receipt.id` and `receipt
 and how they map to Mastercard Verifiable Intent, are on the
 [receipts page](https://dev.tokenisedgbp.com/receipts).
 
+**AP2 mandates.** Give `tgbp_x402_pay` a `mandate`, an AP2 v0.2 Checkout or Payment Mandate the
+person signed, and a payment must fit the mandate as well as the policy. The policy's
+`mandates.keys` lists the public keys whose mandates it accepts; without it, a payment with a
+mandate is refused. A refusal names `rule: 'mandate'` and the constraint in `details.constraint`,
+and the receipt names the mandate. See
+[pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates).
+
 **Human approval.** A redemption above `redemptionApprovalAbove` asks the human through the MCP
 client ([elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)).
 A "no", no answer before the timeout, and a client that cannot ask all refuse it. A timeout never
@@ -481,7 +488,8 @@ payee. Without one, the call throws
 and so does a ledger that cannot be read or written (`rule: 'ledger'`). Pass `receipts`, a
 `ReceiptLedger`, to write a [signed receipt](https://dev.tokenisedgbp.com/receipts) for every
 payment the guard decides; a payment whose receipt cannot be written is refused with
-`rule: 'receipts'`.
+`rule: 'receipts'`. Pass `mandate` in the call's context to pay only within an
+[AP2 mandate](https://dev.tokenisedgbp.com/mandates).
 
 tGBP supports EIP-2612 `permit` but not EIP-3009, so payments use the x402 exact scheme's
 Permit2 method. The route also offers the `eip2612GasSponsoring` extension. With it, the payer

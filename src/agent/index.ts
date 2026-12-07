@@ -5,7 +5,15 @@ export * from './actions.js'
 export * from './guard.js'
 export { type LedgerEntry, SpendLedger, utcDay } from './ledger.js'
 export {
+  MAX_MANDATE_LENGTH,
+  MAX_MANDATES,
+  type MandateRef,
+  type MandateStage,
+  type MandateType,
+} from './mandates.js'
+export {
   loadSpendPolicy,
+  type MandateRules,
   parseSpendPolicy,
   SPEND_ACTIONS,
   type SpendAction,

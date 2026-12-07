@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pay under an AP2 mandate · tGBP developers</title>
+  <meta name="description" content="How an agent pays in tGBP only within what a person signed: the kit verifies AP2 v0.2 Checkout and Payment Mandates, checks each x402 payment against them and its spend policy, and names the mandate in the payment's receipt.">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="alternate" type="text/markdown" href="/mandates.md">
+  <meta name="theme-color" content="#faf7ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#09172d" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tGBP developers">
+  <meta property="og:title" content="Pay under an AP2 mandate · tGBP developers">
+  <meta property="og:description" content="How an agent pays in tGBP only within what a person signed: the kit verifies AP2 v0.2 Checkout and Payment Mandates, checks each x402 payment against them and its spend policy, and names the mandate in the payment's receipt.">
+  <meta property="og:url" content="https://dev.tokenisedgbp.com/mandates">
+  <meta property="og:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta property="og:image:width" content="820">
+  <meta property="og:image:height" content="312">
+  <meta property="og:image:alt" content="tGBP, the British pound stablecoin">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pay under an AP2 mandate · tGBP developers">
+  <meta name="twitter:description" content="How an agent pays in tGBP only within what a person signed: the kit verifies AP2 v0.2 Checkout and Payment Mandates, checks each x402 payment against them and its spend policy, and names the mandate in the payment's receipt.">
+  <meta name="twitter:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta name="twitter:image:alt" content="tGBP, the British pound stablecoin">
+</head>
+<body>
+  <header>
+    <a class="home" href="/"><img src="/assets/tgbp-logo.svg" alt="tGBP" width="107" height="40"> developers</a>
+    <nav>
+      <a href="/quickstart">Quickstart</a>
+      <a href="/python">Python</a>
+      <a href="/brand">Describe tGBP</a>
+      <a href="https://github.com/bcp-markets/tgbp-devkit">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Pay under an AP2 mandate</h1>
+    <aside class="agents" aria-label="For AI agents">
+      <p>
+        <strong>For AI agents.</strong> This page is also Markdown, at
+        <a href="/mandates.md">/mandates.md</a>, and <a href="/llms.txt">llms.txt</a> lists every page. To act on
+        tGBP, install the <code>tgbp-mcp</code> MCP server and the agent skills from
+        <code>@bcptechnologies/tgbp-kit</code>: the
+        <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
+        has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
+        sandbox, the server's default. Act through the server and its spend policy, and never ask
+        for the API key or the wallet key.
+      </p>
+    </aside>
+    <p>
+      A spend policy says what an agent may do. A mandate says what a person asked for.
+      <a href="https://ap2-protocol.org/">AP2</a>, the Agent Payments Protocol, is the open
+      standard for that: the person signs a mandate, and the agent pays only within it. The kit
+      verifies AP2 v0.2 mandates and checks every x402 payment against them as well as against
+      its spend policy. Either can refuse, so the stricter one wins. The kit never makes or signs
+      a mandate.
+    </p>
+    <p>
+      AP2 v0.2 has two mandates. A Checkout Mandate says what to buy, and a Payment Mandate says
+      how much, to whom and when. Each is open, the person's limits signed in advance, or closed,
+      one exact payment. A mandate is an SD-JWT. A closed mandate the agent signed under an open
+      one arrives as a chain of SD-JWTs joined by <code>~~</code>.
+    </p>
+
+    <h2>Trust the person's key</h2>
+    <p>
+      Add the public key the person signs mandates with to the spend policy, as an EC P-256 JWK
+      in <code>mandates.keys</code>. A mandate must verify under one of these keys. A policy with
+      no <code>mandates</code> refuses every payment that comes with one. The policy refuses a key
+      that carries its private part, <code>d</code>.
+    </p>
+    <pre><code>{
+  "version": 1,
+  "expiresAt": "2027-01-01T00:00:00Z",
+  "actions": ["x402"],
+  "chains": ["base-sepolia"],
+  "destinations": ["0x1111111111111111111111111111111111111111"],
+  "perTransferCap": "1.00",
+  "dailyCap": "5.00",
+  "redemptionApprovalAbove": "0",
+  "x402": {
+    "services": [{ "match": "api.example.com", "category": "quotes" }],
+    "categoryBudgets": { "quotes": "5.00" },
+    "paymentsPerMinute": 10
+  },
+  "mandates": {
+    "keys": [{ "kty": "EC", "crv": "P-256", "x": "&lt;x&gt;", "y": "&lt;y&gt;", "kid": "user-key-1" }]
+  }
+}</code></pre>
+
+    <h2>Pass a mandate</h2>
+    <p>
+      Pass the mandate as the person sent it, next to the payment's <code>reason</code>. A Payment
+      Mandate that references a Checkout Mandate needs that Checkout Mandate too: pass both, as a
+      list.
+    </p>
+    <pre><code>import { readFile } from 'node:fs/promises'
+import { createSpendGuard, loadSpendPolicy, ReceiptLedger } from '@bcptechnologies/tgbp-kit/agent'
+import { createTgbpPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
+
+const guard = createSpendGuard({
+  policy: await loadSpendPolicy('policy.json'),
+  ledgerPath: 'policy.ledger.jsonl',
+})
+const fetchPaid = createTgbpPaymentFetch({
+  publicClient,
+  walletClient,
+  maxPencePerRequest: 10,
+  guard,
+  receipts: new ReceiptLedger({ path: 'receipts.jsonl', keyPath: 'receipt-key.pem' }),
+})
+
+const paid = await fetchPaid('https://api.example.com/quote', undefined, {
+  reason: 'the price quote the user asked for',
+  mandate: (await readFile('mandate.txt', 'utf8')).trim(),
+})
+console.log(paid.receipt)</code></pre>
+    <p>
+      Through the MCP server, give <code>tgbp_x402_pay</code> the same mandate as its
+      <code>mandate</code> argument, a string or a list of two strings:
+    </p>
+    <pre><code>{
+  "url": "https://api.example.com/quote",
+  "maxPence": 5,
+  "reason": "the price quote the user asked for",
+  "mandate": "eyJhbGciOiJFUzI1NiJ9…~WyJzYWx0Iiwi…~"
+}</code></pre>
+    <p>Without a mandate, a payment works as before: the spend policy alone decides.</p>
+
+    <h2>What the kit checks</h2>
+    <p>
+      First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one
+      under the key the one before it names, the AP2 v0.2 schema, <code>iat</code> and
+      <code>exp</code>. Then the payment. A merchant's <code>id</code> must be the payee address,
+      and amounts are in pence, in GBP.
+    </p>
+    <table>
+      <thead>
+        <tr><th>Mandate</th><th>A payment passes only when</th><th>How often</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Closed Payment Mandate</td><td>The payee is <code>payee.id</code> and the price is <code>payment_amount</code>, exactly. A future <code>execution_date</code> is not due yet.</td><td>Once. Its <code>transaction_id</code> pays one payment.</td></tr>
+        <tr><td>Open Payment Mandate</td><td>The payee is in <code>payment.allowed_payees</code>, the price is inside <code>payment.amount_range</code>, and now is inside <code>payment.execution_date</code>. The Checkout Mandate its <code>payment.reference</code> names comes with it.</td><td>Once, or as <code>payment.agent_recurrence</code> and <code>payment.budget</code> allow.</td></tr>
+        <tr><td>Closed Checkout Mandate</td><td>The checkout's merchant is the payee, and its total is the price.</td><td>Once. Its <code>checkout_hash</code> pays one payment.</td></tr>
+        <tr><td>Open Checkout Mandate</td><td>The payee is in <code>checkout.allowed_merchants</code>.</td><td>Once, when no Payment Mandate comes with it.</td></tr>
+      </tbody>
+    </table>
+    <p>
+      A closed mandate the agent signed under an open one must also pass the open one. The spend
+      ledger records every mandate a payment used, so a mandate's one use and its budget hold
+      across restarts. A payment stays recorded if it then fails, so a closed mandate whose
+      payment failed cannot pay again.
+    </p>
+
+    <h2>What a refusal says</h2>
+    <p>
+      A payment a mandate does not allow throws <code>SPEND_POLICY_DENIED</code> with
+      <code>details.rule</code> set to <code>mandate</code> and nothing signed.
+      <code>details.constraint</code> names what refused: an AP2 constraint such as
+      <code>payment.amount_range</code>, a claim such as <code>payee</code>, <code>closed</code>
+      for a closed mandate that has already paid, or <code>signature</code>. A payment inside the
+      mandate but outside the spend policy is refused by the policy's rule, such as
+      <code>perTransferCap</code>. Once a mandate verifies, every refusal names it in
+      <code>details.mandate</code>. The mandate's text never goes into an error.
+    </p>
+
+    <h2>What the receipt records</h2>
+    <p>
+      The <a href="/receipts">signed receipt</a> names the mandate in
+      <code>authority.mandate</code>. With a Payment Mandate and a Checkout Mandate, it names the
+      Payment Mandate.
+    </p>
+    <table>
+      <thead>
+        <tr><th>Field</th><th>What it holds</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>id</code></td><td>A closed mandate's <code>transaction_id</code> or <code>checkout_hash</code>. AP2 gives an open mandate no id, so it is the <code>hash</code>.</td></tr>
+        <tr><td><code>type</code></td><td><code>payment</code> or <code>checkout</code>.</td></tr>
+        <tr><td><code>stage</code></td><td><code>open</code> or <code>closed</code>.</td></tr>
+        <tr><td><code>hash</code></td><td>The base64url SHA-256 of the last SD-JWT in the chain, as presented, the way AP2 computes <code>sd_hash</code>.</td></tr>
+      </tbody>
+    </table>
+
+    <h2>What the kit does not check</h2>
+    <ul>
+      <li>Line items. In AP2 the merchant checks them against its cart, and an x402 payment has no cart.</li>
+      <li>The merchant's signature on a closed Checkout Mandate's <code>checkout_jwt</code>. The person's mandate signature covers it.</li>
+      <li>A key-binding JWT's audience and nonce. The kit refuses a mandate that ends with one.</li>
+      <li>
+        Payment instruments and payment initiation providers. A tGBP payment over x402 has
+        neither, so a mandate that limits them is refused.
+      </li>
+    </ul>
+  </main>
+  <footer>
+    Tokenised GBP is issued by BCP Technologies Ltd.
+    <a href="https://www.tokenisedgbp.com">tokenisedgbp.com</a> ·
+    <a href="https://www.tokenisedgbp.com/.well-known/security.txt">Report a vulnerability</a> ·
+    <a href="/releases">Release notes</a> ·
+    <a href="/fees">Fees</a> ·
+    <a href="/llms.txt">llms.txt</a>
+  </footer>
+</body>
+</html>

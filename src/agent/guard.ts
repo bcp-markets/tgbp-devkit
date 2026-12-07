@@ -10,6 +10,16 @@ import { formatAmount } from '../amount.js'
 import { TgbpKitError } from '../errors.js'
 import { type LedgerEntry, type ReserveResult, SpendLedger, sumDay, utcDay } from './ledger.js'
 import {
+  authorityOf,
+  checkMandates,
+  hopsOf,
+  MAX_MANDATES,
+  type MandateRef,
+  mandateRefusal,
+  type VerifiedMandate,
+  verifyMandate,
+} from './mandates.js'
+import {
   matchService,
   POLICY_DECIMALS,
   parseSpendPolicy,
@@ -19,11 +29,14 @@ import {
   toPolicyUnits,
   type X402Service,
 } from './policy.js'
+import { publicKeyOf } from './sdjwt.js'
 
 /**
  * The rule that refused an action: a policy field, `firstPayment` when nobody
- * approved the first payment to an x402 service, `ledger` when the spend
- * ledger failed, or `receipts` when the x402 client could not write a receipt.
+ * approved the first payment to an x402 service, `mandate` when an AP2
+ * mandate refused it (`details.constraint` names the mandate's claim or
+ * constraint), `ledger` when the spend ledger failed, or `receipts` when the
+ * x402 client could not write a receipt.
  */
 export type SpendPolicyRule =
   | 'expiresAt'
@@ -37,6 +50,7 @@ export type SpendPolicyRule =
   | 'categoryBudgets'
   | 'paymentsPerMinute'
   | 'firstPayment'
+  | 'mandate'
   | 'ledger'
   | 'receipts'
 
@@ -61,6 +75,12 @@ export type SpendRequest =
       url: string
       /** Why the agent is paying. Required, because the ledger records it. */
       reason: string
+      /**
+       * AP2 v0.2 mandates the payment is made under, each a compact SD-JWT or a
+       * `~~`-joined chain: a Payment Mandate, a Checkout Mandate, or one of each.
+       * Each must allow the payment, and so must the policy.
+       */
+      mandate?: string | readonly string[]
     }
 
 export type ApprovalRequest =
@@ -162,6 +182,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     ]),
   )
   const categoryOf = new Map(x402?.services.map(({ match, category }) => [match, category]))
+  const mandateKeys = policy.mandates?.keys.map((key) => publicKeyOf(key)) ?? []
 
   function checkExpiry(request: SpendRequest): void {
     if (now().getTime() >= expiresAt) {
@@ -184,9 +205,23 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     service: X402Service | undefined,
     entries: LedgerEntry[],
     at: Date,
+    mandates: readonly VerifiedMandate[] = [],
   ): TgbpKitError | undefined {
     const spent = sumDay(entries, utcDay(at))
     if (spent + amount > dailyCap) return dailyCapDenied(request, spent)
+    if (mandates.length > 0 && request.action === 'x402') {
+      const refusal = checkMandates(
+        mandates,
+        { payee: request.destination, amount, at },
+        entries.filter((entry) => entry.action === 'x402'),
+      )
+      if (refusal) {
+        return denied('mandate', refusal.reason, request, {
+          constraint: refusal.constraint,
+          ...(refusal.mandate ? { refusedBy: refusal.mandate } : {}),
+        })
+      }
+    }
     if (service === undefined || x402 === undefined) return undefined
 
     const budget = categoryBudgets.get(service.category)
@@ -246,6 +281,48 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     ) {
       throw new RangeError(`an x402 payment needs a reason of 1 to ${MAX_REASON_LENGTH} characters`)
     }
+    // Verified first, so every refusal after names the mandate the payment came with.
+    const mandates = request.action === 'x402' ? verifyMandates(request) : []
+    const authority = authorityOf(mandates)
+    try {
+      return await decide(request, signal, destination, mandates, authority)
+    } catch (error) {
+      throw authority ? withMandate(error, authority) : error
+    }
+  }
+
+  /** The AP2 mandates a payment came with, verified. Throws `SPEND_POLICY_DENIED` for any that fails. */
+  function verifyMandates(request: Extract<SpendRequest, { action: 'x402' }>): VerifiedMandate[] {
+    if (request.mandate === undefined) return []
+    const texts = typeof request.mandate === 'string' ? [request.mandate] : [...request.mandate]
+    if (texts.length === 0 || texts.length > MAX_MANDATES) {
+      throw denied('mandate', `pass 1 to ${MAX_MANDATES} mandates`, request, {
+        constraint: 'mandate',
+      })
+    }
+    if (mandateKeys.length === 0) {
+      throw denied('mandate', 'the spend policy trusts no mandate key ("mandates.keys")', request, {
+        constraint: 'mandate',
+      })
+    }
+    return texts.map((text) => {
+      try {
+        return verifyMandate(text, mandateKeys, now())
+      } catch (error) {
+        const refusal = mandateRefusal(error)
+        if (!refusal) throw error
+        throw denied('mandate', refusal.reason, request, { constraint: refusal.constraint })
+      }
+    })
+  }
+
+  async function decide(
+    request: Exclude<SpendRequest, { action: 'balance' }>,
+    signal: AbortSignal | undefined,
+    destination: string,
+    mandates: readonly VerifiedMandate[],
+    authority: MandateRef | undefined,
+  ): Promise<LedgerEntry> {
     if (!policy.destinations.some((allowed) => sameDestination(allowed, destination))) {
       throw denied('destinations', `"${destination}" is not an allowed destination`, request)
     }
@@ -265,10 +342,11 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         request,
       )
     }
+
     // Check the caps before asking a human, so nobody approves an action that would fail.
     const entries = await readLedger(request)
     signal?.throwIfAborted()
-    const limited = overLimit(request, amount, service, entries, now())
+    const limited = overLimit(request, amount, service, entries, now(), mandates)
     if (limited) throw limited
 
     if (request.action === 'redeem' && amount > approvalAbove) {
@@ -345,6 +423,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
             reason: request.reason,
             ...(service ? { service: service.match, category: service.category } : {}),
             ...(firstPayment ? { firstPayment: true as const } : {}),
+            ...(authority ? { mandate: authority, mandates: hopsOf(mandates) } : {}),
           }
         : {}),
     }
@@ -357,7 +436,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         const checkedAt = now()
         entry.at = checkedAt.toISOString()
         entry.day = utcDay(checkedAt)
-        return overLimit(request, amount, service, recorded, checkedAt)
+        return overLimit(request, amount, service, recorded, checkedAt, mandates)
       })
     } catch (error) {
       throw ledgerDenied(ledger.path, request, error)
@@ -444,9 +523,25 @@ function denied(
     'SPEND_POLICY_DENIED',
     `Spend policy refused ${request.action}: ${reason}`,
     {
-      details: { ...request, ...extra, rule },
+      details: { ...requestDetails(request), ...extra, rule },
     },
   )
+}
+
+/** The request as error details. A mandate stays out: it is the person's signed instructions. */
+function requestDetails(request: SpendRequest): Record<string, unknown> {
+  if (!('mandate' in request)) return { ...request }
+  const { mandate: _mandate, ...rest } = request
+  return rest
+}
+
+/** `error` with `details.mandate` set, when it is a spend policy refusal. */
+function withMandate(error: unknown, mandate: MandateRef): unknown {
+  if (!(error instanceof TgbpKitError) || error.code !== 'SPEND_POLICY_DENIED') return error
+  return new TgbpKitError(error.code, error.message, {
+    cause: error.cause,
+    details: { ...error.details, mandate },
+  })
 }
 
 function ledgerDenied(path: string, request: SpendRequest, cause: unknown): TgbpKitError {
@@ -455,7 +550,12 @@ function ledgerDenied(path: string, request: SpendRequest, cause: unknown): Tgbp
     `Spend policy refused ${request.action}: the spend ledger ${path} cannot be read or written, so the daily cap cannot be checked`,
     {
       cause,
-      details: { ...request, rule: 'ledger', ledgerPath: path, ledgerError: errorMessage(cause) },
+      details: {
+        ...requestDetails(request),
+        rule: 'ledger',
+        ledgerPath: path,
+        ledgerError: errorMessage(cause),
+      },
     },
   )
 }
