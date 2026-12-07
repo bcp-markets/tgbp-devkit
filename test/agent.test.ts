@@ -184,6 +184,16 @@ describe('parseSpendPolicy', () => {
       { ...POLICY, actions: ['x402'], x402: { ...POLICY.x402, swapToUsdc: true } },
       '"x402.swapToUsdc" needs the "swap" action',
     ],
+    [
+      'a payee risk threshold other than high or medium',
+      { ...POLICY, x402: { ...POLICY.x402, payeeRiskThreshold: 'low' } },
+      '"x402.payeeRiskThreshold" must be high or medium',
+    ],
+    [
+      'an allowUnscreenedPayee that is not a boolean',
+      { ...POLICY, x402: { ...POLICY.x402, allowUnscreenedPayee: 'yes' } },
+      '"x402.allowUnscreenedPayee" must be true or false',
+    ],
   ])('rejects %s', (_, input, message) => {
     expect(() => parseSpendPolicy(input)).toThrow(message)
   })
@@ -192,6 +202,16 @@ describe('parseSpendPolicy', () => {
     const swapping = { ...POLICY, x402: { ...POLICY.x402, swapToUsdc: true } } as SpendPolicy
     expect(parseSpendPolicy(swapping)).toEqual(swapping)
     expect(parseSpendPolicy(POLICY).x402).not.toHaveProperty('swapToUsdc')
+  })
+
+  it('accepts the payee screening rules, and leaves them out when not given', () => {
+    const screened = {
+      ...POLICY,
+      x402: { ...POLICY.x402, payeeRiskThreshold: 'medium', allowUnscreenedPayee: true },
+    }
+    expect(parseSpendPolicy(screened)).toEqual(screened)
+    expect(parseSpendPolicy(POLICY).x402).not.toHaveProperty('payeeRiskThreshold')
+    expect(parseSpendPolicy(POLICY).x402).not.toHaveProperty('allowUnscreenedPayee')
   })
 
   it('loads a policy file', async () => {

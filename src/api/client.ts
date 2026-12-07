@@ -41,6 +41,43 @@ export type RedemptionQuoteResponse = Schemas['RedemptionQuoteResponse']
 export type BurnConfirmationResponse = Schemas['BurnConfirmationResponse']
 export type SimulatePayinResponse = JsonBody<operations['simulateMintPayin']['responses'][200]>
 
+/**
+ * The chains the address screening endpoint takes, mainnets only. Written by
+ * hand: the pinned spec does not publish the endpoint yet.
+ */
+export type ScreeningChain =
+  | 'ethereum'
+  | 'base'
+  | 'bsc'
+  | 'polygon'
+  | 'avalanche'
+  | 'solana'
+  | 'gnosis'
+  | 'arbitrum'
+  | 'arc'
+export interface AddressScreeningRequest {
+  chain: ScreeningChain
+  address: string
+}
+/** `unavailable` means the screen could not be run, never that the address is clean. */
+export type ScreeningVerdict = 'low' | 'medium' | 'high' | 'ofac' | 'unavailable'
+export interface AddressScreening {
+  chain: ScreeningChain
+  address: string
+  verdict: ScreeningVerdict
+  riskScore: number | null
+  /** True when the address itself is listed, not only linked to a listed one. */
+  directHit: boolean
+  sanctionsDesignations: string[]
+  /** ISO time the screen ran; a cached answer keeps its first time. */
+  screenedAt: string
+  fromCache: boolean
+}
+export interface AddressScreeningResponse {
+  success: true
+  data: AddressScreening
+}
+
 export type TgbpEnvironment = 'production' | 'sandbox'
 
 /** `sandbox` takes staging keys and runs on testnets only. */
@@ -171,6 +208,13 @@ export function createTgbpClient(options: TgbpClientOptions) {
           true,
         ),
     },
+    /**
+     * Screen an address before you send it tGBP. Creates no record, so it is retried. A testnet
+     * or a chain the API does not screen answers 422 `unsupported_network`, and the API answers
+     * the same address from its cache for an hour.
+     */
+    screenAddress: (body: AddressScreeningRequest) =>
+      post<AddressScreeningResponse>('/api/v1/clients/me/address-screenings', {}, body, true),
   }
 }
 

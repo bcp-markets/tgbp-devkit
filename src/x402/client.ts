@@ -27,7 +27,7 @@ import {
   type SpendRecord,
   type SpendRequest,
 } from '../agent/guard.js'
-import type { LedgerEntry } from '../agent/ledger.js'
+import type { LedgerEntry, PayeeScreening } from '../agent/ledger.js'
 import type { MandateRef } from '../agent/mandates.js'
 import {
   matchService,
@@ -56,6 +56,7 @@ import type {
   TokenDeployment,
 } from '../registry/index.js'
 import { isSolanaAddress } from './address.js'
+import { type PayeeScreener, refusePayee, screenPayee } from './screening.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
   PAYMENT_ALREADY_SETTLED,
@@ -70,6 +71,8 @@ import {
   x402Network,
 } from './token.js'
 
+export type { PayeeScreening } from '../agent/ledger.js'
+export type { PayeeScreener } from './screening.js'
 export {
   MAX_PAYMENT_WINDOW_SECONDS,
   penceToBaseUnits,
@@ -97,6 +100,13 @@ export interface TgbpPaymentFetchOptions {
    * the outcome of each one it allows. Without it, no receipts are written.
    */
   receipts?: ReceiptLedger
+  /**
+   * The tGBP API client that screens each mainnet payee before signing, such
+   * as `createTgbpClient(...)`. Without it, a mainnet payee counts as
+   * unscreened, and the payment is refused unless the policy sets
+   * `x402.allowUnscreenedPayee`. A testnet payee is never screened.
+   */
+  api?: PayeeScreener
   /** Defaults to tGBP on Base Sepolia. */
   token?: EvmTokenDeployment
   /** Defaults to the global `fetch`. */
@@ -166,6 +176,8 @@ export interface TgbpPaidResponse<Payee extends string = Address> {
    * payment settled. The payment still settled.
    */
   recordError?: string
+  /** What the payee screen found before the client signed. Undefined when the route was free. */
+  screening?: PayeeScreening
 }
 
 /** Where to find a payment's records in the receipt ledger. */
@@ -205,6 +217,15 @@ export type TgbpPaymentFetch<Payee extends string = Address> = (
  * before the facilitator settles. It refuses a price above
  * `maxPencePerRequest` or the call's `payment.maxPence`, and an offer whose signature would stay valid longer
  * than `MAX_PAYMENT_WINDOW_SECONDS`.
+ *
+ * Then it screens the payee through `api`, the tGBP API. A verdict at or
+ * above the policy's `x402.payeeRiskThreshold` (default `high`, so `high` and
+ * `ofac`) throws `PAYEE_HIGH_RISK`. A payee that could not be screened throws
+ * `PAYEE_UNSCREENED`, unless the policy sets `x402.allowUnscreenedPayee`.
+ * Neither signs anything or reserves anything from the caps, and each writes a
+ * refused receipt carrying the screen. A testnet payee is not screened: its
+ * screen is recorded as `skipped`. The spend ledger entry and the receipt of a
+ * payment that goes ahead record the screen too.
  *
  * Last before signing, it asks `guard`, which refuses with
  * `SPEND_POLICY_DENIED` or records the payment in the spend ledger with its
@@ -261,6 +282,7 @@ export function createTgbpPaymentFetch({
   token = TGBP_BASE_SEPOLIA,
   guard,
   receipts,
+  api,
   fetch: fetchFn = globalThis.fetch,
   usdcSwap,
 }: TgbpPaymentFetchOptions): TgbpPaymentFetch {
@@ -1348,6 +1370,9 @@ function paymentFetch<Payee extends string>(
 
     // A caller that gave up during the checks gets nothing signed and no ledger entry.
     request.signal.throwIfAborted()
+    const rules = guard.policy.x402
+    // Before the guard, so a payee the policy refuses reserves nothing from the caps.
+    const screening = await untilAborted(screenPayee(api, token, payTo, rules), request.signal)
     const decision = {
       agent: `${network}:${payer}`,
       payee: { id: payTo },
@@ -1359,6 +1384,26 @@ function paymentFetch<Payee extends string>(
       },
       url: ledgerUrl(url),
       reason: payment.reason,
+      screening,
+    }
+    const refusal = refusePayee(screening, rules, decision.url, payTo)
+    if (refusal) {
+      // A refusal is a decision, so it gets a receipt, as a guard's refusal does.
+      if (receipts) {
+        const rule = refusal.details.rule as string
+        await receipts
+          .recordReceipt({
+            ...decision,
+            // Refused before the guard, so no mandate verified and none was used.
+            authority: authority(policyHash, rule, null),
+            outcome: 'refused',
+          })
+          .then(
+            (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
+            (cause) => annotate(refusal, { receiptError: errorMessage(cause) }),
+          )
+      }
+      throw refusal
     }
     return authorizeAndSend(
       request,
@@ -1371,8 +1416,12 @@ function paymentFetch<Payee extends string>(
         url: decision.url,
         reason: payment.reason,
         ...(payment.mandate === undefined ? {} : { mandate: payment.mandate }),
+        screening,
       },
-      () => send(request, first, url, paymentRequired, offer, amount, payTo),
+      async () => ({
+        ...(await send(request, first, url, paymentRequired, offer, amount, payTo)),
+        screening,
+      }),
     )
   }
 
@@ -2100,7 +2149,7 @@ type SwapStatus = SwapIntent['status']
 /** What a receipt records about a payment before the guard decides it. */
 type Decision = Pick<
   ReceiptRecord,
-  'agent' | 'payee' | 'asset' | 'network' | 'payment_amount' | 'url' | 'reason'
+  'agent' | 'payee' | 'asset' | 'network' | 'payment_amount' | 'url' | 'reason' | 'screening'
 >
 
 /** A swap quote for buying USDC with tGBP. */
@@ -2834,6 +2883,19 @@ function retryAfterSeconds(header: string | null, now = Date.now()): number {
     if (Number.isFinite(date)) seconds = (date - now) / 1000
   }
   return Math.max(1, seconds)
+}
+
+/** Settles as `promise` does, or rejects with the signal's reason when it aborts first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }
 
 /** Resolves after `ms`, or rejects with the signal's reason when it aborts first. */

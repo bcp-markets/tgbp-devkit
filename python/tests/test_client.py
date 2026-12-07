@@ -83,6 +83,28 @@ class TestRequests:
         assert call.headers["user-agent"] == f"tgbp-kit-python/{__version__}"
         assert call.headers["accept"] == "application/json"
 
+    def test_screens_an_address(self, client: TgbpClient, transport: FakeTransport) -> None:
+        address = "0x1111111111111111111111111111111111111111"
+        screen = {
+            "chain": "base",
+            "address": address,
+            "verdict": "medium",
+            "riskScore": Decimal("4.5"),
+            "directHit": False,
+            "sanctionsDesignations": [],
+            "screenedAt": "2026-12-07T12:00:00.000Z",
+            "fromCache": True,
+        }
+        transport.replies.append(reply(200, {"success": True, "data": screen}))
+        result = client.screen_address({"chain": "base", "address": address})
+        call = transport.calls[0]
+        assert call.method == "POST"
+        assert call.url == "https://sandbox.tgbp.io/api/v1/clients/me/address-screenings"
+        assert call.body == {"chain": "base", "address": address}
+        assert result.data.verdict == "medium"
+        assert result.data.riskScore == Decimal("4.5")
+        assert result.data.fromCache is True
+
     def test_sends_only_the_fields_you_set(self, client: TgbpClient, transport: FakeTransport) -> None:
         transport.replies.append(created("mint"))
         client.mints.create(MintCreateRequest.model_validate(MINT_BODY))

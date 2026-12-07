@@ -13,6 +13,7 @@ import {
   type LedgerRecord,
   malformedSwapField,
   parseEntry,
+  type PayeeScreening,
   type ReserveResult,
   SpendLedger,
   sumDay,
@@ -110,6 +111,8 @@ export type SpendRequest =
       usdc?: string
       /** A payment in USDC: the swap quote's effective rate. */
       rate?: string
+      /** The payee screen the x402 client ran, recorded with the payment. */
+      screening?: PayeeScreening
     }
 
 /** A ledger record: what happened, not a spend, so no rule checks it and no cap counts it. */
@@ -490,6 +493,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
             ...(service ? { service: service.match, category: service.category } : {}),
             ...(firstPayment ? { firstPayment: true as const } : {}),
             ...(authority ? { mandate: authority, mandates: hopsOf(mandates) } : {}),
+            ...(request.screening ? { screening: request.screening } : {}),
           }
         : {}),
       ...swapFields,

@@ -32,6 +32,7 @@ import {
   spendPolicyHash,
   verifyLedger,
 } from '../src/agent/index.js'
+import { createTgbpClient } from '../src/api/client.js'
 import { isTgbpKitError } from '../src/errors.js'
 import type { EvmTokenDeployment } from '../src/evm/index.js'
 import { createTgbpPaymentFetch, quoteTgbpPayment } from '../src/x402/client.js'
@@ -630,6 +631,8 @@ describe('createTgbpPaymentFetch', () => {
       payment_amount: { amount: '5', currency: 'GBP' },
       url: `${server.url}/quote`,
       reason: REASON.reason,
+      // The anvil token is a copy of Base Sepolia's, a testnet, so its payee is not screened.
+      screening: { verdict: 'skipped', reason: 'testnet' },
       kid: expect.stringMatching(/^[\w-]{43}$/),
       sig: expect.stringMatching(/^[\w-]{86}$/),
     })
@@ -817,6 +820,281 @@ describe('createTgbpPaymentFetch', () => {
       expect(error).toMatchObject({ code: 'SPEND_POLICY_DENIED', details: { rule: 'receipts' } })
       expect(fake.calls.verify).toHaveLength(0)
       expect((await guard.budget()).spent).toBe('0')
+    })
+  })
+
+  describe('payee screening', () => {
+    let receipts: ReceiptLedger
+    let signs: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      receipts = new ReceiptLedger({
+        path: join(dir, 'receipts.jsonl'),
+        keyPath: join(dir, 'receipt-key.pem'),
+      })
+      signs = vi.spyOn(payerWallet, 'signTypedData')
+    })
+
+    afterEach(() => signs.mockRestore())
+
+    /** The anvil token, labelled as tGBP on Base mainnet, so its payee is screened. */
+    const mainnet = (): EvmTokenDeployment => ({ ...token, chain: 'base', network: 'mainnet' })
+
+    /** The test policy on `base`, with the payee screening rules given. */
+    const screeningGuard = (rules: Partial<NonNullable<SpendPolicy['x402']>> = {}) => {
+      const base = policy()
+      return createSpendGuard({
+        policy: {
+          ...base,
+          chains: ['base'],
+          x402: { ...(base.x402 as NonNullable<SpendPolicy['x402']>), ...rules },
+        },
+        ledgerPath,
+        approver: async () => true,
+      })
+    }
+
+    /** The API's answer for PAY_TO on base, with the verdict given. */
+    const screen = (verdict: string, extra: Record<string, unknown> = {}) => ({
+      chain: 'base',
+      address: PAY_TO,
+      verdict,
+      riskScore: verdict === 'unavailable' ? null : 4.5,
+      directHit: verdict === 'ofac',
+      sanctionsDesignations: verdict === 'ofac' ? ['SDN'] : [],
+      screenedAt: '2026-12-07T12:00:00.000Z',
+      fromCache: false,
+      ...extra,
+    })
+
+    /** An API client whose screen answers `data`. */
+    const screener = (data: unknown) => ({
+      screenAddress: vi.fn(async () => ({ success: true as const, data: data as never })),
+    })
+
+    const payScreened = (
+      api: Parameters<typeof createTgbpPaymentFetch>[0]['api'],
+      spendGuard: SpendGuard,
+      paymentToken = mainnet(),
+    ) => {
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token: paymentToken,
+        guard: spendGuard,
+        receipts,
+        ...(api ? { api } : {}),
+      })
+      return fetchPaid(`${server.url}/quote`, undefined, REASON)
+    }
+
+    const spendLedger = async () =>
+      (await readFile(ledgerPath, 'utf8').catch(() => ''))
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+
+    /** Nothing was signed, settled or reserved, and the one receipt is a refusal carrying the screen. */
+    async function expectRefusedUnsigned(error: unknown, code: string, rule: string) {
+      expect(error).toMatchObject({ code, details: { rule } })
+      expect(signs).not.toHaveBeenCalled()
+      expect(fake.calls.verify).toHaveLength(0)
+      expect(fake.calls.settle).toHaveLength(0)
+      expect(await spendLedger()).toEqual([])
+      const [receipt, ...rest] = await receipts.receipts()
+      expect(rest).toEqual([])
+      expect(receipt).toMatchObject({
+        outcome: 'refused',
+        authority: { rule },
+        screening: (error as { details: { screening: unknown } }).details.screening,
+      })
+      expect(error).toMatchObject({ details: { receipt: { id: receipt?.id, sig: receipt?.sig } } })
+      return receipt
+    }
+
+    it('screens the payee on its chain before the guard, and pays a low-risk payee', async () => {
+      const api = screener(screen('low'))
+      const paid = await payScreened(api, screeningGuard())
+      expect(api.screenAddress).toHaveBeenCalledWith({ chain: 'base', address: PAY_TO })
+      expect(paid.settlement).toMatchObject({ success: true })
+      expect(paid.screening).toMatchObject({ verdict: 'low', chain: 'base', riskScore: 4.5 })
+    })
+
+    it('pays a medium-risk payee and records the verdict in the spend ledger and the receipt', async () => {
+      const paid = await payScreened(screener(screen('medium')), screeningGuard())
+      expect(fake.calls.settle).toHaveLength(1)
+      const recorded = {
+        verdict: 'medium',
+        chain: 'base',
+        riskScore: 4.5,
+        directHit: false,
+        sanctionsDesignations: [],
+        screenedAt: '2026-12-07T12:00:00.000Z',
+        fromCache: false,
+      }
+      expect(paid.screening).toEqual(recorded)
+      const [entry] = await spendLedger()
+      expect(entry).toMatchObject({ action: 'x402', chain: 'base', screening: recorded })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'settled', screening: recorded })
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+      })
+    })
+
+    it('refuses a high-risk payee with PAYEE_HIGH_RISK, signing nothing', async () => {
+      const error = await payScreened(screener(screen('high')), screeningGuard()).catch(
+        (e: unknown) => e,
+      )
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(error).toMatchObject({
+        details: { payTo: PAY_TO, threshold: 'high', screening: { verdict: 'high' } },
+      })
+    })
+
+    it('refuses a sanctioned payee with PAYEE_HIGH_RISK, signing nothing', async () => {
+      const error = await payScreened(screener(screen('ofac')), screeningGuard()).catch(
+        (e: unknown) => e,
+      )
+      const receipt = await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(receipt?.screening).toMatchObject({
+        verdict: 'ofac',
+        directHit: true,
+        sanctionsDesignations: ['SDN'],
+      })
+    })
+
+    it('refuses a medium-risk payee when the policy lowers the threshold to medium', async () => {
+      const error = await payScreened(
+        screener(screen('medium')),
+        screeningGuard({ payeeRiskThreshold: 'medium' }),
+      ).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_HIGH_RISK', 'payeeRiskThreshold')
+      expect(error).toMatchObject({ details: { threshold: 'medium' } })
+    })
+
+    it('still pays a low-risk payee under a medium threshold', async () => {
+      const paid = await payScreened(
+        screener(screen('low')),
+        screeningGuard({ payeeRiskThreshold: 'medium' }),
+      )
+      expect(paid.screening).toMatchObject({ verdict: 'low' })
+    })
+
+    it('refuses with PAYEE_UNSCREENED by default when the API cannot screen the payee', async () => {
+      const error = await payScreened(screener(screen('unavailable')), screeningGuard()).catch(
+        (e: unknown) => e,
+      )
+      const receipt = await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+      expect(receipt?.screening).toEqual({
+        verdict: 'unavailable',
+        chain: 'base',
+        error: 'the tGBP API could not screen the payee',
+        allowed: false,
+      })
+    })
+
+    it('refuses with PAYEE_UNSCREENED when no API client is configured on a mainnet', async () => {
+      const error = await payScreened(undefined, screeningGuard()).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+    })
+
+    it('treats a screen of another address as unscreened', async () => {
+      const other = screen('low', { address: '0x9999999999999999999999999999999999999999' })
+      const error = await payScreened(screener(other), screeningGuard()).catch((e: unknown) => e)
+      await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+    })
+
+    /** A real API client whose every response is `status` with `body`. */
+    const apiAnswering = (status: number, body: unknown) => {
+      const calls: Request[] = []
+      const api = createTgbpClient({
+        apiKey: 'test-key',
+        baseUrl: 'https://api.test',
+        retry: { maxRetries: 0 },
+        fetch: async (input, init) => {
+          calls.push(new Request(input, init))
+          return new Response(JSON.stringify(body), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      })
+      return { api, calls }
+    }
+
+    it('calls the address screening endpoint with the API key and the chain and address', async () => {
+      const { api, calls } = apiAnswering(200, { success: true, data: screen('low') })
+      await payScreened(api, screeningGuard())
+      const [call] = calls
+      expect(call?.method).toBe('POST')
+      expect(call?.url).toBe('https://api.test/api/v1/clients/me/address-screenings')
+      expect(call?.headers.get('x-api-key')).toBe('test-key')
+      expect(await call?.json()).toEqual({ chain: 'base', address: PAY_TO })
+    })
+
+    it.each([
+      [422, { error: { code: 'unsupported_network', message: 'not screened' } }],
+      [429, { error: { code: 'rate_limited', message: 'slow down' } }],
+      [503, { error: { code: 'unavailable', message: 'down' } }],
+    ])('treats a %i from the screening endpoint as unscreened', async (status, body) => {
+      const { api } = apiAnswering(status, body)
+      const error = await payScreened(api, screeningGuard()).catch((e: unknown) => e)
+      const receipt = await expectRefusedUnsigned(error, 'PAYEE_UNSCREENED', 'allowUnscreenedPayee')
+      expect(receipt?.screening).toMatchObject({
+        verdict: 'unavailable',
+        error: expect.stringContaining(String(status)),
+        allowed: false,
+      })
+    })
+
+    it('pays an unscreened payee when the policy allows it, and records that it did', async () => {
+      const { api } = apiAnswering(422, { error: { code: 'unsupported_network' } })
+      const paid = await payScreened(api, screeningGuard({ allowUnscreenedPayee: true }))
+      expect(fake.calls.settle).toHaveLength(1)
+      const recorded = { verdict: 'unavailable', chain: 'base', allowed: true }
+      expect(paid.screening).toMatchObject(recorded)
+      const [entry] = await spendLedger()
+      expect(entry).toMatchObject({ screening: recorded })
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toMatchObject({ outcome: 'settled', screening: recorded })
+    })
+
+    it('skips the screen on a testnet, records it as skipped, and pays', async () => {
+      const api = screener(screen('ofac'))
+      const paid = await payScreened(api, guard, token)
+      expect(api.screenAddress).not.toHaveBeenCalled()
+      expect(fake.calls.settle).toHaveLength(1)
+      const skipped = { verdict: 'skipped', reason: 'testnet' }
+      expect(paid.screening).toEqual(skipped)
+      const [entry] = await spendLedger()
+      expect(entry).toMatchObject({ screening: skipped })
+    })
+
+    it('stops at a cancel during the screen, recording and signing nothing', async () => {
+      const controller = new AbortController()
+      const api = {
+        screenAddress: vi.fn(() => {
+          controller.abort(new Error('cancelled'))
+          return new Promise<never>(() => {})
+        }),
+      }
+      const fetchPaid = createTgbpPaymentFetch({
+        publicClient,
+        walletClient: payerWallet,
+        maxPencePerRequest: 10,
+        token: mainnet(),
+        guard: screeningGuard(),
+        receipts,
+        api,
+      })
+      await expect(
+        fetchPaid(`${server.url}/quote`, { signal: controller.signal }, REASON),
+      ).rejects.toThrow('cancelled')
+      expect(signs).not.toHaveBeenCalled()
+      expect(await spendLedger()).toEqual([])
+      expect(await receipts.records()).toEqual([])
     })
   })
 

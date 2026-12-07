@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from . import _http
+from ._base import Model
 from ._http import HttpConfig, Transport, urllib_transport
 from .models import (
     BurnConfirmationRequest,
@@ -275,8 +277,44 @@ class TgbpClient:
                 raise ValueError(f"unknown environment {environment!r}")
             base_url = API_BASE_URLS[environment]
         config = http_config(api_key, base_url, transport, timeout, max_retries, base_delay)
+        self._config = config
         self.mints = Mints(config)
         self.redemptions = Redemptions(config)
+
+    def screen_address(self, body: AddressScreeningRequest | Mapping[str, Any]) -> AddressScreeningResponse:
+        """Screen an address before you send it tGBP. Creates no record, so it is retried.
+
+        A testnet or a chain the API does not screen answers 422 `unsupported_network`, and
+        the API answers the same address from its cache for an hour.
+        """
+        path = "/api/v1/clients/me/address-screenings"
+        status, res = _http.request(
+            self._config, "POST", path, body=to_body(AddressScreeningRequest, body), retry=True
+        )
+        return parse(AddressScreeningResponse, "POST", path, status, res)
+
+
+# Written by hand: the pinned spec does not publish the address screening endpoint yet.
+class AddressScreeningRequest(Model):
+    chain: Literal["ethereum", "base", "bsc", "polygon", "avalanche", "solana", "gnosis", "arbitrum", "arc"]
+    address: str
+
+
+class AddressScreening(Model):
+    """`unavailable` means the screen could not be run, never that the address is clean."""
+
+    chain: str
+    address: str
+    verdict: Literal["low", "medium", "high", "ofac", "unavailable"] | str
+    riskScore: Decimal | None
+    directHit: bool
+    sanctionsDesignations: list[str]
+    screenedAt: str
+    fromCache: bool
+
+
+class AddressScreeningResponse(Model):
+    data: AddressScreening
 
 
 def _create(

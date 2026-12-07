@@ -8,7 +8,8 @@ describe('Python parity check', () => {
     const ops = tsOperations(createTgbpClient({ apiKey: 'k', environment: 'sandbox' }))
     expect(ops).toContain('mints.simulatePayin')
     expect(ops).toContain('redemptions.confirmBurn')
-    expect(ops).toHaveLength(11)
+    expect(ops).toContain('screenAddress')
+    expect(ops).toHaveLength(12)
   })
 
   it('maps camelCase to snake_case', () => {

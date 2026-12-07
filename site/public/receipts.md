@@ -67,6 +67,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `payment_amount.currency` | Always `GBP`. | `payment_amount.currency`. |
 | `url` | The URL paid for, without credentials, query or fragment. | None. The closest are `payee.website` and `line_items`. |
 | `reason` | Why the agent said it was paying. | None. The closest is `prompt_summary`. |
+| `screening` | The tGBP API's screen of the payee before the decision: its `verdict` (`low`, `medium`, `high` or `ofac`) with the risk score, direct hit, sanctions designations and screen time; `skipped` with `reason: "testnet"`; or `unavailable` with the error and whether the policy `allowed` the payment. A payment refused for its payee names `payeeRiskThreshold` or `allowUnscreenedPayee` in `authority.rule`. | None. |
 | `outcome` | `refused` or `authorized` on the receipt, and `settled`, `failed` or `unconfirmed` on its outcome record. | None. |
 | `transaction_id` | On a settled outcome, the transaction hash, as the server reported it. | `transaction_id`. |
 | `error` | On a failed or unconfirmed outcome, the error code, or `CANCELLED`. | None. |
