@@ -9,6 +9,12 @@
 import { formatAmount } from '../amount.js'
 import { TgbpKitError } from '../errors.js'
 import {
+  CredentialStatusChecker,
+  decodeAgentCredential,
+  MalformedCredential,
+} from './credential.js'
+import {
+  type LedgerCredential,
   type LedgerEntry,
   type LedgerRecord,
   malformedSwapField,
@@ -45,8 +51,10 @@ import { publicKeyOf } from './sdjwt.js'
  * The rule that refused an action: a policy field, `firstPayment` when nobody
  * approved the first payment to an x402 service, `mandate` when an AP2
  * mandate refused it (`details.constraint` names the mandate's claim or
- * constraint), `ledger` when the spend ledger failed, or `receipts` when the
- * x402 client could not write a receipt.
+ * constraint), `ledger` when the spend ledger failed, `receipts` when the
+ * x402 client could not write a receipt, or `agentCredential` when the agent's credential refused
+ * it. A credential whose status cannot be read refuses with `SPEND_POLICY_DENIED`; one the tGBP
+ * API says is revoked, expired or unknown refuses with `AGENT_REVOKED`. Both carry this rule.
  */
 export type SpendPolicyRule =
   | 'expiresAt'
@@ -63,6 +71,7 @@ export type SpendPolicyRule =
   | 'mandate'
   | 'ledger'
   | 'receipts'
+  | 'agentCredential'
 
 export type SpendRequest =
   | { action: 'balance'; chain: string }
@@ -162,6 +171,17 @@ export interface SpendGuardOptions {
   ledgerLockWaitMs?: number
   /** Clock, for tests. */
   now?: () => Date
+  /**
+   * The agent's tGBP credential, the compact JWT the tGBP API issued. With one, every action
+   * that moves value first asks the API for its status, and a revoked, expired or unknown
+   * credential refuses with `AGENT_REVOKED` before anything is signed. A status that cannot be
+   * read refuses too, unless the policy sets `allowUnreachableCredentialStatus`.
+   */
+  agentCredential?: string
+  /** How long a status answer is reused: at most, and by default, 10 seconds. */
+  credentialStatusCacheMs?: number
+  /** The `fetch` the status check uses, for tests. */
+  fetch?: typeof fetch
 }
 
 /** Pounds, as decimal strings. */
@@ -231,6 +251,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
   )
   const categoryOf = new Map(x402?.services.map(({ match, category }) => [match, category]))
   const mandateKeys = policy.mandates?.keys.map((key) => publicKeyOf(key)) ?? []
+  const credentialStatus = statusChecker(options, now)
 
   function checkExpiry(request: SpendRequest): void {
     if (now().getTime() >= expiresAt) {
@@ -408,6 +429,8 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         request,
       )
     }
+    // Before a human is asked, so nobody approves an action a revoked agent asked for.
+    let credential = await checkCredential(request, amount, signal)
 
     // Check the caps before asking a human, so nobody approves an action that would fail.
     const entries = await readLedger(request)
@@ -435,8 +458,9 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
           approverError ? { approverError } : {},
         )
       }
-      // The policy may have expired while the human was deciding.
+      // The policy may have expired, or the agent been revoked, while the human was deciding.
       checkExpiry(request)
+      credential = await checkCredential(request, amount, signal)
     }
 
     // A service the ledger has paid before was approved then; the budgets decide from here.
@@ -474,6 +498,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         )
       }
       checkExpiry(request)
+      credential = await checkCredential(request, amount, signal)
       firstPayment = true
     }
 
@@ -497,6 +522,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
           }
         : {}),
       ...swapFields,
+      ...(credential ? { credential } : {}),
     }
     signal?.throwIfAborted()
     let result: ReserveResult<TgbpKitError>
@@ -514,6 +540,70 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     }
     if (!result.ok) throw result.refusal
     return entry
+  }
+
+  /**
+   * The credential's status for the ledger, or undefined without a credential. Throws
+   * `AGENT_REVOKED`, after appending an `agent-revoked` record, when the tGBP API says the
+   * credential is revoked, expired or unknown, and `SPEND_POLICY_DENIED` when its status cannot be
+   * read and the policy does not allow that.
+   */
+  async function checkCredential(
+    request: Exclude<SpendRequest, { action: 'balance' }>,
+    amount: bigint,
+    signal: AbortSignal | undefined,
+  ): Promise<LedgerCredential | undefined> {
+    if (!credentialStatus) return undefined
+    const id = credentialStatus.credential.id
+    const status = await credentialStatus.check(signal)
+    signal?.throwIfAborted()
+    if (status.state === 'active') return { id, status: 'active' }
+    if (status.state === 'unreachable') {
+      if (policy.allowUnreachableCredentialStatus === true && status.unreadable !== true) {
+        return { id, status: 'unreachable', error: status.error }
+      }
+      throw denied(
+        'agentCredential',
+        `the status of agent credential ${id} could not be checked: ${status.error}`,
+        request,
+        { credentialId: id, statusError: status.error },
+      )
+    }
+    const revokedAt = status.state === 'revoked' ? status.revokedAt : undefined
+    const refusal = new TgbpKitError(
+      'AGENT_REVOKED',
+      `Agent credential ${id} is ${status.state === 'unknown' ? 'unknown to the tGBP API' : status.state}, so ${request.action} was refused`,
+      {
+        details: {
+          ...requestDetails(request),
+          rule: 'agentCredential',
+          credentialId: id,
+          status: status.state,
+          ...(revokedAt ? { revokedAt } : {}),
+        },
+      },
+    )
+    const at = now()
+    const record: LedgerEntry = {
+      at: at.toISOString(),
+      day: utcDay(at),
+      action: request.action,
+      chain: request.chain,
+      destination: request.destination,
+      amount: formatAmount(amount, POLICY_DECIMALS),
+      ...(request.action === 'x402' ? { url: request.url, reason: request.reason } : {}),
+      record: 'agent-revoked',
+      credential: { id, status: status.state },
+    }
+    try {
+      await ledger.append(record)
+    } catch (error) {
+      // Refused either way; the details say the ledger did not record it.
+      throw new TgbpKitError(refusal.code, refusal.message, {
+        details: { ...refusal.details, ledgerError: errorMessage(error) },
+      })
+    }
+    throw refusal
   }
 
   /** Stops waiting at the timeout or at the caller's cancel, whichever comes first. */
@@ -611,6 +701,24 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
   return { policy, authorize, budget, record, entries }
 }
 
+/** The credential's status checker, or undefined without one. Throws `RangeError` for a malformed credential. */
+function statusChecker(
+  options: SpendGuardOptions,
+  now: () => Date,
+): CredentialStatusChecker | undefined {
+  if (options.agentCredential === undefined) return undefined
+  try {
+    return new CredentialStatusChecker(decodeAgentCredential(options.agentCredential), {
+      cacheMs: options.credentialStatusCacheMs,
+      fetch: options.fetch,
+      now: () => now().getTime(),
+    })
+  } catch (error) {
+    if (error instanceof MalformedCredential) throw new RangeError(error.message)
+    throw error
+  }
+}
+
 function recordDenied(path: string, consequence: string, cause: unknown): TgbpKitError {
   return new TgbpKitError(
     'SPEND_POLICY_DENIED',
@@ -643,7 +751,8 @@ function requestDetails(request: SpendRequest): Record<string, unknown> {
 
 /** `error` with `details.mandate` set, when it is a spend policy refusal. */
 function withMandate(error: unknown, mandate: MandateRef): unknown {
-  if (!(error instanceof TgbpKitError) || error.code !== 'SPEND_POLICY_DENIED') return error
+  if (!(error instanceof TgbpKitError)) return error
+  if (error.code !== 'SPEND_POLICY_DENIED' && error.code !== 'AGENT_REVOKED') return error
   return new TgbpKitError(error.code, error.message, {
     cause: error.cause,
     details: { ...error.details, mandate },

@@ -2,8 +2,26 @@
 // actions need viem; the MCP server in `@bcptechnologies/tgbp-kit/mcp` is built on them.
 export { isTgbpKitError, type TgbpErrorCode, TgbpKitError } from '../errors.js'
 export * from './actions.js'
+export {
+  AGENT_CREDENTIAL_EXTENSION,
+  type AgentCredential,
+  type AgentCredentialExtension,
+  type CredentialStatus,
+  CredentialStatusChecker,
+  type CredentialWallet,
+  decodeAgentCredential,
+  type IssuerJwk,
+  IssuerKeys,
+  IssuerUnreachable,
+  MAX_STATUS_CACHE_MS,
+  MalformedCredential,
+  namedWallet,
+  RevocationList,
+  verifyAgentCredential,
+} from './credential.js'
 export * from './guard.js'
 export {
+  type LedgerCredential,
   type LedgerEntry,
   type LedgerRecord,
   type PayeeScreening,

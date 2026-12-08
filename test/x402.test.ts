@@ -42,6 +42,7 @@ import { TGBP_BASE_SEPOLIA, tgbpPaymentMiddleware, tgbpPrice } from '../src/x402
 import { paymentKey, settleOnce } from '../src/x402/settlement.js'
 import { startAnvil } from './anvil.js'
 import { closedPayment, mandateHash, rootMandate, testKey } from './ap2-fakes.js'
+import { CREDENTIAL_ID, fakeIssuer } from './credential-fakes.js'
 import { mockTgbpAbi, mockTgbpBytecode } from './fixtures/mock-tgbp.js'
 import { fakeFacilitator, SETTLE_HASH, serve } from './x402-fakes.js'
 
@@ -753,6 +754,29 @@ describe('createTgbpPaymentFetch', () => {
         details: { rule: 'destinations', receipt: { id: receipt?.id, sig: receipt?.sig } },
       })
       expect(await receipts.records()).toHaveLength(1)
+      expect(fake.calls.verify).toHaveLength(0)
+    })
+
+    it('writes a refused receipt when the agent is revoked, and signs nothing', async () => {
+      const issuer = await fakeIssuer()
+      issuer.state.revoked.add(CREDENTIAL_ID)
+      const revoked = createSpendGuard({
+        policy: policy(),
+        ledgerPath,
+        agentCredential: await issuer.sign(),
+        fetch: issuer.fetch,
+      })
+      const error = await payWithReceipts(revoked)(`${server.url}/quote`).catch((e: unknown) => e)
+      const [receipt] = await receipts.receipts()
+      expect(receipt).toEqual({
+        ...quoteReceipt(revoked, 'agentCredential'),
+        outcome: 'refused',
+        prev_hash: null,
+      })
+      expect(error).toMatchObject({
+        code: 'AGENT_REVOKED',
+        details: { credentialId: CREDENTIAL_ID, receipt: { id: receipt?.id, sig: receipt?.sig } },
+      })
       expect(fake.calls.verify).toHaveLength(0)
     })
 

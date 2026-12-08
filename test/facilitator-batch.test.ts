@@ -1289,6 +1289,11 @@ describe('handle with batch-settlement', () => {
           new StoragePendingSettlements(memoryStorage()),
           s,
         ),
+      credentials: {
+        check: async () => {
+          throw new Error('no credential expected')
+        },
+      },
       authToken: BEARER,
       token: TOKEN,
       serialize: vi.fn((run) => run()),

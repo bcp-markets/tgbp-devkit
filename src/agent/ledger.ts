@@ -78,6 +78,27 @@ export interface LedgerEntry {
   record?: LedgerRecord
   /** x402 payments only: what the payee screen found before the payment was signed. */
   screening?: PayeeScreening
+  /**
+   * A guard with an agent credential: the credential and what its status check found. `active`
+   * on an allowed action; `unreachable` on one the policy's `allowUnreachableCredentialStatus`
+   * let through, with the reason; `revoked`, `expired` or `unknown` on an `agent-revoked` record.
+   */
+  credential?: LedgerCredential
+}
+
+export const LEDGER_CREDENTIAL_STATUSES = [
+  'active',
+  'unreachable',
+  'revoked',
+  'expired',
+  'unknown',
+] as const
+export interface LedgerCredential {
+  /** The credential id. */
+  id: string
+  status: (typeof LEDGER_CREDENTIAL_STATUSES)[number]
+  /** `unreachable` only: why the status could not be read. */
+  error?: string
 }
 
 export const LEDGER_RECORDS = [
@@ -87,6 +108,7 @@ export const LEDGER_RECORDS = [
   'swap-ended',
   'swap-closed',
   'settled',
+  'agent-revoked',
 ] as const
 export type LedgerRecord = (typeof LEDGER_RECORDS)[number]
 
@@ -297,6 +319,15 @@ function isMandateRef(value: unknown): value is MandateRef {
  */
 export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefined {
   const { action, asset, usdc, rate, swapIntentId, transaction, status, record, usdcBefore } = entry
+  const { credential } = entry
+  if (credential !== undefined && !isLedgerCredential(credential)) return 'credential'
+  // A refusal by credential names the credential and why.
+  if (
+    record === 'agent-revoked' &&
+    (credential === undefined || !['revoked', 'expired', 'unknown'].includes(credential.status))
+  ) {
+    return 'credential'
+  }
   // Only an x402 payment is paid in USDC.
   if (asset !== undefined && (asset !== 'USDC' || action !== 'x402')) return 'asset'
   if (usdc !== undefined && !isDecimal(usdc, USDC_DECIMALS)) return 'usdc'
@@ -320,6 +351,17 @@ export function malformedSwapField(entry: Partial<LedgerEntry>): string | undefi
     if (typeof entry.reason !== 'string' || entry.reason.trim() === '') return 'reason'
   }
   return undefined
+}
+
+function isLedgerCredential(value: unknown): value is LedgerCredential {
+  if (typeof value !== 'object' || value === null) return false
+  const { id, status, error } = value as Record<string, unknown>
+  return (
+    typeof id === 'string' &&
+    id !== '' &&
+    (LEDGER_CREDENTIAL_STATUSES as readonly unknown[]).includes(status) &&
+    (error === undefined || typeof error === 'string')
+  )
 }
 
 /** USDC has 6 decimals on every chain the kit pays it on. */

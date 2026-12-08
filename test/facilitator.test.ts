@@ -8,7 +8,7 @@ import type { FacilitatorEvmSigner } from '@x402/evm'
 import { EIP2612_GAS_SPONSORING as LIBRARY_EIP2612_GAS_SPONSORING } from '@x402/extensions'
 import { parseEther } from 'viem'
 import { describe, expect, it, vi } from 'vitest'
-
+import { AgentCredentials, credentialIssuer } from '../facilitator/worker/credential.js'
 import {
   ALERT_INTERVAL_MS,
   checkGas,
@@ -19,11 +19,14 @@ import {
   type HandleDeps,
   handle,
   NotConfigured,
+  namedPayer,
   PENDING_TTL_MS,
   StoragePendingSettlements,
   StorageSettledPayments,
 } from '../facilitator/worker/facilitator.js'
+import { AGENT_CREDENTIAL_EXTENSION } from '../src/agent/credential.js'
 import { getEvmToken } from '../src/registry/index.js'
+import { AGENT_WALLET, CREDENTIAL_ID, fakeIssuer, ISSUER } from './credential-fakes.js'
 
 const BASE = getEvmToken('base')
 const GAS_KEY = '0x00000000000000000000000000000000000000A1' as const
@@ -98,6 +101,11 @@ function deps(overrides: Partial<HandleDeps> = {}, facilitator = fakeFacilitator
     token: BASE,
     serialize: (run) => run(),
     settled: new StorageSettledPayments(memoryStorage()),
+    credentials: {
+      check: async () => {
+        throw new Error('no credential expected')
+      },
+    },
     ...overrides,
   }
 }
@@ -425,4 +433,244 @@ describe('checkGas', () => {
     await expect(failing.run()).rejects.toThrow('webhook answered 500')
     expect(await failing.run()).toBe('alerted')
   })
+})
+
+describe('agent credentials at /verify and /settle', () => {
+  const sepolia = getEvmToken('base-sepolia')
+  const testnet = (overrides: Partial<PaymentRequirements> = {}) =>
+    requirements({ network: 'eip155:84532', asset: sepolia.address, ...overrides })
+
+  async function setup(payer: string = AGENT_WALLET) {
+    let clock = Date.parse('2026-10-21T12:00:00Z')
+    const issuer = await fakeIssuer(() => clock)
+    const credentials = new AgentCredentials(ISSUER, { fetch: issuer.fetch, now: () => clock })
+    // One store across requests, as the Durable Object keeps one.
+    const settled = new StorageSettledPayments(memoryStorage())
+    const facilitator = fakeFacilitator()
+    facilitator.verify.mockImplementation(async () => ({ isValid: true, payer }))
+    const run = (path: '/verify' | '/settle', extension?: unknown) =>
+      handle(
+        post(path, {
+          paymentPayload: {
+            ...payload,
+            payload: { authorization: { from: payer } },
+            ...(extension === undefined
+              ? {}
+              : { extensions: { [AGENT_CREDENTIAL_EXTENSION]: extension } }),
+          },
+          paymentRequirements: testnet(),
+        }),
+        deps({ token: sepolia, credentials, settled }, facilitator),
+      ).then((response) => response.json())
+    return { issuer, facilitator, run, tick: (ms: number) => (clock += ms) }
+  }
+
+  it('settles a payment whose credential is good, and logs its credential id', async () => {
+    const { issuer, facilitator, run } = await setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const extension = { credential: await issuer.sign() }
+
+    expect(await run('/verify', extension)).toEqual({ isValid: true, payer: AGENT_WALLET })
+    expect(await run('/settle', extension)).toMatchObject({ success: true })
+    expect(facilitator.settle).toHaveBeenCalledOnce()
+    const line = log.mock.calls.find(([what]) => what === 'settlement')
+    expect(JSON.parse(line?.[1] as string)).toMatchObject({ credential: CREDENTIAL_ID })
+    log.mockRestore()
+  })
+
+  it('settles a payment with no credential, and logs it as uncredentialed', async () => {
+    const { facilitator, run } = await setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    expect(await run('/settle')).toMatchObject({ success: true })
+    expect(facilitator.verify).not.toHaveBeenCalled()
+    const line = log.mock.calls.find(([what]) => what === 'settlement')
+    expect(JSON.parse(line?.[1] as string)).toMatchObject({ credential: 'uncredentialed' })
+    log.mockRestore()
+  })
+
+  it.each([
+    [
+      'revoked',
+      async (s: Awaited<ReturnType<typeof setup>>) => {
+        s.issuer.state.revoked.add(CREDENTIAL_ID)
+        return { credential: await s.issuer.sign() }
+      },
+      'agent_credential_revoked',
+    ],
+    [
+      'expired',
+      async (s: Awaited<ReturnType<typeof setup>>) => {
+        const credential = await s.issuer.sign()
+        s.tick(91 * 86_400_000)
+        return { credential }
+      },
+      'agent_credential_expired',
+    ],
+    [
+      'signed with another key',
+      async () => ({ credential: await (await fakeIssuer()).sign() }),
+      'agent_credential_invalid',
+    ],
+    [
+      'tampered with',
+      async (s: Awaited<ReturnType<typeof setup>>) => {
+        const [header, , signature] = (await s.issuer.sign()).split('.')
+        const body = (await s.issuer.sign({ exp: 4_102_444_800 })).split('.')[1]
+        return { credential: `${header}.${body}.${signature}` }
+      },
+      'agent_credential_invalid',
+    ],
+    ['not a credential', async () => ({ credential: 'nope' }), 'agent_credential_invalid'],
+    ['not an object', async () => 'a string', 'agent_credential_invalid'],
+    [
+      'from another issuer',
+      async (s: Awaited<ReturnType<typeof setup>>) => ({
+        credential: await s.issuer.sign({
+          iss: 'https://evil.example',
+          credentialStatus: { id: 'https://evil.example/status', type: 'x' },
+        }),
+      }),
+      'agent_credential_invalid',
+    ],
+  ])('refuses a credential that is %s, and settles nothing', async (_, make, reason) => {
+    const s = await setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const extension = await make(s)
+    expect(await s.run('/verify', extension)).toMatchObject({
+      isValid: false,
+      invalidReason: reason,
+    })
+    expect(await s.run('/settle', extension)).toMatchObject({ success: false, errorReason: reason })
+    // Refused before the scheme runs, so nothing is reserved either.
+    expect(s.facilitator.verify).not.toHaveBeenCalled()
+    expect(s.facilitator.settle).not.toHaveBeenCalled()
+    expect(log.mock.calls.some(([what]) => what === 'agent credential refused')).toBe(true)
+    log.mockRestore()
+  })
+
+  it('refuses a payer the credential does not name', async () => {
+    const s = await setup('0x00000000000000000000000000000000000000c1')
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/settle', extension)).toMatchObject({
+      success: false,
+      errorReason: 'agent_credential_payer_mismatch',
+      payer: '0x00000000000000000000000000000000000000c1',
+    })
+    expect(s.facilitator.settle).not.toHaveBeenCalled()
+  })
+
+  it('refuses within ten seconds of a revocation, reading the list again once it is that old', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/verify', extension)).toMatchObject({ isValid: true })
+    s.issuer.state.revoked.add(CREDENTIAL_ID)
+    s.tick(10_000)
+    expect(await s.run('/verify', extension)).toMatchObject({
+      isValid: false,
+      invalidReason: 'agent_credential_revoked',
+    })
+  })
+
+  it('refuses a credentialed payment when the revocation list cannot be read', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    // Keys are read first and kept; then the issuer goes down.
+    await s.run('/verify', extension)
+    s.tick(10_000)
+    s.issuer.state.outage = 'down'
+    expect(await s.run('/settle', extension)).toMatchObject({
+      success: false,
+      errorReason: 'agent_credential_unverifiable',
+    })
+  })
+
+  it('gives a retry of a settled payment its success back, even once the agent is revoked', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    s.issuer.state.revoked.add(CREDENTIAL_ID)
+    s.tick(10_000)
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    expect(s.facilitator.settle).toHaveBeenCalledOnce()
+  })
+
+  it('settles a credentialed payment without verifying it first, so the scheme keeps its own retry', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    expect(s.facilitator.verify).not.toHaveBeenCalled()
+    expect(s.facilitator.settle).toHaveBeenCalledOnce()
+  })
+
+  it('lets a retry of an admitted payment reach the scheme once the agent is revoked', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    // Broadcast, not yet confirmed: nothing is cached as settled.
+    s.facilitator.settle.mockImplementationOnce(async () => ({
+      success: false,
+      errorReason: 'settlement_pending',
+      transaction: '0xabc',
+      network: 'eip155:84532',
+    }))
+    expect(await s.run('/settle', extension)).toMatchObject({ errorReason: 'settlement_pending' })
+    s.issuer.state.revoked.add(CREDENTIAL_ID)
+    s.tick(10_000)
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    expect(s.facilitator.settle).toHaveBeenCalledTimes(2)
+  })
+
+  it("passes on the library's own reason for a payment it finds invalid", async () => {
+    const s = await setup()
+    s.facilitator.verify.mockImplementation(async () => ({
+      isValid: false,
+      invalidReason: 'invalid_exact_evm_payload_signature',
+    }))
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/verify', extension)).toMatchObject({
+      isValid: false,
+      invalidReason: 'invalid_exact_evm_payload_signature',
+    })
+  })
+})
+
+describe('namedPayer', () => {
+  const exact = requirements()
+  const batch = requirements({ scheme: 'batch-settlement' })
+  it.each([
+    ['an EIP-3009 authorization', { authorization: { from: '0xa' } }, exact, '0xa'],
+    ['a Permit2 authorization', { permit2Authorization: { from: '0xb' } }, exact, '0xb'],
+    ['a session key', { delegator: '0xd' }, exact, '0xd'],
+    ['a batch channel', { channelConfig: { payer: '0xc' } }, batch, '0xc'],
+    [
+      'a batch channel, not a stray authorization',
+      { channelConfig: { payer: '0xc' }, authorization: { from: '0xa' } },
+      batch,
+      '0xc',
+    ],
+    [
+      'two fields naming two wallets',
+      { delegator: '0xd', authorization: { from: '0xa' } },
+      exact,
+      undefined,
+    ],
+    ['nothing it knows', { other: { from: '0xe' } }, exact, undefined],
+    ['no payload at all', undefined, exact, undefined],
+  ])('reads the payer of %s', (_, payload, at, payer) => {
+    expect(namedPayer(payload, at)).toBe(payer)
+  })
+})
+
+describe('credentialIssuer', () => {
+  it('defaults to the tGBP API on mainnet and its sandbox on a testnet', () => {
+    expect(credentialIssuer(undefined, true)).toBe('https://api.tgbp.io')
+    expect(credentialIssuer('', false)).toBe('https://sandbox.tgbp.io')
+    expect(credentialIssuer('https://issuer.example', true)).toBe('https://issuer.example')
+  })
+
+  it.each(['http://issuer.example', 'https://issuer.example/', 'https://issuer.example/x', 'nope'])(
+    'refuses %s',
+    (value) => {
+      expect(() => credentialIssuer(value, true)).toThrow(RangeError)
+    },
+  )
 })

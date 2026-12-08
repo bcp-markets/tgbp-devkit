@@ -15,10 +15,12 @@ import { ExactEvmScheme } from '@x402/evm/exact/facilitator'
 import { UptoEvmScheme } from '@x402/evm/upto/facilitator'
 import { type Address, bytesToHex, formatEther, getAddress, isAddress } from 'viem'
 
+import { AGENT_CREDENTIAL_EXTENSION } from '../../src/agent/credential.js'
 import type { EvmTokenDeployment } from '../../src/registry/index.js'
 import { Erc7710FacilitatorScheme } from '../../src/x402/session-key.js'
 import { x402Network } from '../../src/x402/token.js'
 import { BATCH_SCHEME, TgbpBatchSettlementScheme } from './batch.js'
+import type { CredentialChecker } from './credential.js'
 
 /**
  * `@x402/extensions`' `EIP2612_GAS_SPONSORING`. Importing that package pulls
@@ -114,12 +116,17 @@ export interface HandleDeps {
   settled: SettledPayments
   /** A seller's unsettled batch-settlement payments; unset when the facilitator keeps no vouchers. */
   unsettled?: (payTo: string) => Promise<unknown>
+  /** Checks the agent credential a payment carries in `extensions.tgbpAgentCredential`. */
+  credentials: CredentialChecker
 }
 
 /** Successful settlements by payment, the hex SHA-256 of the payment payload's JSON. */
 export interface SettledPayments {
   get(key: string): Promise<SettleResponse | undefined>
   set(key: string, result: SettleResponse): Promise<void>
+  /** Marks a credentialed payment whose credential passed, for as long as a settlement may be pending. */
+  admit(key: string): Promise<void>
+  admitted(key: string): Promise<boolean>
 }
 
 /**
@@ -160,29 +167,60 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
     )
     const signers = [...Object.values(supported.signers).flat(), ...authorizers]
     const refusal = refuse(paymentRequirements, deps.token, signers)
+    const credential = paymentPayload.extensions?.[AGENT_CREDENTIAL_EXTENSION]
+    // The credential is checked before the scheme runs, so a refused payment reserves nothing.
+    // The payer is the one the payment names; verify and settle check it against the signature.
+    const payer =
+      credential === undefined ? undefined : namedPayer(paymentPayload.payload, paymentRequirements)
+    const verdict =
+      credential === undefined || refusal
+        ? undefined
+        : await checkCredential(deps, credential, payer, action)
     if (action === 'verify') {
       if (refusal) return json(200, { isValid: false, invalidReason: refusal })
+      if (verdict && !verdict.ok) {
+        return json(200, { isValid: false, invalidReason: verdict.reason, payer })
+      }
       return json(200, redact(await facilitator.verify(paymentPayload, paymentRequirements)))
     }
-    if (refusal) {
-      return json(200, {
+    const settleRefusal = (errorReason: string, payer?: string) =>
+      json(200, {
         success: false,
-        errorReason: refusal,
+        errorReason,
         transaction: '',
         network: paymentRequirements.network,
+        ...(payer ? { payer } : {}),
       })
+    if (refusal) return settleRefusal(refusal)
+    const batch = paymentRequirements.scheme === BATCH_SCHEME
+    const key = bytesToHex(await digest(JSON.stringify(paymentPayload)))
+    let checked = 'uncredentialed'
+    if (verdict?.ok) {
+      // Admitted before the scheme runs: a retry may find it broadcast and not yet confirmed.
+      await deps.settled.admit(key)
+      checked = verdict.id
+    } else if (verdict) {
+      // A retry of a payment that settled gets its success back, even from an agent revoked since.
+      const done = batch ? undefined : await deps.settled.get(key)
+      if (done) {
+        logSettlement(paymentRequirements, done, true, 'checked-when-first-settled')
+        return json(200, redact(done))
+      }
+      // One admitted while its credential was good may be on chain; the scheme finds it, or
+      // refuses the repeat. Any other refused credential never reaches the scheme.
+      if (!(await deps.settled.admitted(key))) return settleRefusal(verdict.reason, payer)
+      checked = 'checked-when-first-settled'
     }
-    if (paymentRequirements.scheme === BATCH_SCHEME) {
+    if (batch) {
       // No settled-payment cache: the voucher watermark refuses a repeat, as the spec requires.
       // Only a chain write waits in the queue; a voucher commit touches storage alone.
       const run = () => facilitator.settle(paymentPayload, paymentRequirements)
       const result = writesChain(paymentPayload, paymentRequirements)
         ? await deps.serialize(run)
         : await run()
-      logSettlement(paymentRequirements, result, false)
+      logSettlement(paymentRequirements, result, false, checked)
       return json(200, redact(result))
     }
-    const key = bytesToHex(await digest(JSON.stringify(paymentPayload)))
     const { result, cached } = await deps.serialize(async () => {
       const done = await deps.settled.get(key)
       if (done) return { result: done, cached: true }
@@ -190,7 +228,7 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
       if (fresh.success) await deps.settled.set(key, fresh)
       return { result: fresh, cached: false }
     })
-    logSettlement(paymentRequirements, result, cached)
+    logSettlement(paymentRequirements, result, cached, checked)
     return json(200, redact(result))
   } catch (error) {
     if (error instanceof NotConfigured) {
@@ -263,11 +301,75 @@ export function refuse(
   return undefined
 }
 
-/** One line per settlement outcome, for the audit trail; never the payload or its signatures. */
+/**
+ * The wallet a payment says pays, read where its scheme reads it: a batch channel's payer, or the
+ * `from` of an EIP-3009 or Permit2 authorization or a session key's delegator. Undefined when
+ * those fields name different wallets, so a field the scheme ignores cannot pass for the payer.
+ * Unchecked here; the scheme's verify and settle refuse a payment its signature does not bind
+ * to this address.
+ */
+export function namedPayer(
+  payload: unknown,
+  requirements: PaymentRequirements,
+): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const fields = payload as Record<string, unknown>
+  const field = (value: unknown, key: string): unknown =>
+    typeof value === 'object' && value !== null
+      ? (value as Record<string, unknown>)[key]
+      : undefined
+  const named =
+    requirements.scheme === BATCH_SCHEME
+      ? [field(fields.channelConfig, 'payer')]
+      : [
+          field(fields.permit2Authorization, 'from'),
+          field(fields.authorization, 'from'),
+          fields.delegator,
+        ]
+  const wallets = new Set(
+    named.flatMap((value) => (typeof value === 'string' ? [value.toLowerCase()] : [])),
+  )
+  if (wallets.size !== 1) return undefined
+  return named.find((value): value is string => typeof value === 'string')
+}
+
+/**
+ * Checks the payment's agent credential and logs a refusal. A credential the facilitator cannot
+ * verify refuses, so a check that fails open never lets a revoked agent through.
+ */
+async function checkCredential(
+  deps: HandleDeps,
+  credential: unknown,
+  payer: string | undefined,
+  action: 'verify' | 'settle',
+) {
+  const verdict = await deps.credentials.check(credential, payer)
+  if (!verdict.ok) {
+    // An issuer that cannot be read refuses every credentialed payment: an operator's problem.
+    const report = verdict.reason === 'agent_credential_unverifiable' ? console.error : console.log
+    report(
+      'agent credential refused',
+      JSON.stringify({
+        action,
+        reason: verdict.reason,
+        credential: verdict.id,
+        payer,
+        detail: verdict.detail,
+      }),
+    )
+  }
+  return verdict
+}
+
+/**
+ * One line per settlement outcome, for the audit trail; never the payload or its signatures.
+ * `credential` is the agent credential's id, or `uncredentialed` for a payment that carried none.
+ */
 function logSettlement(
   requirements: PaymentRequirements,
   result: SettleResponse,
   cached: boolean,
+  credential: string,
 ): void {
   console.log(
     'settlement',
@@ -282,6 +384,7 @@ function logSettlement(
       transaction: result.transaction,
       errorReason: result.errorReason,
       cached,
+      credential,
     }),
   )
 }
@@ -391,6 +494,20 @@ export class StorageSettledPayments implements SettledPayments {
 
   async set(key: string, result: SettleResponse): Promise<void> {
     await this.storage.put(`settled:${key}`, { result, at: this.now() })
+  }
+
+  async admit(key: string): Promise<void> {
+    await this.storage.put(`admitted:${key}`, this.now())
+  }
+
+  async admitted(key: string): Promise<boolean> {
+    const at = await this.storage.get<number>(`admitted:${key}`)
+    if (at === undefined) return false
+    if (this.now() - at > PENDING_TTL_MS) {
+      await this.storage.delete(`admitted:${key}`)
+      return false
+    }
+    return true
   }
 }
 

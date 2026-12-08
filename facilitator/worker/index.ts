@@ -27,6 +27,7 @@ import { assertClientChain } from '../../src/evm/checks.js'
 import { type EvmTokenDeployment, getEvmToken } from '../../src/registry/index.js'
 import { x402Network } from '../../src/x402/token.js'
 import { BadLimits, CLAIM_RETRY_MS, parseLimits, TgbpBatchSettlementScheme } from './batch.js'
+import { AgentCredentials, credentialIssuer } from './credential.js'
 import {
   Busy,
   checkGas,
@@ -81,6 +82,11 @@ export interface Env {
   FACILITATOR_AUTHORIZER_KEY?: string
   /** Per-seller claim limits and payer caps as JSON, a wrangler.jsonc var; see batch.ts `parseLimits`. */
   BATCH_SETTLEMENT_LIMITS?: string
+  /**
+   * The https origin whose agent credentials the facilitator accepts, a wrangler.jsonc var.
+   * Unset: the tGBP API, or its sandbox on a testnet.
+   */
+  AGENT_CREDENTIAL_ISSUER?: string
 }
 
 const CHAINS = ['base', 'base-sepolia'] as const
@@ -130,6 +136,8 @@ export class TgbpFacilitator {
   private pending = 0
   private checking?: Promise<{ status: number; body: unknown }>
   private readonly settledPayments: StorageSettledPayments
+  /** Built once, so the issuer's keys and revocation list are cached across requests. */
+  private credentials?: AgentCredentials
   private built?: Promise<{
     facilitator: Facilitator
     publicClient: PublicClient
@@ -153,10 +161,19 @@ export class TgbpFacilitator {
       console.error('facilitator not configured', error.message)
       return Response.json({ error: 'the facilitator is not configured' }, { status: 503 })
     }
+    let credentials: AgentCredentials
+    try {
+      credentials = this.agentCredentials(token)
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+      console.error('facilitator not configured', error.message)
+      return Response.json({ error: 'the facilitator is not configured' }, { status: 503 })
+    }
     return handle(request, {
       facilitator: async () => (await this.build()).facilitator,
       authToken: this.env.FACILITATOR_AUTH_TOKEN,
       token,
+      credentials,
       serialize: (run) => this.serialize(run),
       settled: this.settledPayments,
       unsettled: this.env.FACILITATOR_AUTHORIZER_KEY
@@ -271,6 +288,13 @@ export class TgbpFacilitator {
       signal: AbortSignal.timeout(10_000),
     })
     if (!response.ok) throw new Error(`alert webhook answered ${response.status}`)
+  }
+
+  private agentCredentials(token: EvmTokenDeployment): AgentCredentials {
+    this.credentials ??= new AgentCredentials(
+      credentialIssuer(this.env.AGENT_CREDENTIAL_ISSUER, token.network === 'mainnet'),
+    )
+    return this.credentials
   }
 
   private token(): EvmTokenDeployment {

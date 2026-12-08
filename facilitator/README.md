@@ -31,6 +31,19 @@ transaction; see [Batch settlement](#batch-settlement).
 - **Low-gas alert.** Every 15 minutes a cron trigger reads the key's ETH balance. Below
   `MIN_GAS_ETH` (0.001 ETH) it posts `{"text": "…"}` to `ALERT_WEBHOOK_URL` and logs an error.
   It repeats at most every 6 hours while the balance stays low; a top-up re-arms it.
+- **Agent credentials.** A payment can carry its agent's tGBP credential in the
+  `tgbpAgentCredential` extension of its payload, as `{"credential": "<jwt>"}`. `/verify` and
+  `/settle` then refuse it when the credential's signature does not verify against the issuer's
+  JWKS, when it is expired or revoked, or when it does not name the payer's address. The reasons
+  are `agent_credential_invalid`, `agent_credential_expired`, `agent_credential_revoked` and
+  `agent_credential_payer_mismatch`. The revocation list is read again once it is 10 seconds old.
+  When the list or the keys cannot be read, the payment is refused with
+  `agent_credential_unverifiable`. `AGENT_CREDENTIAL_ISSUER` names the issuer; unset, it is
+  `https://api.tgbp.io` on Base and `https://sandbox.tgbp.io` on Base Sepolia. A retry of a
+  payment that already settled gets its success back, even from an agent revoked since.
+- **Known gap: uncredentialed payments settle.** A payment with no credential still settles, and
+  its settlement log line says `"credential": "uncredentialed"`. A revoked agent that leaves its
+  credential off is not stopped here.
 - **Known gap: no KYT screening.** The facilitator does not screen payers. tGBP's on-chain ban
   list still applies to every transfer.
 
