@@ -94,7 +94,14 @@ describe('parseSpendPolicy', () => {
     expect(parseSpendPolicy(POLICY)).toEqual(POLICY)
   })
 
+  it('accepts each signing mode', () => {
+    for (const mode of ['local', 'custodial', 'session-key'] as const) {
+      expect(parseSpendPolicy({ ...POLICY, mode }).mode).toBe(mode)
+    }
+  })
+
   it.each([
+    ['an unknown mode', { ...POLICY, mode: 'vault' }, '"mode" must be one of'],
     ['a missing field', { ...POLICY, dailyCap: undefined }, 'missing field "dailyCap"'],
     ['an unknown field', { ...POLICY, dailyCaps: '5' }, 'unknown field "dailyCaps"'],
     ['an unknown action', { ...POLICY, actions: ['bridge'] }, 'unknown action "bridge"'],

@@ -13,6 +13,15 @@ import { type PublicJwk, publicKeyOf } from './sdjwt.js'
 export const SPEND_ACTIONS = ['balance', 'transfer', 'mint', 'redeem', 'swap', 'x402'] as const
 export type SpendAction = (typeof SPEND_ACTIONS)[number]
 
+/**
+ * Who holds the key that signs payments, and so who enforces the limits beyond this guard:
+ * `local`, a key on the agent's machine; `custodial`, a signer a custody service runs, which the
+ * caller passes as the wallet client (the kit ships none); `session-key`, a key the owner's smart
+ * account delegated to, under caps the chain enforces. The guard runs in every mode.
+ */
+export const SIGNING_MODES = ['local', 'custodial', 'session-key'] as const
+export type SigningMode = (typeof SIGNING_MODES)[number]
+
 /** Policy amounts are held at 18 decimals, so any chain's tGBP amount compares exactly. */
 export const POLICY_DECIMALS = 18
 
@@ -36,6 +45,13 @@ export interface SpendPolicy {
   dailyCap: string
   /** A redemption above this amount, in pounds, waits for a human to approve it. */
   redemptionApprovalAbove: string
+  /**
+   * Who signs payments: `local` (the default), `custodial` or `session-key`. Under
+   * `session-key`, x402 pays only through a session permission, and the chain refuses a payment
+   * over its period cap, to a payee it does not list, after its expiry or after the owner revokes
+   * it, even one signed with a stolen key.
+   */
+  mode?: SigningMode
   /** Which services x402 pays, from which budget, and how often. Required when `actions` has `x402`. */
   x402?: X402Rules
   /**
@@ -106,7 +122,7 @@ const FIELDS = [
   'dailyCap',
   'redemptionApprovalAbove',
 ] as const
-const OPTIONAL_FIELDS = ['x402', 'mandates'] as const
+const OPTIONAL_FIELDS = ['mode', 'x402', 'mandates'] as const
 const X402_FIELDS = ['services', 'categoryBudgets', 'paymentsPerMinute'] as const
 const X402_OPTIONAL_FIELDS = ['swapToUsdc', 'payeeRiskThreshold', 'allowUnscreenedPayee'] as const
 
@@ -148,6 +164,12 @@ export function parseSpendPolicy(input: unknown): SpendPolicy {
     perTransferCap: amountField(raw, 'perTransferCap'),
     dailyCap: amountField(raw, 'dailyCap'),
     redemptionApprovalAbove: amountField(raw, 'redemptionApprovalAbove'),
+  }
+  if (raw.mode !== undefined) {
+    if (!(SIGNING_MODES as readonly unknown[]).includes(raw.mode)) {
+      throw invalid(`"mode" must be one of ${SIGNING_MODES.join(', ')}`)
+    }
+    policy.mode = raw.mode as SigningMode
   }
   if (raw.x402 !== undefined) policy.x402 = parseX402Rules(raw.x402)
   else if (policy.actions.includes('x402')) {

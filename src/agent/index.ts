@@ -23,6 +23,8 @@ export {
   PAYEE_RISK_THRESHOLDS,
   type PayeeRiskThreshold,
   parseSpendPolicy,
+  SIGNING_MODES,
+  type SigningMode,
   SPEND_ACTIONS,
   type SpendAction,
   type SpendPolicy,

@@ -2,7 +2,13 @@
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
   "files": {
-    "includes": ["**", "!**/*.generated.ts", "!test/fixtures/mock-tgbp.ts", "!python/spec"]
+    "includes": [
+      "**",
+      "!**/*.generated.ts",
+      "!test/fixtures/mock-tgbp.ts",
+      "!test/fixtures/delegation-framework.ts",
+      "!python/spec"
+    ]
   },
   "formatter": {
     "indentStyle": "space",

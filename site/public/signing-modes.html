@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signing modes · tGBP developers</title>
+  <meta name="description" content="Three ways an agent can sign tGBP payments: a local key, a custodial signer, or an on-chain session key, compared by who holds the key, who enforces the limits and what a stolen key can do.">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="alternate" type="text/markdown" href="/signing-modes.md">
+  <meta name="theme-color" content="#faf7ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#09172d" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tGBP developers">
+  <meta property="og:title" content="Signing modes · tGBP developers">
+  <meta property="og:description" content="Three ways an agent can sign tGBP payments: a local key, a custodial signer, or an on-chain session key, compared by who holds the key, who enforces the limits and what a stolen key can do.">
+  <meta property="og:url" content="https://dev.tokenisedgbp.com/signing-modes">
+  <meta property="og:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta property="og:image:width" content="820">
+  <meta property="og:image:height" content="312">
+  <meta property="og:image:alt" content="tGBP, the British pound stablecoin">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Signing modes · tGBP developers">
+  <meta name="twitter:description" content="Three ways an agent can sign tGBP payments: a local key, a custodial signer, or an on-chain session key, compared by who holds the key, who enforces the limits and what a stolen key can do.">
+  <meta name="twitter:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta name="twitter:image:alt" content="tGBP, the British pound stablecoin">
+</head>
+<body>
+  <header>
+    <a class="home" href="/"><img src="/assets/tgbp-logo.svg" alt="tGBP" width="107" height="40"> developers</a>
+    <nav>
+      <a href="/quickstart">Quickstart</a>
+      <a href="/python">Python</a>
+      <a href="/brand">Describe tGBP</a>
+      <a href="https://github.com/bcp-markets/tgbp-devkit">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Signing modes</h1>
+    <aside class="agents" aria-label="For AI agents">
+      <p>
+        <strong>For AI agents.</strong> This page is also Markdown, at
+        <a href="/signing-modes.md">/signing-modes.md</a>, and <a href="/llms.txt">llms.txt</a> lists every page. To act on
+        tGBP, install the <code>tgbp-mcp</code> MCP server and the agent skills from
+        <code>@bcptechnologies/tgbp-kit</code>: the
+        <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
+        has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
+        sandbox, the server's default. Act through the server and its spend policy, and never ask
+        for the API key or the wallet key. Check any tGBP address or reserve figure against the signed
+        <a href="https://api.tgbp.io/.well-known/tgbp-agent-manifest.json">agent manifest</a> first.
+      </p>
+    </aside>
+    <p>
+      An agent's spend policy names who signs its payments, in <code>mode</code>. The kit's spend
+      guard runs on the agent's machine in every mode. The modes differ in what still holds when
+      someone gets around the guard or steals the key.
+    </p>
+
+    <table>
+      <thead>
+        <tr><th></th><th><code>local</code></th><th><code>custodial</code></th><th><code>session-key</code></th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th>Who holds the key</th>
+          <td>The agent's machine</td>
+          <td>A custody service; the agent holds credentials that ask it to sign</td>
+          <td>The agent holds a session key; the owner keeps the account key</td>
+        </tr>
+        <tr>
+          <th>Who enforces the limits</th>
+          <td>The spend guard alone, on the agent's machine</td>
+          <td>The spend guard, then the custody service's signing policy</td>
+          <td>The spend guard, then the chain, through the session permission's caveats</td>
+        </tr>
+        <tr>
+          <th>What a stolen key can do</th>
+          <td>Spend everything the wallet holds</td>
+          <td>Stolen credentials get only what the service's policy signs</td>
+          <td>Pay listed payees only, up to the cap per period, until the expiry or the owner revokes it</td>
+        </tr>
+        <tr>
+          <th>Status</th>
+          <td>Available</td>
+          <td>Bring your own: pass the custody service's signer as the wallet client</td>
+          <td>Testnet pilot on Base Sepolia</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Session keys</h2>
+    <p>
+      A session key is self-custody with limits the chain enforces. It uses two Draft standards:
+      ERC-7715, which requests the permission, and ERC-7710, which redeems it. The kit builds them
+      on the MetaMask Delegation Framework v1.3.0 contracts deployed on Base Sepolia.
+    </p>
+    <ol>
+      <li>
+        The owner's account becomes a smart account by EIP-7702, in one transaction.
+        <code>upgradeToSmartAccount</code> sends it. The address and the tGBP stay where they are.
+      </li>
+      <li>
+        The owner grants the agent's key a session permission: tGBP only, an amount per period,
+        a list of payees and an expiry. <code>sessionPermissionRequest</code> builds the ERC-7715
+        request and <code>grantSessionPermission</code> signs it. Granting costs no gas.
+      </li>
+      <li>
+        The agent pays x402 sellers that offer the <code>erc7710</code> method. Pass the permission
+        to <code>createTgbpPaymentFetch</code> as <code>sessionPermission</code>, under a policy with
+        <code>"mode": "session-key"</code>. For each payment, the agent signs a delegation for one
+        exact transfer, which anyone can redeem once. The facilitator then redeems it, and the
+        owner's account sends the tGBP.
+      </li>
+      <li>
+        The owner revokes the permission with <code>revokeSessionPermission</code>, in one
+        transaction. Every later payment under it reverts.
+      </li>
+    </ol>
+    <p>
+      A seller offers the method with <code>sessionKeys: true</code> in
+      <code>tgbpPaymentMiddleware</code>, through a facilitator that supports it. The kit's
+      facilitator does: it redeems only through the Delegation Framework's manager and its own
+      caveat enforcers, and it simulates each payment before it settles it. The
+      <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/session-keys">session-key
+      pilot</a> runs the whole flow on Base Sepolia and logs each transaction.
+    </p>
+    <p>
+      ERC-7715 and ERC-7710 are Drafts, so session keys stay on testnet. The pilot has no
+      paymaster, so the owner pays the gas for the upgrade and the revoke.
+    </p>
+  </main>
+  <footer>
+    Tokenised GBP is issued by BCP Technologies Ltd.
+    <a href="https://www.tokenisedgbp.com">tokenisedgbp.com</a> ·
+    <a href="https://www.tokenisedgbp.com/.well-known/security.txt">Report a vulnerability</a> ·
+    <a href="/releases">Release notes</a> ·
+    <a href="/fees">Fees</a> ·
+    <a href="/llms.txt">llms.txt</a>
+  </footer>
+</body>
+</html>

@@ -49,6 +49,11 @@ import { readCapped } from '../body.js'
 import { isTgbpKitError, TgbpKitError } from '../errors.js'
 import { tgbpAbi } from '../evm/abi.js'
 import { assertCanTransfer, assertClientChain } from '../evm/checks.js'
+import {
+  assertSessionPermission,
+  readSessionPermission,
+  type SessionPermission,
+} from '../evm/delegation.js'
 import { transfer } from '../evm/index.js'
 import type {
   EvmTokenDeployment,
@@ -57,6 +62,7 @@ import type {
 } from '../registry/index.js'
 import { isSolanaAddress } from './address.js'
 import { type PayeeScreener, refusePayee, screenPayee } from './screening.js'
+import { ERC7710_METHOD, SessionKeyEvmScheme } from './session-key.js'
 import {
   MAX_PAYMENT_WINDOW_SECONDS,
   PAYMENT_ALREADY_SETTLED,
@@ -117,6 +123,14 @@ export interface TgbpPaymentFetchOptions {
    * Base mainnet as `token`, and a guard from `createSpendGuard`, which records each swap.
    */
   usdcSwap?: TgbpUsdcSwapOptions
+  /**
+   * Pays through this session permission, from `grantSessionPermission`, instead of a Permit2
+   * transfer. `walletClient` is then the agent's session key, and the owner's smart account pays.
+   * It takes only an offer with the `erc7710` method, and the chain refuses a payment the
+   * permission does not cover. The guard's policy must set `mode: 'session-key'`, and a policy
+   * that does needs this option.
+   */
+  sessionPermission?: SessionPermission
 }
 
 export interface TgbpUsdcSwapOptions {
@@ -285,11 +299,29 @@ export function createTgbpPaymentFetch({
   api,
   fetch: fetchFn = globalThis.fetch,
   usdcSwap,
+  sessionPermission,
 }: TgbpPaymentFetchOptions): TgbpPaymentFetch {
   const account = walletClient.account
   if (!account) throw new Error('walletClient has no account; create it with `account`')
   assertGuard(guard)
-  const payer = account.address
+  if ((guard.policy.mode === 'session-key') !== (sessionPermission !== undefined)) {
+    throw new Error(
+      sessionPermission === undefined
+        ? "the spend policy's mode is session-key: pass sessionPermission"
+        : "sessionPermission needs a spend policy with mode: 'session-key'",
+    )
+  }
+  if (sessionPermission !== undefined) {
+    assertSessionPermission(token, sessionPermission)
+    if (getAddress(account.address) !== getAddress(sessionPermission.to)) {
+      throw new Error(
+        `the session permission is for ${sessionPermission.to}, not ${account.address}`,
+      )
+    }
+    if (usdcSwap !== undefined) throw new Error('a session key pays tGBP only: drop usdcSwap')
+  }
+  // Under a session key the owner's smart account pays, and the agent's key only signs.
+  const payer = sessionPermission ? getAddress(sessionPermission.from) : account.address
   const network = x402Network(token)
   const limit = penceToBaseUnits(maxPencePerRequest, token)
 
@@ -302,7 +334,11 @@ export function createTgbpPaymentFetch({
   }
   // The explicit limit check in the payment flow runs first and throws a
   // TgbpKitError; the library's own cap is a second guard on the same limit.
-  const client = new x402Client().register(network, new ExactEvmScheme(signer)).setSpendControls({
+  const scheme =
+    sessionPermission === undefined
+      ? new ExactEvmScheme(signer)
+      : new SessionKeyEvmScheme(walletClient, sessionPermission, token.chainId)
+  const client = new x402Client().register(network, scheme).setSpendControls({
     allowedAssets: [{ network, asset: token.address, maxAmountPerPayment: limit.toString() }],
   })
   const http = new x402HTTPClient(client)
@@ -333,11 +369,14 @@ export function createTgbpPaymentFetch({
       payer,
       limit,
       http,
-      pickOffer: (paymentRequired, url) => pickEvmOffer(paymentRequired, token, network, url),
+      pickOffer: (paymentRequired, url) =>
+        pickEvmOffer(paymentRequired, token, network, url, sessionPermission !== undefined),
       payee: (offer) => getAddress(offer.payTo),
       async check(paymentRequired, payTo, amount, url) {
         await assertCanTransfer(publicClient, token, payer, payTo, amount)
-        if (paymentRequired.extensions?.eip2612GasSponsoring === undefined) {
+        if (sessionPermission !== undefined) {
+          await assertSessionCovers(publicClient, token, sessionPermission, payTo, amount, url)
+        } else if (paymentRequired.extensions?.eip2612GasSponsoring === undefined) {
           // Without the extension no permit is signed, so Permit2 must already hold an allowance.
           const allowance = await publicClient.readContract({
             address: token.address,
@@ -358,26 +397,28 @@ export function createTgbpPaymentFetch({
       transactionId: evmTransactionHash,
       isPayer: (reported) => isAddress(reported) && getAddress(reported) === payer,
       usdc:
-        swapping === undefined
-          ? {
-              tgbpAddress: token.address,
-              refusedBecause:
-                usdcSwap === undefined
-                  ? 'no usdcSwap was passed to createTgbpPaymentFetch'
-                  : 'the spend policy does not set x402.swapToUsdc',
-            }
-          : {
-              tgbpAddress: token.address,
-              rail: usdcRail(swapping, {
-                token,
-                network,
-                payer,
-                publicClient,
-                walletClient,
-                signer,
-                guard,
-              }),
-            },
+        sessionPermission !== undefined
+          ? { tgbpAddress: token.address, refusedBecause: 'a session key pays tGBP only' }
+          : swapping === undefined
+            ? {
+                tgbpAddress: token.address,
+                refusedBecause:
+                  usdcSwap === undefined
+                    ? 'no usdcSwap was passed to createTgbpPaymentFetch'
+                    : 'the spend policy does not set x402.swapToUsdc',
+              }
+            : {
+                tgbpAddress: token.address,
+                rail: usdcRail(swapping, {
+                  token,
+                  network,
+                  payer,
+                  publicClient,
+                  walletClient,
+                  signer,
+                  guard,
+                }),
+              },
     },
     guard,
     receipts,
@@ -2627,6 +2668,7 @@ function pickEvmOffer(
   token: EvmTokenDeployment,
   network: string,
   url: string,
+  sessionKey = false,
 ): PaymentRequirements {
   // The terms are the server's unvalidated JSON, so every field the signature
   // depends on is checked by type, with no coercion.
@@ -2645,18 +2687,61 @@ function pickEvmOffer(
       Number.isInteger(option.maxTimeoutSeconds) &&
       option.maxTimeoutSeconds > 0 &&
       option.maxTimeoutSeconds <= MAX_PAYMENT_WINDOW_SECONDS &&
-      option.extra?.assetTransferMethod === 'permit2' &&
-      option.extra?.name === TGBP_EIP712_DOMAIN.name &&
-      option.extra?.version === TGBP_EIP712_DOMAIN.version,
+      (sessionKey
+        ? option.extra?.assetTransferMethod === ERC7710_METHOD
+        : option.extra?.assetTransferMethod === 'permit2' &&
+          option.extra?.name === TGBP_EIP712_DOMAIN.name &&
+          option.extra?.version === TGBP_EIP712_DOMAIN.version),
   )
   if (!offer) {
+    const method = sessionKey
+      ? `the exact scheme's ${ERC7710_METHOD} method, which a session key pays through`
+      : "the exact scheme's Permit2 method, the tGBP EIP-712 domain"
     throw new TgbpKitError(
       'PAYMENT_NOT_OFFERED',
-      `${url} offers no tGBP payment on ${token.chain} the client accepts: the exact scheme's Permit2 method, the tGBP EIP-712 domain, a payee, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
+      `${url} offers no tGBP payment on ${token.chain} the client accepts: ${method}, a payee, and a window of at most ${MAX_PAYMENT_WINDOW_SECONDS}s`,
       { details: { url, chain: token.chain, offers: paymentRequired.accepts.length } },
     )
   }
   return offer
+}
+
+/**
+ * Refuses, before anything is signed, a payment the chain would refuse under the session
+ * permission: revoked, expired, to a payee it does not list, or over what its period has left.
+ * Best effort: the chain decides at settlement.
+ */
+async function assertSessionCovers(
+  publicClient: PublicClient,
+  token: EvmTokenDeployment,
+  permission: SessionPermission,
+  payTo: Address,
+  amount: bigint,
+  url: string,
+): Promise<void> {
+  const state = await readSessionPermission(publicClient, token, permission)
+  const now = Math.floor(Date.now() / 1000)
+  const refusal = state.revoked
+    ? 'the owner revoked the session permission'
+    : now >= state.expiry
+      ? 'the session permission has expired'
+      : !state.payees.includes(payTo)
+        ? `the session permission does not list ${payTo}`
+        : state.available < amount
+          ? `the session permission has ${state.available} base units left this period`
+          : undefined
+  if (refusal !== undefined) {
+    const rule = state.revoked
+      ? 'sessionPermission.revoked'
+      : now >= state.expiry
+        ? 'sessionPermission.expiry'
+        : state.payees.includes(payTo)
+          ? 'sessionPermission.periodAmount'
+          : 'sessionPermission.payees'
+    throw new TgbpKitError('SPEND_POLICY_DENIED', `${url}: ${refusal}`, {
+      details: { rule, url, payTo, amount, available: state.available, expiry: state.expiry },
+    })
+  }
 }
 
 /**
