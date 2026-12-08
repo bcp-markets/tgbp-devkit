@@ -21,6 +21,12 @@ export const MAX_STATUS_CACHE_MS = 10_000
 /** How long a status or revocation list request may take before it counts as unreachable. */
 export const STATUS_TIMEOUT_MS = 5_000
 
+/**
+ * How long a key the issuer listed is trusted without reading its keys again. A key the issuer
+ * drops still verifies for up to this long; revoking the credential takes effect sooner.
+ */
+export const MAX_KEY_AGE_MS = 10 * 60_000
+
 /** The longest credential the kit reads, in characters. */
 export const MAX_CREDENTIAL_LENGTH = 8 * 1024
 
@@ -224,20 +230,22 @@ export class CredentialStatusChecker {
   }
 
   async check(signal?: AbortSignal): Promise<CredentialStatus> {
+    signal?.throwIfAborted()
     if (this.now() >= this.credential.expiresAt) return { state: 'expired' }
     const { answer } = this
     if (answer?.status.state === 'revoked') return answer.status
-    if (answer && this.now() - answer.at < this.cacheMs) return answer.status
-    // One request at a time: concurrent payments share it.
-    this.asking ??= this.ask(signal).finally(() => {
+    if (answer && fresh(answer.at, this.now(), this.cacheMs)) return answer.status
+    // One request at a time: concurrent payments share it. It runs on its own timeout, so a
+    // caller's abort ends only that caller's wait.
+    this.asking ??= this.ask().finally(() => {
       this.asking = undefined
     })
-    return this.asking
+    return untilAborted(this.asking, signal)
   }
 
-  private async ask(signal?: AbortSignal): Promise<CredentialStatus> {
+  private async ask(): Promise<CredentialStatus> {
     const at = this.now()
-    const status = await readStatus(this.credential, this.fetchFn, signal)
+    const status = await readStatus(this.credential, this.fetchFn)
     // No answer is not reused: the next payment asks again.
     if (status.state !== 'unreachable') this.answer = { status, at }
     return status
@@ -247,31 +255,30 @@ export class CredentialStatusChecker {
 async function readStatus(
   credential: AgentCredential,
   fetchFn: typeof fetch,
-  signal: AbortSignal | undefined,
 ): Promise<CredentialStatus> {
   let response: Response
   try {
-    response = await fetchFn(credential.statusUrl, {
-      headers: { accept: 'application/json' },
-      signal: withTimeout(signal),
-    })
+    response = await fetchFn(credential.statusUrl, REQUEST)
   } catch (error) {
-    signal?.throwIfAborted()
     return { state: 'unreachable', error: `the status request failed: ${errorMessage(error)}` }
   }
-  if (response.status === 404) return { state: 'unknown' }
-  if (!response.ok) {
-    return { state: 'unreachable', error: `the status endpoint answered ${response.status}` }
-  }
-  const data = await response.json().then(
-    (body: unknown) => (isRecord(body) && isRecord(body.data) ? body.data : undefined),
-    () => undefined,
-  )
   const unreadable = (error: string): CredentialStatus => ({
     state: 'unreachable',
     error,
     unreadable: true,
   })
+  if (response.status === 404) return { state: 'unknown' }
+  if (!response.ok) {
+    await response.body?.cancel()
+    const error = `the status endpoint answered ${response.status}`
+    // Only an outage may pass under allowUnreachableCredentialStatus; any other refusal is an answer.
+    const outage = response.status >= 500 || response.status === 429
+    return outage ? { state: 'unreachable', error } : unreadable(error)
+  }
+  const data = await response.json().then(
+    (body: unknown) => (isRecord(body) && isRecord(body.data) ? body.data : undefined),
+    () => undefined,
+  )
   if (data === undefined) return unreadable('the status answer is not JSON with data')
   if (
     typeof data.credential_id !== 'string' ||
@@ -337,7 +344,7 @@ export class RevocationList {
 
   private async ids(): Promise<Set<string>> {
     const { list } = this
-    if (list && this.now() - list.at < this.cacheMs) return list.ids
+    if (list && fresh(list.at, this.now(), this.cacheMs)) return list.ids
     this.reading ??= this.read().finally(() => {
       this.reading = undefined
     })
@@ -372,17 +379,19 @@ export class IssuerKeys {
     this.url = `${issuer}/.well-known/jwks.json`
     this.fetchFn = options.fetch ?? ((input, init) => fetch(input, init))
     this.now = options.now ?? Date.now
-    this.refreshMs = options.cacheMs ?? MAX_STATUS_CACHE_MS
-    this.maxAgeMs = options.maxAgeMs ?? 10 * 60_000
+    this.refreshMs = cacheWindow(options.cacheMs)
+    this.maxAgeMs = options.maxAgeMs ?? MAX_KEY_AGE_MS
+    if (!Number.isFinite(this.maxAgeMs) || this.maxAgeMs < 0) {
+      throw new RangeError('the key cache must be 0 ms or more')
+    }
   }
 
   /** The keys, fresh enough to hold `kid` if the issuer lists it. Throws `IssuerUnreachable`. */
   async forKid(kid: string): Promise<IssuerJwk[]> {
     const { keys } = this
     if (keys) {
-      const age = this.now() - keys.at
       const listed = keys.list.some((key) => key.kid === kid)
-      if (age < (listed ? this.maxAgeMs : this.refreshMs)) return keys.list
+      if (fresh(keys.at, this.now(), listed ? this.maxAgeMs : this.refreshMs)) return keys.list
     }
     this.reading ??= this.read().finally(() => {
       this.reading = undefined
@@ -405,14 +414,14 @@ export class IssuerKeys {
 async function getJson(fetchFn: typeof fetch, url: string, what: string): Promise<unknown> {
   let response: Response
   try {
-    response = await fetchFn(url, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
-    })
+    response = await fetchFn(url, REQUEST)
   } catch (error) {
     throw new IssuerUnreachable(`${what} could not be read: ${errorMessage(error)}`)
   }
-  if (!response.ok) throw new IssuerUnreachable(`${what} answered ${response.status}`)
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new IssuerUnreachable(`${what} answered ${response.status}`)
+  }
   try {
     return await response.json()
   } catch {
@@ -428,9 +437,31 @@ function cacheWindow(cacheMs: number | undefined): number {
   return cacheMs
 }
 
-function withTimeout(signal: AbortSignal | undefined): AbortSignal {
-  const timeout = AbortSignal.timeout(STATUS_TIMEOUT_MS)
-  return signal ? AbortSignal.any([signal, timeout]) : timeout
+/**
+ * Every read from the issuer: JSON, a timeout, and no redirects, so an answer comes only from
+ * the issuer's own origin. A redirect fails the read.
+ */
+const REQUEST = {
+  headers: { accept: 'application/json' },
+  redirect: 'error',
+  get signal() {
+    return AbortSignal.timeout(STATUS_TIMEOUT_MS)
+  },
+} satisfies RequestInit
+
+/** True while an answer read at `at` is younger than `maxAgeMs`; a clock that went back is not. */
+function fresh(at: number, now: number, maxAgeMs: number): boolean {
+  return now >= at && now - at < maxAgeMs
+}
+
+/** The promise's result, or the signal's reason if it aborts first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
 }
 
 /** The URL's https origin, or undefined when it is not an https URL. */

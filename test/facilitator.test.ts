@@ -19,6 +19,7 @@ import {
   type HandleDeps,
   handle,
   NotConfigured,
+  namedPayer,
   PENDING_TTL_MS,
   StoragePendingSettlements,
   StorageSettledPayments,
@@ -452,6 +453,7 @@ describe('agent credentials at /verify and /settle', () => {
         post(path, {
           paymentPayload: {
             ...payload,
+            payload: { authorization: { from: payer } },
             ...(extension === undefined
               ? {}
               : { extensions: { [AGENT_CREDENTIAL_EXTENSION]: extension } }),
@@ -539,6 +541,8 @@ describe('agent credentials at /verify and /settle', () => {
       invalidReason: reason,
     })
     expect(await s.run('/settle', extension)).toMatchObject({ success: false, errorReason: reason })
+    // Refused before the scheme runs, so nothing is reserved either.
+    expect(s.facilitator.verify).not.toHaveBeenCalled()
     expect(s.facilitator.settle).not.toHaveBeenCalled()
     expect(log.mock.calls.some(([what]) => what === 'agent credential refused')).toBe(true)
     log.mockRestore()
@@ -590,17 +594,37 @@ describe('agent credentials at /verify and /settle', () => {
     expect(s.facilitator.settle).toHaveBeenCalledOnce()
   })
 
-  it('passes on a payment the library finds invalid with its own reason', async () => {
+  it('settles a credentialed payment without verifying it first, so the scheme keeps its own retry', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    expect(s.facilitator.verify).not.toHaveBeenCalled()
+    expect(s.facilitator.settle).toHaveBeenCalledOnce()
+  })
+
+  it("passes on the library's own reason for a payment it finds invalid", async () => {
     const s = await setup()
     s.facilitator.verify.mockImplementation(async () => ({
       isValid: false,
       invalidReason: 'invalid_exact_evm_payload_signature',
     }))
     const extension = { credential: await s.issuer.sign() }
-    expect(await s.run('/settle', extension)).toMatchObject({
-      success: false,
-      errorReason: 'invalid_exact_evm_payload_signature',
+    expect(await s.run('/verify', extension)).toMatchObject({
+      isValid: false,
+      invalidReason: 'invalid_exact_evm_payload_signature',
     })
+  })
+})
+
+describe('namedPayer', () => {
+  it.each([
+    ['an EIP-3009 authorization', { authorization: { from: '0xa' } }, '0xa'],
+    ['a Permit2 authorization', { permit2Authorization: { from: '0xb' } }, '0xb'],
+    ['a batch channel', { channelConfig: { payer: '0xc' } }, '0xc'],
+    ['a session key', { delegator: '0xd' }, '0xd'],
+    ['nothing it knows', { other: { from: '0xe' } }, undefined],
+  ])('reads the payer of %s', (_, payload, payer) => {
+    expect(namedPayer(payload)).toBe(payer)
   })
 })
 

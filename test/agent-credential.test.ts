@@ -201,6 +201,63 @@ describe('CredentialStatusChecker', () => {
     expect(issuer.fetch.calls).toHaveLength(1)
   })
 
+  it("ends only the aborted caller's wait, and gives the others the shared answer", async () => {
+    const checker = new CredentialStatusChecker(decodeAgentCredential(await issuer.sign()), {
+      fetch: issuer.fetch,
+      now: () => clock,
+    })
+    const controller = new AbortController()
+    const first = checker.check(controller.signal)
+    const second = checker.check()
+    controller.abort(new Error('the caller gave up'))
+    await expect(first).rejects.toThrow('the caller gave up')
+    expect(await second).toEqual({ state: 'active' })
+    expect(issuer.fetch.calls).toHaveLength(1)
+  })
+
+  it('asks again when the clock goes back, rather than keep an answer', async () => {
+    const checker = new CredentialStatusChecker(decodeAgentCredential(await issuer.sign()), {
+      fetch: issuer.fetch,
+      now: () => clock,
+    })
+    await checker.check()
+    clock -= 60_000
+    await checker.check()
+    expect(issuer.fetch.calls).toHaveLength(2)
+  })
+
+  it('reads the status without following a redirect', async () => {
+    const seen: RequestInit[] = []
+    const checker = new CredentialStatusChecker(decodeAgentCredential(await issuer.sign()), {
+      fetch: ((input: string, init: RequestInit) => {
+        seen.push(init)
+        return issuer.fetch(input, init)
+      }) as typeof fetch,
+      now: () => clock,
+    })
+    await checker.check()
+    expect(seen[0]?.redirect).toBe('error')
+  })
+
+  it.each([
+    [429, undefined],
+    [503, undefined],
+    [403, true],
+    [410, true],
+  ])(
+    'reads a %i as unreachable, and as unreadable unless it is an outage',
+    async (code, unreadable) => {
+      const checker = new CredentialStatusChecker(decodeAgentCredential(await issuer.sign()), {
+        fetch: issuer.fetch,
+        now: () => clock,
+      })
+      issuer.state.outage = code
+      const status = await checker.check()
+      expect(status).toMatchObject({ state: 'unreachable' })
+      expect((status as { unreadable?: boolean }).unreadable).toBe(unreadable)
+    },
+  )
+
   it.each([
     ['a 404 as unknown', 404, { state: 'unknown' }],
     ['a 500 as unreachable', 500, { state: 'unreachable' }],
@@ -263,6 +320,11 @@ describe('RevocationList and IssuerKeys', () => {
     clock += MAX_STATUS_CACHE_MS
     await keys.forKid('rotated')
     expect(issuer.fetch.calls).toHaveLength(2)
+  })
+
+  it('refuses a key refresh window over ten seconds or a negative key age', () => {
+    expect(() => new IssuerKeys(ISSUER, { cacheMs: 10_001 })).toThrow(RangeError)
+    expect(() => new IssuerKeys(ISSUER, { maxAgeMs: -1 })).toThrow(RangeError)
   })
 })
 

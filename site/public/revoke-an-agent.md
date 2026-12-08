@@ -20,14 +20,14 @@ The answer shows the agent with `status` set to `revoked`. A revocation is final
 
 | Where | When | What the agent gets |
 | --- | --- | --- |
-| The kit's spend guard | Within 10 seconds of the revoke | A `TgbpKitError` with code `AGENT_REVOKED`, thrown before anything is signed. `details.credentialId` names the credential and `details.status` says `revoked`, `expired` or `unknown`. |
-| The tGBP x402 facilitator | Within 10 seconds of the revoke | The payment fails verification with `agent_credential_revoked`, so the seller answers 402 again and the kit throws `PAYMENT_REFUSED`. Nothing settles. |
+| The kit's spend guard | Within 15 seconds of the revoke | A `TgbpKitError` with code `AGENT_REVOKED`, thrown before anything is signed. `details.credentialId` names the credential and `details.status` says `revoked`, `expired` or `unknown`. |
+| The tGBP x402 facilitator | Within 15 seconds of the revoke, for a payment that carries the credential | The payment fails verification with `agent_credential_revoked`, and nothing settles. A seller that answers 402 again makes the kit throw `PAYMENT_REFUSED`. |
 
-Pass the credential to the spend guard as `agentCredential`. Before each action that moves value, the guard asks the tGBP API for the credential's status, and reuses an answer for at most 10 seconds. The spend ledger records each refusal as an `agent-revoked` record, and the receipt ledger, when the agent keeps one, records a refused receipt.
+Pass the credential to the spend guard as `agentCredential`. Before each action that moves value, the guard asks the tGBP API for the credential's status, and reuses an answer for at most 10 seconds. A request takes up to 5 seconds more, so a revocation reaches the guard within 15. The guard trusts the credential it is given: it checks the expiry and asks the issuer the credential names, and does not verify the signature. The spend ledger records each refusal as an `agent-revoked` record, and the receipt ledger, when the agent keeps one, records a refused receipt.
 
 When the guard cannot reach the API, it refuses with `SPEND_POLICY_DENIED` and `details.rule` set to `agentCredential`. A policy that sets `allowUnreachableCredentialStatus` lets such a payment go ahead, and the spend ledger marks it `unreachable`. An answer the kit cannot read refuses either way.
 
-The facilitator reads the credential from the payment's `tgbpAgentCredential` extension. It refuses a credential that is revoked or expired, whose signature does not verify against the tGBP keys, or that does not name the payer's address. It reads the revocation list again once it is 10 seconds old. When it cannot read the list or the keys, it refuses with `agent_credential_unverifiable`.
+The facilitator reads the credential from the payment's `tgbpAgentCredential` extension, as `{"credential": "<the credential>"}`. The kit's x402 client does not add it yet, so a payment the kit makes reaches the facilitator uncredentialed, and the spend guard is what stops it. It refuses a credential that is revoked or expired, whose signature does not verify against the tGBP keys, or that does not name the payer's address. It reads the revocation list again once it is 10 seconds old. When it cannot read the list or the keys, it refuses with `agent_credential_unverifiable`.
 
 ## What a revocation does not stop
 

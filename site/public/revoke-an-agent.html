@@ -79,20 +79,23 @@
       <tbody>
         <tr>
           <td>The kit's spend guard</td>
-          <td>Within 10 seconds of the revoke</td>
+          <td>Within 15 seconds of the revoke</td>
           <td>A <code>TgbpKitError</code> with code <code>AGENT_REVOKED</code>, thrown before anything is signed. <code>details.credentialId</code> names the credential and <code>details.status</code> says <code>revoked</code>, <code>expired</code> or <code>unknown</code>.</td>
         </tr>
         <tr>
           <td>The tGBP x402 facilitator</td>
-          <td>Within 10 seconds of the revoke</td>
-          <td>The payment fails verification with <code>agent_credential_revoked</code>, so the seller answers 402 again and the kit throws <code>PAYMENT_REFUSED</code>. Nothing settles.</td>
+          <td>Within 15 seconds of the revoke, for a payment that carries the credential</td>
+          <td>The payment fails verification with <code>agent_credential_revoked</code>, and nothing settles. A seller that answers 402 again makes the kit throw <code>PAYMENT_REFUSED</code>.</td>
         </tr>
       </tbody>
     </table>
     <p>
       Pass the credential to the spend guard as <code>agentCredential</code>. Before each action
       that moves value, the guard asks the tGBP API for the credential's status, and reuses an
-      answer for at most 10 seconds. The spend ledger records each refusal as an
+      answer for at most 10 seconds. A request takes up to 5 seconds more, so a revocation reaches
+      the guard within 15. The guard trusts the credential it is given: it checks the expiry and
+      asks the issuer the credential names, and does not verify the signature. The spend ledger
+      records each refusal as an
       <code>agent-revoked</code> record, and the receipt ledger, when the agent keeps one, records
       a refused receipt.
     </p>
@@ -104,7 +107,9 @@
     </p>
     <p>
       The facilitator reads the credential from the payment's <code>tgbpAgentCredential</code>
-      extension. It refuses a credential that is revoked or expired, whose signature does not
+      extension, as <code>{"credential": "&lt;the credential&gt;"}</code>. The kit's x402 client
+      does not add it yet, so a payment the kit makes reaches the facilitator uncredentialed, and
+      the spend guard is what stops it. It refuses a credential that is revoked or expired, whose signature does not
       verify against the tGBP keys, or that does not name the payer's address. It reads the
       revocation list again once it is 10 seconds old. When it cannot read the list or the keys,
       it refuses with <code>agent_credential_unverifiable</code>.

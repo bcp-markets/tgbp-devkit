@@ -51,10 +51,10 @@ import { publicKeyOf } from './sdjwt.js'
  * The rule that refused an action: a policy field, `firstPayment` when nobody
  * approved the first payment to an x402 service, `mandate` when an AP2
  * mandate refused it (`details.constraint` names the mandate's claim or
- * constraint), `ledger` when the spend ledger failed, or `receipts` when the
- * x402 client could not write a receipt, or `agentCredential` when the agent's credential status
- * could not be checked. A credential the tGBP API says is revoked, expired or unknown refuses with
- * `AGENT_REVOKED` instead.
+ * constraint), `ledger` when the spend ledger failed, `receipts` when the
+ * x402 client could not write a receipt, or `agentCredential` when the agent's credential refused
+ * it. A credential whose status cannot be read refuses with `SPEND_POLICY_DENIED`; one the tGBP
+ * API says is revoked, expired or unknown refuses with `AGENT_REVOKED`. Both carry this rule.
  */
 export type SpendPolicyRule =
   | 'expiresAt'
@@ -751,7 +751,8 @@ function requestDetails(request: SpendRequest): Record<string, unknown> {
 
 /** `error` with `details.mandate` set, when it is a spend policy refusal. */
 function withMandate(error: unknown, mandate: MandateRef): unknown {
-  if (!(error instanceof TgbpKitError) || error.code !== 'SPEND_POLICY_DENIED') return error
+  if (!(error instanceof TgbpKitError)) return error
+  if (error.code !== 'SPEND_POLICY_DENIED' && error.code !== 'AGENT_REVOKED') return error
   return new TgbpKitError(error.code, error.message, {
     cause: error.cause,
     details: { ...error.details, mandate },

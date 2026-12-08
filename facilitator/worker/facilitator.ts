@@ -165,15 +165,19 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
     const signers = [...Object.values(supported.signers).flat(), ...authorizers]
     const refusal = refuse(paymentRequirements, deps.token, signers)
     const credential = paymentPayload.extensions?.[AGENT_CREDENTIAL_EXTENSION]
+    // The credential is checked before the scheme runs, so a refused payment reserves nothing.
+    // The payer is the one the payment names; verify and settle check it against the signature.
+    const payer = credential === undefined ? undefined : namedPayer(paymentPayload.payload)
+    const verdict =
+      credential === undefined || refusal
+        ? undefined
+        : await checkCredential(deps, credential, payer, action)
     if (action === 'verify') {
       if (refusal) return json(200, { isValid: false, invalidReason: refusal })
-      const verified = await facilitator.verify(paymentPayload, paymentRequirements)
-      if (credential === undefined || !verified.isValid) return json(200, redact(verified))
-      const verdict = await checkCredential(deps, credential, verified.payer, 'verify')
-      if (!verdict.ok) {
-        return json(200, { isValid: false, invalidReason: verdict.reason, payer: verified.payer })
+      if (verdict && !verdict.ok) {
+        return json(200, { isValid: false, invalidReason: verdict.reason, payer })
       }
-      return json(200, redact(verified))
+      return json(200, redact(await facilitator.verify(paymentPayload, paymentRequirements)))
     }
     const settleRefusal = (errorReason: string, payer?: string) =>
       json(200, {
@@ -187,21 +191,12 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
     const batch = paymentRequirements.scheme === BATCH_SCHEME
     const key = batch ? '' : bytesToHex(await digest(JSON.stringify(paymentPayload)))
     let checked = 'uncredentialed'
-    if (credential !== undefined) {
+    if (verdict) {
       // A retry of a payment that settled gets its success back, even from an agent revoked since.
-      const done = batch ? undefined : await deps.settled.get(key)
-      if (!done) {
-        // The payer comes from the payment's own signature, which verify checks.
-        const verified = await facilitator.verify(paymentPayload, paymentRequirements)
-        if (!verified.isValid) {
-          return settleRefusal(verified.invalidReason ?? 'invalid_payment', verified.payer)
-        }
-        const verdict = await checkCredential(deps, credential, verified.payer, 'settle')
-        if (!verdict.ok) return settleRefusal(verdict.reason, verified.payer)
-        checked = verdict.id
-      } else {
-        checked = 'checked-when-first-settled'
-      }
+      const done = verdict.ok || batch ? undefined : await deps.settled.get(key)
+      if (done) checked = 'checked-when-first-settled'
+      else if (verdict.ok) checked = verdict.id
+      else return settleRefusal(verdict.reason, payer)
     }
     if (batch) {
       // No settled-payment cache: the voucher watermark refuses a repeat, as the spec requires.
@@ -291,6 +286,25 @@ export function refuse(
     return 'invalid_pay_to'
   }
   return undefined
+}
+
+/**
+ * The wallet a payment says pays: the `from` of an EIP-3009 or Permit2 authorization, a
+ * batch channel's payer, or a session key's delegator. Unchecked here; the scheme's verify
+ * and settle refuse a payment its signature does not bind to this address.
+ */
+export function namedPayer(payload: Record<string, unknown>): string | undefined {
+  const field = (value: unknown, key: string): unknown =>
+    typeof value === 'object' && value !== null
+      ? (value as Record<string, unknown>)[key]
+      : undefined
+  const named = [
+    field(payload.permit2Authorization, 'from'),
+    field(payload.authorization, 'from'),
+    field(payload.channelConfig, 'payer'),
+    payload.delegator,
+  ].find((value) => typeof value === 'string')
+  return named as string | undefined
 }
 
 /**

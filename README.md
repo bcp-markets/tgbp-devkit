@@ -496,7 +496,7 @@ const guard = createSpendGuard({
 ```
 
 Once the client revokes the agent (`POST /api/v1/agents/<agent id>/revoke`), the guard refuses
-within 10 seconds with `AGENT_REVOKED`, before anything is signed. It reuses a status answer for
+within 15 seconds with `AGENT_REVOKED`, before anything is signed. It reuses a status answer for
 at most 10 seconds (`credentialStatusCacheMs`). The spend ledger records each refusal as an
 `agent-revoked` record, and each allowed action with the credential's id. When the API cannot be
 reached, the guard refuses with `SPEND_POLICY_DENIED`, rule `agentCredential`, unless the policy
