@@ -297,6 +297,7 @@ async function main(): Promise<void> {
   })
   const serialize = queue()
   const settled = new Map<string, SettleResponse>()
+  const admitted = new Set<string>()
   const authToken = toHex(crypto.getRandomValues(new Uint8Array(16)))
   const deps: HandleDeps = {
     facilitator: async () => createTgbpFacilitator(signer, token, pending, batch),
@@ -310,6 +311,10 @@ async function main(): Promise<void> {
       set: async (key, result) => {
         settled.set(key, result)
       },
+      admit: async (key) => {
+        admitted.add(key)
+      },
+      admitted: async (key) => admitted.has(key),
     },
     unsettled: (p) => batch.unsettled(p),
   }

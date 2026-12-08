@@ -602,6 +602,23 @@ describe('agent credentials at /verify and /settle', () => {
     expect(s.facilitator.settle).toHaveBeenCalledOnce()
   })
 
+  it('lets a retry of an admitted payment reach the scheme once the agent is revoked', async () => {
+    const s = await setup()
+    const extension = { credential: await s.issuer.sign() }
+    // Broadcast, not yet confirmed: nothing is cached as settled.
+    s.facilitator.settle.mockImplementationOnce(async () => ({
+      success: false,
+      errorReason: 'settlement_pending',
+      transaction: '0xabc',
+      network: 'eip155:84532',
+    }))
+    expect(await s.run('/settle', extension)).toMatchObject({ errorReason: 'settlement_pending' })
+    s.issuer.state.revoked.add(CREDENTIAL_ID)
+    s.tick(10_000)
+    expect(await s.run('/settle', extension)).toMatchObject({ success: true })
+    expect(s.facilitator.settle).toHaveBeenCalledTimes(2)
+  })
+
   it("passes on the library's own reason for a payment it finds invalid", async () => {
     const s = await setup()
     s.facilitator.verify.mockImplementation(async () => ({
@@ -617,14 +634,29 @@ describe('agent credentials at /verify and /settle', () => {
 })
 
 describe('namedPayer', () => {
+  const exact = requirements()
+  const batch = requirements({ scheme: 'batch-settlement' })
   it.each([
-    ['an EIP-3009 authorization', { authorization: { from: '0xa' } }, '0xa'],
-    ['a Permit2 authorization', { permit2Authorization: { from: '0xb' } }, '0xb'],
-    ['a batch channel', { channelConfig: { payer: '0xc' } }, '0xc'],
-    ['a session key', { delegator: '0xd' }, '0xd'],
-    ['nothing it knows', { other: { from: '0xe' } }, undefined],
-  ])('reads the payer of %s', (_, payload, payer) => {
-    expect(namedPayer(payload)).toBe(payer)
+    ['an EIP-3009 authorization', { authorization: { from: '0xa' } }, exact, '0xa'],
+    ['a Permit2 authorization', { permit2Authorization: { from: '0xb' } }, exact, '0xb'],
+    ['a session key', { delegator: '0xd' }, exact, '0xd'],
+    ['a batch channel', { channelConfig: { payer: '0xc' } }, batch, '0xc'],
+    [
+      'a batch channel, not a stray authorization',
+      { channelConfig: { payer: '0xc' }, authorization: { from: '0xa' } },
+      batch,
+      '0xc',
+    ],
+    [
+      'two fields naming two wallets',
+      { delegator: '0xd', authorization: { from: '0xa' } },
+      exact,
+      undefined,
+    ],
+    ['nothing it knows', { other: { from: '0xe' } }, exact, undefined],
+    ['no payload at all', undefined, exact, undefined],
+  ])('reads the payer of %s', (_, payload, at, payer) => {
+    expect(namedPayer(payload, at)).toBe(payer)
   })
 })
 

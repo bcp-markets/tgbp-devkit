@@ -236,12 +236,13 @@ describe('CredentialStatusChecker', () => {
       now: () => clock,
     })
     await checker.check()
-    expect(seen[0]?.redirect).toBe('error')
+    expect(seen[0]?.redirect).toBe('manual')
   })
 
   it.each([
     [429, undefined],
     [503, undefined],
+    [302, true],
     [403, true],
     [410, true],
   ])(

@@ -142,7 +142,8 @@ export interface IssuerJwk {
 
 /**
  * True when `credential` is signed by the Ed25519 key in `keys` whose `kid` it names. False when
- * no such key is listed or the signature does not verify.
+ * no such key is listed or the signature does not verify. Throws `IssuerUnreachable` when the
+ * listed key cannot be imported.
  */
 export async function verifyAgentCredential(
   credential: AgentCredential,
@@ -165,8 +166,11 @@ export async function verifyAgentCredential(
       false,
       ['verify'],
     )
-  } catch {
-    return false
+  } catch (error) {
+    // A key the issuer published but no one can use is the issuer's fault, not the credential's.
+    throw new IssuerUnreachable(
+      `the issuer's key ${credential.kid} cannot be read: ${errorMessage(error)}`,
+    )
   }
   return crypto.subtle.verify(
     { name: 'Ed25519' },
@@ -269,7 +273,7 @@ async function readStatus(
   })
   if (response.status === 404) return { state: 'unknown' }
   if (!response.ok) {
-    await response.body?.cancel()
+    await response.body?.cancel().catch(() => {})
     const error = `the status endpoint answered ${response.status}`
     // Only an outage may pass under allowUnreachableCredentialStatus; any other refusal is an answer.
     const outage = response.status >= 500 || response.status === 429
@@ -419,7 +423,7 @@ async function getJson(fetchFn: typeof fetch, url: string, what: string): Promis
     throw new IssuerUnreachable(`${what} could not be read: ${errorMessage(error)}`)
   }
   if (!response.ok) {
-    await response.body?.cancel()
+    await response.body?.cancel().catch(() => {})
     throw new IssuerUnreachable(`${what} answered ${response.status}`)
   }
   try {
@@ -439,11 +443,12 @@ function cacheWindow(cacheMs: number | undefined): number {
 
 /**
  * Every read from the issuer: JSON, a timeout, and no redirects, so an answer comes only from
- * the issuer's own origin. A redirect fails the read.
+ * the issuer's own origin. A redirect comes back as a response that is not ok, and is refused
+ * as an answer, not passed as an outage.
  */
 const REQUEST = {
   headers: { accept: 'application/json' },
-  redirect: 'error',
+  redirect: 'manual',
   get signal() {
     return AbortSignal.timeout(STATUS_TIMEOUT_MS)
   },
