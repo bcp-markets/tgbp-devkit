@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { AgentCredentials } from '../../facilitator/worker/credential.js'
 import { createSpendGuard, isTgbpKitError, type SpendRequest } from '../../src/agent/index.js'
 
-const BASE_URL = process.env.TGBP_BASE_URL ?? 'https://sandbox.tgbp.io'
+const BASE_URL = (process.env.TGBP_BASE_URL ?? 'https://sandbox.tgbp.io').replace(/\/+$/, '')
 const API_KEY = process.env.TGBP_API_KEY
 const LIMIT_MS = 15_000
 const GIVE_UP_MS = 60_000
@@ -113,6 +113,7 @@ async function main(): Promise<void> {
 
     let guardRefusedAt: number | undefined
     let facilitatorRefusedAt: number | undefined
+    let lastFacilitatorRefusal: string | undefined
     while (
       (guardRefusedAt === undefined || facilitatorRefusedAt === undefined) &&
       Date.now() - revokedAt < GIVE_UP_MS
@@ -135,6 +136,10 @@ async function main(): Promise<void> {
           log(
             `facilitator: refused with ${verdict.reason} ${facilitatorRefusedAt - revokedAt} ms after the revoke call`,
           )
+        } else if (!verdict.ok && verdict.reason !== lastFacilitatorRefusal) {
+          // Any other refusal, such as an issuer the facilitator cannot read, would stall the run.
+          lastFacilitatorRefusal = verdict.reason
+          log(`facilitator: refused with ${verdict.reason} (${verdict.detail}); still waiting`)
         }
       }
       await new Promise((resolve) => setTimeout(resolve, POLL_MS))
