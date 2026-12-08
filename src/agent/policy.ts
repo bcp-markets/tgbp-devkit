@@ -59,6 +59,12 @@ export interface SpendPolicy {
    * a mandate is refused.
    */
   mandates?: MandateRules
+  /**
+   * Lets an action go ahead when the guard has an agent credential and the tGBP API cannot be
+   * asked for its status. Default false: such an action is refused. The spend ledger records
+   * each one let through. An answer the kit cannot read refuses either way.
+   */
+  allowUnreachableCredentialStatus?: boolean
 }
 
 export interface MandateRules {
@@ -122,7 +128,7 @@ const FIELDS = [
   'dailyCap',
   'redemptionApprovalAbove',
 ] as const
-const OPTIONAL_FIELDS = ['mode', 'x402', 'mandates'] as const
+const OPTIONAL_FIELDS = ['mode', 'x402', 'mandates', 'allowUnreachableCredentialStatus'] as const
 const X402_FIELDS = ['services', 'categoryBudgets', 'paymentsPerMinute'] as const
 const X402_OPTIONAL_FIELDS = ['swapToUsdc', 'payeeRiskThreshold', 'allowUnscreenedPayee'] as const
 
@@ -176,6 +182,12 @@ export function parseSpendPolicy(input: unknown): SpendPolicy {
     throw invalid('a policy that allows "x402" needs "x402" rules')
   }
   if (raw.mandates !== undefined) policy.mandates = parseMandateRules(raw.mandates)
+  if (raw.allowUnreachableCredentialStatus !== undefined) {
+    if (typeof raw.allowUnreachableCredentialStatus !== 'boolean') {
+      throw invalid('"allowUnreachableCredentialStatus" must be true or false')
+    }
+    if (raw.allowUnreachableCredentialStatus) policy.allowUnreachableCredentialStatus = true
+  }
   if (policy.x402?.swapToUsdc === true && !policy.actions.includes('swap')) {
     throw invalid('"x402.swapToUsdc" needs the "swap" action: each swap to USDC is a swap')
   }

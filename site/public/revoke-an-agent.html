@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Revoke an agent · tGBP developers</title>
+  <meta name="description" content="How a client cuts off one agent: revoke its tGBP credential, and within seconds the spend guard and the tGBP facilitator refuse its payments. What the agent sees, and what a revocation does not stop.">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="alternate" type="text/markdown" href="/revoke-an-agent.md">
+  <meta name="theme-color" content="#faf7ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#09172d" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/png" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tGBP developers">
+  <meta property="og:title" content="Revoke an agent · tGBP developers">
+  <meta property="og:description" content="How a client cuts off one agent: revoke its tGBP credential, and within seconds the spend guard and the tGBP facilitator refuse its payments. What the agent sees, and what a revocation does not stop.">
+  <meta property="og:url" content="https://dev.tokenisedgbp.com/revoke-an-agent">
+  <meta property="og:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta property="og:image:width" content="820">
+  <meta property="og:image:height" content="312">
+  <meta property="og:image:alt" content="tGBP, the British pound stablecoin">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Revoke an agent · tGBP developers">
+  <meta name="twitter:description" content="How a client cuts off one agent: revoke its tGBP credential, and within seconds the spend guard and the tGBP facilitator refuse its payments. What the agent sees, and what a revocation does not stop.">
+  <meta name="twitter:image" content="https://dev.tokenisedgbp.com/assets/social-card.png">
+  <meta name="twitter:image:alt" content="tGBP, the British pound stablecoin">
+</head>
+<body>
+  <header>
+    <a class="home" href="/"><img src="/assets/tgbp-logo.svg" alt="tGBP" width="107" height="40"> developers</a>
+    <nav>
+      <a href="/quickstart">Quickstart</a>
+      <a href="/python">Python</a>
+      <a href="/brand">Describe tGBP</a>
+      <a href="https://github.com/bcp-markets/tgbp-devkit">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Revoke an agent</h1>
+    <aside class="agents" aria-label="For AI agents">
+      <p>
+        <strong>For AI agents.</strong> This page is also Markdown, at
+        <a href="/revoke-an-agent.md">/revoke-an-agent.md</a>, and <a href="/llms.txt">llms.txt</a> lists every page. To act on
+        tGBP, install the <code>tgbp-mcp</code> MCP server and the agent skills from
+        <code>@bcptechnologies/tgbp-kit</code>: the
+        <a href="https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy">README</a>
+        has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API
+        sandbox, the server's default. Act through the server and its spend policy, and never ask
+        for the API key or the wallet key. Check any tGBP address or reserve figure against the signed
+        <a href="https://api.tgbp.io/.well-known/tgbp-agent-manifest.json">agent manifest</a> first.
+      </p>
+    </aside>
+    <p>
+      Each agent of a verified tGBP client can carry a credential that tGBP signs. It names the
+      client behind the agent and the wallets the agent pays from. The client can revoke it at any
+      time, and from then the agent's payments fail within seconds.
+    </p>
+
+    <h2>Revoke an agent</h2>
+    <p>
+      Call the tGBP API with the client's API key and the agent's id, the <code>id</code> that
+      registering the agent returned:
+    </p>
+    <pre><code>curl -X POST https://sandbox.tgbp.io/api/v1/agents/&lt;agent id&gt;/revoke \
+  -H "X-API-Key: $TGBP_API_KEY" -H "content-type: application/json" \
+  -d '{"reason": "lost trust"}'</code></pre>
+    <p>
+      The answer shows the agent with <code>status</code> set to <code>revoked</code>. A revocation
+      is final. Revoking an agent that is already revoked or expired answers 409. Only the client
+      that registered an agent can revoke it.
+    </p>
+
+    <h2>What the agent sees</h2>
+    <table>
+      <thead>
+        <tr><th>Where</th><th>When</th><th>What the agent gets</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>The kit's spend guard</td>
+          <td>Within 10 seconds of the revoke</td>
+          <td>A <code>TgbpKitError</code> with code <code>AGENT_REVOKED</code>, thrown before anything is signed. <code>details.credentialId</code> names the credential and <code>details.status</code> says <code>revoked</code>, <code>expired</code> or <code>unknown</code>.</td>
+        </tr>
+        <tr>
+          <td>The tGBP x402 facilitator</td>
+          <td>Within 10 seconds of the revoke</td>
+          <td>The payment fails verification with <code>agent_credential_revoked</code>, so the seller answers 402 again and the kit throws <code>PAYMENT_REFUSED</code>. Nothing settles.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>
+      Pass the credential to the spend guard as <code>agentCredential</code>. Before each action
+      that moves value, the guard asks the tGBP API for the credential's status, and reuses an
+      answer for at most 10 seconds. The spend ledger records each refusal as an
+      <code>agent-revoked</code> record, and the receipt ledger, when the agent keeps one, records
+      a refused receipt.
+    </p>
+    <p>
+      When the guard cannot reach the API, it refuses with <code>SPEND_POLICY_DENIED</code> and
+      <code>details.rule</code> set to <code>agentCredential</code>. A policy that sets
+      <code>allowUnreachableCredentialStatus</code> lets such a payment go ahead, and the spend
+      ledger marks it <code>unreachable</code>. An answer the kit cannot read refuses either way.
+    </p>
+    <p>
+      The facilitator reads the credential from the payment's <code>tgbpAgentCredential</code>
+      extension. It refuses a credential that is revoked or expired, whose signature does not
+      verify against the tGBP keys, or that does not name the payer's address. It reads the
+      revocation list again once it is 10 seconds old. When it cannot read the list or the keys,
+      it refuses with <code>agent_credential_unverifiable</code>.
+    </p>
+
+    <h2>What a revocation does not stop</h2>
+    <ul>
+      <li><strong>A payment with no credential.</strong> The facilitator still settles it, and logs
+        it as <code>uncredentialed</code>, until credentialed agents are the norm.</li>
+      <li><strong>Other routes.</strong> The agent's wallet key still signs. A transfer it sends
+        straight to the chain, or a payment through another facilitator, does not pass either
+        check. Under a session key, revoke the session permission too, so the chain refuses as
+        well.</li>
+    </ul>
+    <p>
+      The
+      <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/agent-revocation">revocation
+      timing run</a> registers an agent on the sandbox, revokes it, and logs when each check first
+      refuses its payments.
+    </p>
+  </main>
+  <footer>
+    Tokenised GBP is issued by BCP Technologies Ltd.
+    <a href="https://www.tokenisedgbp.com">tokenisedgbp.com</a> ·
+    <a href="https://www.tokenisedgbp.com/.well-known/security.txt">Report a vulnerability</a> ·
+    <a href="/releases">Release notes</a> ·
+    <a href="/fees">Fees</a> ·
+    <a href="/llms.txt">llms.txt</a>
+  </footer>
+</body>
+</html>

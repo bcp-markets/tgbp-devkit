@@ -481,6 +481,32 @@ const agent = createAgentActions({ guard, api: tgbp, evm: () => ({ publicClient,
 await agent.transfer({ chain: 'sepolia', to: '0x…', amount: '25.00' })
 ```
 
+### Revoking an agent
+
+An agent can carry the credential the tGBP API issues it, a JWT that names its client and the
+wallets it pays from. Pass it to the guard, and every action that moves value first asks the API
+for its status:
+
+```ts
+const guard = createSpendGuard({
+  policy: await loadSpendPolicy('spend-policy.json'),
+  ledgerPath: 'spend-policy.ledger.jsonl',
+  agentCredential: process.env.TGBP_AGENT_CREDENTIAL,
+})
+```
+
+Once the client revokes the agent (`POST /api/v1/agents/<agent id>/revoke`), the guard refuses
+within 10 seconds with `AGENT_REVOKED`, before anything is signed. It reuses a status answer for
+at most 10 seconds (`credentialStatusCacheMs`). The spend ledger records each refusal as an
+`agent-revoked` record, and each allowed action with the credential's id. When the API cannot be
+reached, the guard refuses with `SPEND_POLICY_DENIED`, rule `agentCredential`, unless the policy
+sets `allowUnreachableCredentialStatus: true`. The ledger then marks the action `unreachable`.
+
+The tGBP facilitator checks the credential a payment carries in its `tgbpAgentCredential`
+extension, so a revoked agent's payment does not settle there either.
+[Revoke an agent](https://dev.tokenisedgbp.com/revoke-an-agent) covers what the agent sees and
+what a revocation does not stop.
+
 ## x402 payments
 
 [x402](https://x402.org) lets an HTTP API charge per request in a stablecoin, so an agent can pay
@@ -904,6 +930,7 @@ Failures the kit can explain throw a `TgbpKitError` with a `code`:
 | `API_ERROR` | The API answered with an error. `details` has `status`, `apiCode` and `requestId`. |
 | `API_UNREACHABLE` | The API gave no response after every retry. |
 | `SPEND_POLICY_DENIED` | The agent spend policy refused the action. `details.rule` names the rule. |
+| `AGENT_REVOKED` | The tGBP API says the agent's credential is revoked, expired or unknown. `details.credentialId` and `details.status` say which. Nothing was signed. |
 | `PAYMENT_NOT_OFFERED` | An x402 server asked for payment but offered no tGBP payment on the client's chain, or answered with a redirect the client does not follow: to a location that is not a URL, more than 20 times, in a browser, or to an MCP estimate. |
 | `PAYMENT_OVER_LIMIT` | An x402 price is above the client's `maxPencePerRequest`. |
 | `PAYMENT_REFUSED` | The x402 server rejected a signed payment; `details.reason` says why. |

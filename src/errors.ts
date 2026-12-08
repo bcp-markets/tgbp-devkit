@@ -40,6 +40,12 @@ export type TgbpErrorCode =
    */
   | 'SPEND_POLICY_DENIED'
   /**
+   * The tGBP API says the agent's credential is revoked, expired or unknown, so the spend guard
+   * refused the action before anything was signed or sent. `details.credentialId` names the
+   * credential and `details.status` says which; a revocation carries `details.revokedAt`.
+   */
+  | 'AGENT_REVOKED'
+  /**
    * An x402 server asked for payment, but offered no tGBP payment on the client's chain. When it
    * offered USDC the client would not pay, `details.usdcRefusedBecause` says why.
    */

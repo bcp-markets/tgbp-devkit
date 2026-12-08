@@ -1527,7 +1527,10 @@ function paymentFetch<Payee extends string>(
       }
     } catch (error) {
       // A refusal is a decision, so it gets a receipt. A cancel or a malformed request is not.
-      if (receipts && isTgbpKitError(error, 'SPEND_POLICY_DENIED')) {
+      if (
+        receipts &&
+        (isTgbpKitError(error, 'SPEND_POLICY_DENIED') || isTgbpKitError(error, 'AGENT_REVOKED'))
+      ) {
         const rule = error.details.rule
         await receipts
           .recordReceipt({

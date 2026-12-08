@@ -15,10 +15,12 @@ import { ExactEvmScheme } from '@x402/evm/exact/facilitator'
 import { UptoEvmScheme } from '@x402/evm/upto/facilitator'
 import { type Address, bytesToHex, formatEther, getAddress, isAddress } from 'viem'
 
+import { AGENT_CREDENTIAL_EXTENSION } from '../../src/agent/credential.js'
 import type { EvmTokenDeployment } from '../../src/registry/index.js'
 import { Erc7710FacilitatorScheme } from '../../src/x402/session-key.js'
 import { x402Network } from '../../src/x402/token.js'
 import { BATCH_SCHEME, TgbpBatchSettlementScheme } from './batch.js'
+import type { CredentialChecker } from './credential.js'
 
 /**
  * `@x402/extensions`' `EIP2612_GAS_SPONSORING`. Importing that package pulls
@@ -114,6 +116,8 @@ export interface HandleDeps {
   settled: SettledPayments
   /** A seller's unsettled batch-settlement payments; unset when the facilitator keeps no vouchers. */
   unsettled?: (payTo: string) => Promise<unknown>
+  /** Checks the agent credential a payment carries in `extensions.tgbpAgentCredential`. */
+  credentials: CredentialChecker
 }
 
 /** Successful settlements by payment, the hex SHA-256 of the payment payload's JSON. */
@@ -160,29 +164,55 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
     )
     const signers = [...Object.values(supported.signers).flat(), ...authorizers]
     const refusal = refuse(paymentRequirements, deps.token, signers)
+    const credential = paymentPayload.extensions?.[AGENT_CREDENTIAL_EXTENSION]
     if (action === 'verify') {
       if (refusal) return json(200, { isValid: false, invalidReason: refusal })
-      return json(200, redact(await facilitator.verify(paymentPayload, paymentRequirements)))
+      const verified = await facilitator.verify(paymentPayload, paymentRequirements)
+      if (credential === undefined || !verified.isValid) return json(200, redact(verified))
+      const verdict = await checkCredential(deps, credential, verified.payer, 'verify')
+      if (!verdict.ok) {
+        return json(200, { isValid: false, invalidReason: verdict.reason, payer: verified.payer })
+      }
+      return json(200, redact(verified))
     }
-    if (refusal) {
-      return json(200, {
+    const settleRefusal = (errorReason: string, payer?: string) =>
+      json(200, {
         success: false,
-        errorReason: refusal,
+        errorReason,
         transaction: '',
         network: paymentRequirements.network,
+        ...(payer ? { payer } : {}),
       })
+    if (refusal) return settleRefusal(refusal)
+    const batch = paymentRequirements.scheme === BATCH_SCHEME
+    const key = batch ? '' : bytesToHex(await digest(JSON.stringify(paymentPayload)))
+    let checked = 'uncredentialed'
+    if (credential !== undefined) {
+      // A retry of a payment that settled gets its success back, even from an agent revoked since.
+      const done = batch ? undefined : await deps.settled.get(key)
+      if (!done) {
+        // The payer comes from the payment's own signature, which verify checks.
+        const verified = await facilitator.verify(paymentPayload, paymentRequirements)
+        if (!verified.isValid) {
+          return settleRefusal(verified.invalidReason ?? 'invalid_payment', verified.payer)
+        }
+        const verdict = await checkCredential(deps, credential, verified.payer, 'settle')
+        if (!verdict.ok) return settleRefusal(verdict.reason, verified.payer)
+        checked = verdict.id
+      } else {
+        checked = 'checked-when-first-settled'
+      }
     }
-    if (paymentRequirements.scheme === BATCH_SCHEME) {
+    if (batch) {
       // No settled-payment cache: the voucher watermark refuses a repeat, as the spec requires.
       // Only a chain write waits in the queue; a voucher commit touches storage alone.
       const run = () => facilitator.settle(paymentPayload, paymentRequirements)
       const result = writesChain(paymentPayload, paymentRequirements)
         ? await deps.serialize(run)
         : await run()
-      logSettlement(paymentRequirements, result, false)
+      logSettlement(paymentRequirements, result, false, checked)
       return json(200, redact(result))
     }
-    const key = bytesToHex(await digest(JSON.stringify(paymentPayload)))
     const { result, cached } = await deps.serialize(async () => {
       const done = await deps.settled.get(key)
       if (done) return { result: done, cached: true }
@@ -190,7 +220,7 @@ export async function handle(request: Request, deps: HandleDeps): Promise<Respon
       if (fresh.success) await deps.settled.set(key, fresh)
       return { result: fresh, cached: false }
     })
-    logSettlement(paymentRequirements, result, cached)
+    logSettlement(paymentRequirements, result, cached, checked)
     return json(200, redact(result))
   } catch (error) {
     if (error instanceof NotConfigured) {
@@ -263,11 +293,41 @@ export function refuse(
   return undefined
 }
 
-/** One line per settlement outcome, for the audit trail; never the payload or its signatures. */
+/**
+ * Checks the payment's agent credential and logs a refusal. A credential the facilitator cannot
+ * verify refuses, so a check that fails open never lets a revoked agent through.
+ */
+async function checkCredential(
+  deps: HandleDeps,
+  credential: unknown,
+  payer: string | undefined,
+  action: 'verify' | 'settle',
+) {
+  const verdict = await deps.credentials.check(credential, payer)
+  if (!verdict.ok) {
+    console.log(
+      'agent credential refused',
+      JSON.stringify({
+        action,
+        reason: verdict.reason,
+        credential: verdict.id,
+        payer,
+        detail: verdict.detail,
+      }),
+    )
+  }
+  return verdict
+}
+
+/**
+ * One line per settlement outcome, for the audit trail; never the payload or its signatures.
+ * `credential` is the agent credential's id, or `uncredentialed` for a payment that carried none.
+ */
 function logSettlement(
   requirements: PaymentRequirements,
   result: SettleResponse,
   cached: boolean,
+  credential: string,
 ): void {
   console.log(
     'settlement',
@@ -282,6 +342,7 @@ function logSettlement(
       transaction: result.transaction,
       errorReason: result.errorReason,
       cached,
+      credential,
     }),
   )
 }
