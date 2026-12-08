@@ -101,8 +101,10 @@ Set `SOLANA_DEVNET_RPC_URL` to use your own RPC endpoint instead of `https://api
 `GET /stream`.
 
 1. It makes a fresh payer key and a fresh seller key in memory, and waits up to 15 minutes for
-   about 0.05 devnet SOL for the seller, from [faucet.solana.com](https://faucet.solana.com), and
-   2 test tGBP for the payer, from the `spl-token transfer` line it prints. The payer gets no SOL.
+   0.05 devnet SOL for the seller and 2 test tGBP for the payer. It prints one runnable line for
+   each, a `solana transfer` and an `spl-token transfer`, both paid from the default Solana CLI
+   wallet; [faucet.solana.com](https://faucet.solana.com) sends that wallet devnet SOL. The payer
+   gets no SOL.
 2. The seller creates its own tGBP token account, and the devnet treasury's, if either is missing.
 3. The agent opens a session with a 200p deposit. The spend guard authorizes the whole deposit
    once, and the ledger records it. The seller submits the open transaction and pays its fee.

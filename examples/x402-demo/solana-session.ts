@@ -10,15 +10,20 @@
  *   pnpm x402:solana-session | tee examples/x402-demo/solana-session-run.log
  *
  * The payer and the seller are fresh keys made in memory for this run and
- * never written down. The demo prints both addresses and waits up to 15
- * minutes for:
+ * never written down. The demo prints one runnable line for each, then waits
+ * up to 15 minutes for:
  *
- * - about 0.05 devnet SOL for the seller, from https://faucet.solana.com (the
- *   devnet RPC faucet is closed). The seller pays the open transaction's fee
- *   and the channel's rent, which the close returns, and the close's fee.
+ * - 0.05 devnet SOL for the seller. The seller pays the open transaction's
+ *   fee and the channel's rent, which the close returns, and the close's fee:
+ *
+ *   solana transfer --url devnet --allow-unfunded-recipient <seller> 0.05
+ *
  * - the 200p deposit in devnet tGBP for the payer:
  *
  *   spl-token transfer --url devnet --fund-recipient H9JAnSzaX66KioeboojT8Ng7Aw2xKLbNoCuNfWZjisYd 2 <payer>
+ *
+ * Both lines spend from the default Solana CLI wallet, so it needs devnet SOL
+ * and devnet tGBP. https://faucet.solana.com sends devnet SOL.
  *
  * Set SOLANA_DEVNET_RPC_URL to use another devnet endpoint.
  */
@@ -68,8 +73,8 @@ const UNIT_PENCE = 1
 const UNITS = 150
 const deposit = penceToBaseUnits(DEPOSIT_PENCE, token)
 const paid = penceToBaseUnits(UNITS * UNIT_PENCE, token)
-/** What the seller needs for the setup, open and close, in lamports. */
-const SELLER_LAMPORTS = 40_000_000n
+/** What the seller needs for the setup, open and close, in lamports, with room to spare. */
+const SELLER_LAMPORTS = 50_000_000n
 /**
  * The treasury owner baked into the devnet build of the payment-channels program. The
  * close's distribute instruction names its tGBP token account, so the seller creates it.
@@ -90,11 +95,12 @@ const sol = async (owner: Address) => (await rpc.getBalance(owner).send()).value
 
 async function waitForFunding(payer: Address, seller: Address): Promise<void> {
   const amount = formatAmount(deposit, token.decimals)
-  console.log(`Send ${formatAmount(SELLER_LAMPORTS, 9)} devnet SOL or more to the seller ${seller}`)
-  console.log('  https://faucet.solana.com')
-  console.log(`Send ${amount} test tGBP on Solana devnet to the payer ${payer}`)
+  console.log(`Fund the seller ${seller} and the payer ${payer} on Solana devnet:`)
   console.log(
-    `  spl-token transfer --url devnet --fund-recipient ${token.address} ${amount} ${payer}`,
+    `solana transfer --url devnet --allow-unfunded-recipient ${seller} ${formatAmount(SELLER_LAMPORTS, 9)}`,
+  )
+  console.log(
+    `spl-token transfer --url devnet --fund-recipient ${token.address} ${amount} ${payer}`,
   )
   const deadline = Date.now() + 15 * 60_000
   while (Date.now() < deadline) {
