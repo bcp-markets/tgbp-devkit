@@ -49,7 +49,11 @@ import { readCapped } from '../body.js'
 import { isTgbpKitError, TgbpKitError } from '../errors.js'
 import { tgbpAbi } from '../evm/abi.js'
 import { assertCanTransfer, assertClientChain } from '../evm/checks.js'
-import { readSessionPermission, type SessionPermission } from '../evm/delegation.js'
+import {
+  assertSessionPermission,
+  readSessionPermission,
+  type SessionPermission,
+} from '../evm/delegation.js'
 import { transfer } from '../evm/index.js'
 import type {
   EvmTokenDeployment,
@@ -308,7 +312,8 @@ export function createTgbpPaymentFetch({
     )
   }
   if (sessionPermission !== undefined) {
-    if (getAddress(account.address) !== sessionPermission.to) {
+    assertSessionPermission(token, sessionPermission)
+    if (getAddress(account.address) !== getAddress(sessionPermission.to)) {
       throw new Error(
         `the session permission is for ${sessionPermission.to}, not ${account.address}`,
       )
@@ -316,7 +321,7 @@ export function createTgbpPaymentFetch({
     if (usdcSwap !== undefined) throw new Error('a session key pays tGBP only: drop usdcSwap')
   }
   // Under a session key the owner's smart account pays, and the agent's key only signs.
-  const payer = sessionPermission?.from ?? account.address
+  const payer = sessionPermission ? getAddress(sessionPermission.from) : account.address
   const network = x402Network(token)
   const limit = penceToBaseUnits(maxPencePerRequest, token)
 
@@ -2726,8 +2731,15 @@ async function assertSessionCovers(
           ? `the session permission has ${state.available} base units left this period`
           : undefined
   if (refusal !== undefined) {
+    const rule = state.revoked
+      ? 'sessionPermission.revoked'
+      : now >= state.expiry
+        ? 'sessionPermission.expiry'
+        : state.payees.includes(payTo)
+          ? 'sessionPermission.periodAmount'
+          : 'sessionPermission.payees'
     throw new TgbpKitError('SPEND_POLICY_DENIED', `${url}: ${refusal}`, {
-      details: { url, payTo, amount, available: state.available, expiry: state.expiry },
+      details: { rule, url, payTo, amount, available: state.available, expiry: state.expiry },
     })
   }
 }

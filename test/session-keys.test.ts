@@ -9,6 +9,7 @@ import {
   delegationHash,
   encodePermissionContext,
   grantSessionPermission,
+  MAX_SESSION_PAYEES,
   payeeArgs,
   readSessionPermission,
   redeemTransferCall,
@@ -19,6 +20,7 @@ import {
   upgradeToSmartAccount,
 } from '../src/evm/delegation.js'
 import type { EvmTokenDeployment } from '../src/registry/index.js'
+import { ERC7710_SETTLE_GAS } from '../src/x402/session-key.js'
 import { type SessionChain, startSessionChain } from './session-chain.js'
 
 const tgbp = (amount: string) => parseUnits(amount, 18)
@@ -96,6 +98,45 @@ describe('session keys on the Delegation Framework', () => {
     const hash = await wallet.sendTransaction({ account, chain: wallet.chain, ...call })
     return chain.publicClient.waitForTransactionReceipt({ hash })
   }
+
+  it('settles a payment to the last of the most payees inside the settlement gas cap', async () => {
+    const others = Array.from(
+      { length: MAX_SESSION_PAYEES - 1 },
+      (_, i) => `0x${'ab'.repeat(19)}${i.toString(16).padStart(2, '0')}` as Address,
+    )
+    const permission = await grant({ payees: [...others, payee] })
+    const paid = await sign(permission, payee, tgbp('0.01'))
+    const receipt = await redeem(paid.permissionContext, payee, tgbp('0.01'))
+    expect(receipt.status).toBe('success')
+    // The facilitator's cap leaves room over the largest grant the kit makes.
+    expect(receipt.gasUsed).toBeLessThan((ERC7710_SETTLE_GAS * 4n) / 5n)
+    expect((paid.permissionContext.length - 2) / 2).toBeLessThan(16_384)
+  })
+
+  it('grants session keys on testnets only', () => {
+    expect(() =>
+      sessionPermissionRequest({
+        token: { ...token, network: 'mainnet' },
+        owner: address(1),
+        agent: address(2),
+        periodAmount: 1n,
+        periodDuration: DAY,
+        expiry: 2_000_000_000,
+        payees: [payee],
+      }),
+    ).toThrow(/testnets only/)
+    expect(() =>
+      sessionPermissionRequest({
+        token,
+        owner: address(1),
+        agent: address(2),
+        periodAmount: 1n,
+        periodDuration: DAY,
+        expiry: 2_000_000_000,
+        payees: [payee, address(2)],
+      }),
+    ).toThrow(/agent key cannot be a payee/)
+  })
 
   async function refused(permissionContext: Hex, payTo: Address, amount: bigint): Promise<string> {
     const call = redeemTransferCall({ permissionContext, token: token.address, payTo, amount })

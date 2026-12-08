@@ -128,6 +128,9 @@ export function tgbpPaymentMiddleware({
   if (sessionKeys && token.family !== 'evm') {
     throw new TypeError('session keys pay on an EVM chain only')
   }
+  if (sessionKeys && token.network !== 'testnet') {
+    throw new TypeError(`session keys run on testnets only, not ${token.chain}`)
+  }
   if (facilitator === undefined && token.network !== 'testnet') {
     throw new TypeError(`tGBP on ${token.chain} is a mainnet token; pass a mainnet facilitator`)
   }

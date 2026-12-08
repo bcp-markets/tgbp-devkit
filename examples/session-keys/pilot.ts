@@ -135,6 +135,10 @@ export async function runPilot(options: PilotOptions): Promise<void> {
       () => 'none: the simulation passed',
       (error: unknown) => revertReason(error),
     )
+    // Broadcast only a payment the chain is about to refuse for the expected reason.
+    if (!reason.includes(expected)) {
+      throw new Error(`FAIL: expected a revert with ${expected}, simulated ${reason}`)
+    }
     const hash = await gas.sendTransaction({
       account: gas.account as NonNullable<WalletClient['account']>,
       chain: gas.chain,
@@ -142,14 +146,15 @@ export async function runPilot(options: PilotOptions): Promise<void> {
       gas: ERC7710_SETTLE_GAS,
     })
     const receipt = await publicClient.waitForTransactionReceipt({ hash })
-    if (receipt.status !== 'reverted' || !reason.includes(expected)) {
+    // A revert that used all its gas ran out of it, which is not the refusal simulated.
+    if (receipt.status !== 'reverted' || receipt.gasUsed >= ERC7710_SETTLE_GAS) {
       throw new Error(
-        `FAIL: expected a revert with ${expected}, got ${receipt.status} (${reason}), tx ${tx(hash)}`,
+        `FAIL: expected a revert with ${expected}, got ${receipt.status} using ${receipt.gasUsed} gas, tx ${tx(hash)}`,
       )
     }
     return `reverted with ${expected}, tx ${tx(hash)}`
   }
-  const signed = async (grantOf: SessionPermission, amount: bigint) =>
+  const signed = async (grantOf: SessionPermission, amount: bigint, validUntil?: number) =>
     (
       await signPaymentDelegation({
         walletClient: agent,
@@ -157,7 +162,7 @@ export async function runPilot(options: PilotOptions): Promise<void> {
         permission: grantOf,
         payTo: payee,
         amount,
-        validUntil: (await now()) + 600,
+        validUntil: validUntil ?? (await now()) + 600,
       })
     ).permissionContext
 
@@ -169,7 +174,8 @@ export async function runPilot(options: PilotOptions): Promise<void> {
   )
 
   const shortLived = await grant((await now()) + 30)
-  const late = await signed(shortLived, tgbp('0.01'))
+  // The payment outlives the grant, so only the grant's expiry can refuse it.
+  const late = await signed(shortLived, tgbp('0.01'), expiryOf(shortLived) + 86_400)
   await options.waitUntil(expiryOf(shortLived))
   log(
     `PASS after the expiry: ${await redeemOnChain(late, payee, tgbp('0.01'), 'TimestampEnforcer:expired-delegation')}`,
@@ -217,12 +223,15 @@ async function payThroughSeller(
     }),
   )
   app.get('/quote', (_req, res) => res.json({ quote: 'paid' }))
-  const server = app.listen(0, '127.0.0.1')
-  await new Promise((resolve) => server.once('listening', resolve))
-  const { port } = server.address() as { port: number }
-  const url = `http://127.0.0.1:${port}`
   const dir = await mkdtemp(join(tmpdir(), 'tgbp-session-pilot-'))
+  const server = app.listen(0, '127.0.0.1')
   try {
+    await new Promise((resolve, reject) => {
+      server.once('listening', resolve)
+      server.once('error', reject)
+    })
+    const { port } = server.address() as { port: number }
+    const url = `http://127.0.0.1:${port}`
     const guard = createSpendGuard({
       policy: {
         version: 1,

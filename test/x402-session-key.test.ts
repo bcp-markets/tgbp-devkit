@@ -2,7 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { FacilitatorClient } from '@x402/core/server'
-import { toFacilitatorEvmSigner } from '@x402/evm'
+import { type FacilitatorEvmSigner, toFacilitatorEvmSigner } from '@x402/evm'
+import { ExactEvmScheme } from '@x402/evm/exact/facilitator'
 import express from 'express'
 import { type Address, parseUnits, type WalletClient } from 'viem'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -28,6 +29,7 @@ import {
 import type { EvmTokenDeployment } from '../src/registry/index.js'
 import { createTgbpPaymentFetch } from '../src/x402/client.js'
 import { tgbpPaymentMiddleware } from '../src/x402/server.js'
+import { Erc7710FacilitatorScheme } from '../src/x402/session-key.js'
 import { type SessionChain, startSessionChain } from './session-chain.js'
 import { serve } from './x402-fakes.js'
 
@@ -57,6 +59,7 @@ describe('x402 through a session key', () => {
   let payee: Address
   let agentWallet: WalletClient
   let facilitator: ReturnType<typeof createTgbpFacilitator>
+  let signer: FacilitatorEvmSigner
 
   const policy = (): SpendPolicy => ({
     version: 1,
@@ -109,7 +112,7 @@ describe('x402 through a session key', () => {
 
     const gas = chain.wallet(3)
     const gasAccount = gas.account as NonNullable<WalletClient['account']>
-    const signer = toFacilitatorEvmSigner({
+    signer = toFacilitatorEvmSigner({
       address: gasAccount.address,
       readContract: (args) => chain.publicClient.readContract(args as never),
       verifyTypedData: (args) => chain.publicClient.verifyTypedData(args as never),
@@ -203,6 +206,17 @@ describe('x402 through a session key', () => {
         guard: createSpendGuard({ policy: policy(), ledgerPath: join(dir, 'sk.jsonl') }),
       }),
     ).toThrow(/pass sessionPermission/)
+    const sessionFetch = (changes: { token?: EvmTokenDeployment; from?: Address }) =>
+      createTgbpPaymentFetch({
+        publicClient: chain.publicClient,
+        walletClient: agentWallet,
+        maxPencePerRequest: 10,
+        token: changes.token ?? token,
+        guard: createSpendGuard({ policy: policy(), ledgerPath: join(dir, 'sk.jsonl') }),
+        sessionPermission: { ...permission, from: changes.from ?? permission.from },
+      })
+    expect(() => sessionFetch({ token: { ...token, network: 'mainnet' } })).toThrow(/testnets only/)
+    expect(() => sessionFetch({ from: payee })).toThrow(/not .*its grantor/)
   })
 
   /** An erc7710 payment for `amount` to the payee, as the facilitator receives it. */
@@ -253,6 +267,19 @@ describe('x402 through a session key', () => {
     )
     expect(foreign.invalidMessage).toMatch(/not a Delegation Framework enforcer/)
 
+    const reusable = await verify(
+      await payment(1n, (p) => {
+        const chainOf = decodePermissionContext(p.permissionContext as `0x${string}`)
+        const [leaf] = chainOf
+        if (leaf)
+          leaf.caveats = leaf.caveats.filter(
+            (c) => !c.terms.endsWith('01') || c.terms.length !== 66,
+          )
+        p.permissionContext = encodePermissionContext(chainOf)
+      }),
+    )
+    expect(reusable.invalidMessage).toMatch(/not limited to one call/)
+
     const delegator = await verify(
       await payment(1n, (p) => {
         p.delegator = payee
@@ -262,9 +289,46 @@ describe('x402 through a session key', () => {
 
     const over = await verify(await payment(tgbp('1')))
     expect(over).toMatchObject({ isValid: false, invalidReason: 'erc7710_redeem_refused' })
+    expect(over.invalidMessage).toMatch(/transfer-amount-exceeded/)
+
+    const paid = await payment(1n)
+    const otherToken = await facilitator.verify(paid.paymentPayload, {
+      ...paid.requirements,
+      asset: payee,
+    })
+    expect(otherToken.invalidMessage).toMatch(/settles .* only/)
+    for (const amount of ['0', '1.5', '']) {
+      const odd = await facilitator.verify(paid.paymentPayload, { ...paid.requirements, amount })
+      expect(odd.invalidMessage).toMatch(/whole number of base units above zero/)
+    }
 
     const fine = await verify(await payment(1n))
     expect(fine).toEqual({ isValid: true, payer: owner })
+  })
+
+  it('facilitator: a redemption it broadcast but could not confirm settles on the retry', async () => {
+    let timeouts = 1
+    const flaky: FacilitatorEvmSigner = {
+      ...signer,
+      waitForTransactionReceipt: async (args) => {
+        if (timeouts-- > 0) throw new Error('timed out waiting for the receipt')
+        return signer.waitForTransactionReceipt(args)
+      },
+    }
+    const scheme = new Erc7710FacilitatorScheme(
+      flaky,
+      new ExactEvmScheme(flaky),
+      token.address,
+      new StoragePendingSettlements(memoryStorage()),
+    )
+    const paid = await payment(1n)
+    const before = await chain.balanceOf(token, payee)
+    const first = await scheme.settle(paid.paymentPayload, paid.requirements)
+    expect(first).toMatchObject({ success: false, errorReason: 'settlement_pending' })
+    expect(first.transaction).toMatch(/^0x[0-9a-f]{64}$/)
+    const retry = await scheme.settle(paid.paymentPayload, paid.requirements)
+    expect(retry).toMatchObject({ success: true, transaction: first.transaction, payer: owner })
+    expect(await chain.balanceOf(token, payee)).toBe(before + 1n)
   })
 
   it('refuses to pay once the owner revokes the permission', async () => {

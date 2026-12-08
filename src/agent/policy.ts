@@ -15,9 +15,9 @@ export type SpendAction = (typeof SPEND_ACTIONS)[number]
 
 /**
  * Who holds the key that signs payments, and so who enforces the limits beyond this guard:
- * `local`, a key on the agent's machine; `custodial`, a signer that a custody provider's policy
- * engine controls; `session-key`, a key the owner's smart account delegated to, under caps the
- * chain enforces. The guard runs in every mode.
+ * `local`, a key on the agent's machine; `custodial`, a signer a custody service runs, which the
+ * caller passes as the wallet client (the kit ships none); `session-key`, a key the owner's smart
+ * account delegated to, under caps the chain enforces. The guard runs in every mode.
  */
 export const SIGNING_MODES = ['local', 'custodial', 'session-key'] as const
 export type SigningMode = (typeof SIGNING_MODES)[number]

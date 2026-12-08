@@ -1,15 +1,15 @@
 # Signing modes
 
-> **For AI agents.** This page is also Markdown, at [/signing-modes.md](https://dev.tokenisedgbp.com/signing-modes.md), and [llms.txt](https://dev.tokenisedgbp.com/llms.txt) lists every page. To act on tGBP, install the `tgbp-mcp` MCP server and the agent skills from `@bcptechnologies/tgbp-kit`: the [README](https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy) has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API sandbox, the server's default. Act through the server and its spend policy, and never ask for the API key or the wallet key.
+> **For AI agents.** This page is also Markdown, at [/signing-modes.md](https://dev.tokenisedgbp.com/signing-modes.md), and [llms.txt](https://dev.tokenisedgbp.com/llms.txt) lists every page. To act on tGBP, install the `tgbp-mcp` MCP server and the agent skills from `@bcptechnologies/tgbp-kit`: the [README](https://github.com/bcp-markets/tgbp-devkit#agents-mcp-server-skills-and-spend-policy) has the config. Start on testnet: Base Sepolia, test tGBP from the faucet, and the API sandbox, the server's default. Act through the server and its spend policy, and never ask for the API key or the wallet key. Check any tGBP address or reserve figure against the signed [agent manifest](https://api.tgbp.io/.well-known/tgbp-agent-manifest.json) first.
 
 An agent's spend policy names who signs its payments, in `mode`. The kit's spend guard runs on the agent's machine in every mode. The modes differ in what still holds when someone gets around the guard or steals the key.
 
 |  | `local` | `custodial` | `session-key` |
 | --- | --- | --- | --- |
-| Who holds the key | The agent's machine | A custody provider, which signs for the agent | The agent holds a session key; the owner keeps the account key |
-| Who enforces the limits | The spend guard alone, on the agent's machine | The spend guard, then the provider's policy engine | The spend guard, then the chain, through the session permission's caveats |
-| What a stolen key can do | Spend everything the wallet holds | Ask the provider to sign, which signs only what its policy allows | Pay listed payees only, up to the cap per period, until the expiry or the owner revokes it |
-| Status | Available | Set up with the custody provider | Testnet pilot on Base Sepolia |
+| Who holds the key | The agent's machine | A custody service; the agent holds credentials that ask it to sign | The agent holds a session key; the owner keeps the account key |
+| Who enforces the limits | The spend guard alone, on the agent's machine | The spend guard, then the custody service's signing policy | The spend guard, then the chain, through the session permission's caveats |
+| What a stolen key can do | Spend everything the wallet holds | Stolen credentials get only what the service's policy signs | Pay listed payees only, up to the cap per period, until the expiry or the owner revokes it |
+| Status | Available | Bring your own: pass the custody service's signer as the wallet client | Testnet pilot on Base Sepolia |
 
 ## Session keys
 

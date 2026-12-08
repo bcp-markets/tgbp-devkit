@@ -71,7 +71,7 @@ export type Facilitator = Pick<x402Facilitator, 'getSupported' | 'verify' | 'set
 /**
  * The x402 reference facilitator with the `exact`, `upto` and
  * `batch-settlement` schemes on the token's chain only, `exact` with the `erc7710` method that
- * session keys pay through, and the
+ * session keys pay through (testnets only), and the
  * `eip2612GasSponsoring` extension, which lets a payer with no ETH sign a
  * permit that the settlement submits for them. `exact` simulates before it
  * broadcasts, so a retry of a settled payment, whose Permit2 nonce is used,
@@ -88,13 +88,14 @@ export function createTgbpFacilitator(
   ),
 ): x402Facilitator {
   const network = x402Network(token)
+  const exact = new ExactEvmScheme(signer, { pendingSettlementStore, simulateInSettle: true })
   return new x402Facilitator()
     .register(
       network,
-      new Erc7710FacilitatorScheme(
-        signer,
-        new ExactEvmScheme(signer, { pendingSettlementStore, simulateInSettle: true }),
-      ),
+      // Session keys (ERC-7715/7710 Drafts) settle on testnets only.
+      token.network === 'testnet'
+        ? new Erc7710FacilitatorScheme(signer, exact, token.address, pendingSettlementStore)
+        : exact,
     )
     .register(network, new UptoEvmScheme(signer, { pendingSettlementStore }))
     .register(network, batch)

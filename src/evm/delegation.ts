@@ -162,6 +162,7 @@ export function sessionPermissionRequest({
   startTime = Math.floor(Date.now() / 1000),
   justification = 'Pay x402 sellers in tGBP',
 }: SessionPermissionParams): SessionPermissionRequest {
+  assertTestnet(token)
   const from = address(owner, 'owner')
   const to = address(agent, 'agent')
   if (from === to) throw new RangeError('the agent key must not be the owner account')
@@ -181,6 +182,8 @@ export function sessionPermissionRequest({
   const addresses = payees.map((payee) => address(payee, 'payee'))
   if (new Set(addresses).size !== addresses.length) throw new RangeError('payees repeat')
   if (addresses.includes(from)) throw new RangeError('the owner account cannot be a payee')
+  // A stolen session key could otherwise pay itself the whole cap each period.
+  if (addresses.includes(to)) throw new RangeError('the agent key cannot be a payee')
   return {
     chainId: numberToHex(token.chainId),
     from,
@@ -400,6 +403,47 @@ export interface SessionPermissionState {
 }
 
 /** Reads what the chain will let the agent pay now under the permission. */
+/**
+ * Checks a session permission before any payment uses it: it decodes as a kit grant of `token`,
+ * on a testnet, whose root delegator is `from` and whose delegate is `to`. Throws a TypeError
+ * naming what is wrong.
+ */
+export function assertSessionPermission(
+  token: EvmTokenDeployment,
+  permission: SessionPermission,
+): void {
+  assertTestnet(token)
+  let root: Delegation
+  let terms: PermissionTerms
+  try {
+    root = ownerDelegation(permission)
+    terms = rootTerms(root)
+  } catch (cause) {
+    throw new TypeError(
+      `the session permission is malformed: ${cause instanceof Error ? cause.message : cause}`,
+      { cause },
+    )
+  }
+  if (terms.token !== getAddress(token.address)) {
+    throw new TypeError(
+      `the session permission is for ${terms.token}, not tGBP at ${token.address}`,
+    )
+  }
+  if (!isAddress(permission.from) || getAddress(permission.from) !== root.delegator) {
+    throw new TypeError(`the session permission's from is not ${root.delegator}, its grantor`)
+  }
+  if (!isAddress(permission.to) || getAddress(permission.to) !== root.delegate) {
+    throw new TypeError(`the session permission's to is not ${root.delegate}, its session key`)
+  }
+}
+
+/** ERC-7715 and ERC-7710 are Drafts, and the kit checks the framework on testnets only. */
+function assertTestnet(token: EvmTokenDeployment): void {
+  if (token.network !== 'testnet') {
+    throw new RangeError(`session keys run on testnets only, not ${token.chain}`)
+  }
+}
+
 export async function readSessionPermission(
   publicClient: PublicClient,
   token: EvmTokenDeployment,
