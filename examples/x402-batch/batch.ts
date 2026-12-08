@@ -50,6 +50,7 @@ import {
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { type SellerLimits, TgbpBatchSettlementScheme } from '../../facilitator/worker/batch.js'
+import { AgentCredentials, credentialIssuer } from '../../facilitator/worker/credential.js'
 import {
   createTgbpFacilitator,
   type FacilitatorStorage,
@@ -302,6 +303,8 @@ async function main(): Promise<void> {
     authToken,
     token,
     serialize,
+    // The demo's payments carry no agent credential, so none is ever checked.
+    credentials: new AgentCredentials(credentialIssuer(undefined, token.network === 'mainnet')),
     settled: {
       get: async (key) => settled.get(key),
       set: async (key, result) => {
