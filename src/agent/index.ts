@@ -19,6 +19,7 @@ export {
   RevocationList,
   verifyAgentCredential,
 } from './credential.js'
+export type { DecisionInputs } from './decision.js'
 export * from './guard.js'
 export {
   type LedgerCredential,
@@ -62,6 +63,7 @@ export {
   type ReceiptLedgerRecord,
   type ReceiptOutcome,
   type ReceiptRecord,
+  type RulesRecord,
   receiptKeyId,
   spendPolicyHash,
   verifyLedger,

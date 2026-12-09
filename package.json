@@ -73,7 +73,8 @@
   },
   "bin": {
     "tgbp-mcp": "dist/mcp/cli.js",
-    "tgbp-faucet": "dist/faucet/cli.js"
+    "tgbp-faucet": "dist/faucet/cli.js",
+    "tgbp-receipts": "dist/agent/receipts-cli.js"
   },
   "sideEffects": false,
   "scripts": {

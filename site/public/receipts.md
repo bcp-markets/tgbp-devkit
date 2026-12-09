@@ -41,12 +41,25 @@ import { ReceiptLedger, verifyLedger } from '@bcptechnologies/tgbp-kit/agent'
 
 const publicKey = await receipts.publicKey() // share this, never the key file
 const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', publicKey)
-// { ok: true, records: 4, head: '…' } or { ok: false, line: 3, problem: '…' }
+// { ok: true, records: 5, head: '…', rerun: 2, notRerun: 0 } or { ok: false, line: 3, problem: '…' }
 ```
 
 Lines removed from the end leave a shorter chain that still verifies. Keep the `head` from an earlier check, or a receipt id and signature the tool returned, to catch that.
 
 A missing file verifies as empty, so compare `records` and `head` with values you kept. The kit refuses to add to a receipt ledger with a line it cannot read or a line signed by another key, and refuses to make a new key for a ledger that already holds records. Either way every payment is refused with `rule: "receipts"`. To go on, move the ledger aside, keep it as evidence, and let the kit start a new one.
+
+## Re-run every decision
+
+The ledger stores each spend policy once, in a signed `rules` record before the first receipt decided under it. The record's `policy_hash` is the policy's SHA-256, and serves as its version: each receipt names it in `authority.policy_hash`. Each receipt's `inputs` record what the guard decided from beyond the policy and the request.
+
+`verifyLedger` checks that each stored policy hashes to its version. Then it re-runs every decision, refused or allowed, on its inputs under the policy it names: the payee screen first, then each of the guard's checks in the guard's order. It names the first receipt whose recorded outcome or rule differs, and counts the decisions it re-ran in `rerun`; `records` counts every line, rule sets and outcomes included. It also checks that each receipt's `inputs.amount` is its `payment_amount`. It reads only the ledger file and the public key, with no network. The same check runs from a shell, and exits 1 naming the line:
+
+```
+openssl pkey -in spend-policy.json.receipt-key.pem -pubout -out receipt-key.pub.pem
+npx -p @bcptechnologies/tgbp-kit tgbp-receipts verify spend-policy.ledger.jsonl.receipts.jsonl receipt-key.pub.pem
+```
+
+A re-run takes the recorded inputs as given: it proves each decision follows from its policy and inputs, not that the inputs are true. A receipt written by version 1 of the format names no stored policy, and one decided by a guard of your own records no inputs. Neither can be re-run, so `notRerun` counts them.
 
 ## The fields, and Mastercard Verifiable Intent
 
@@ -67,6 +80,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `payment_amount.currency` | Always `GBP`. | `payment_amount.currency`. |
 | `url` | The URL paid for, without credentials, query or fragment. | None. The closest are `payee.website` and `line_items`. |
 | `reason` | Why the agent said it was paying. | None. The closest is `prompt_summary`. |
+| `inputs` | What the spend guard decided from, so the decision can be re-run: the `chain`, the `amount` in pounds, when it last checked the expiry (`checked_at`), what the spend ledger held (`spent_today`, `category_spent`, `payments_last_minute`, `paid_service_before`), the owner's answer (`approved`), the credential's status (`credential`), a mandate's refusal (`mandate_refusal`) and a ledger failure (`ledger_error`). A field is absent when the guard decided before reading it. | None. |
 | `screening` | The tGBP API's screen of the payee before the decision: its `verdict` (`low`, `medium`, `high` or `ofac`) with the risk score, direct hit, sanctions designations and screen time; `skipped` with `reason: "testnet"`; or `unavailable` with the error and whether the policy `allowed` the payment. A payment refused for its payee names `payeeRiskThreshold` or `allowUnscreenedPayee` in `authority.rule`. | None. |
 | `outcome` | `refused` or `authorized` on the receipt, and `settled`, `failed` or `unconfirmed` on its outcome record. | None. |
 | `transaction_id` | On a settled outcome, the transaction hash, as the server reported it. | `transaction_id`. |

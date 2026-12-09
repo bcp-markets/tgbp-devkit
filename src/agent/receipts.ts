@@ -9,6 +9,11 @@
  * leaves a shorter chain that still verifies: compare its `head` with one you
  * kept to catch that.
  *
+ * Each spend policy a receipt was decided under is stored once, in a `rules`
+ * record before its first receipt, with its SHA-256 as its version. Each
+ * receipt names that version and the inputs the guard decided from, so
+ * `verifyLedger` re-runs every decision and names the first that differs.
+ *
  * The kit makes the signing key the first time it writes a receipt, and keeps
  * it in `keyPath`. Anyone who can read that file can sign receipts, so keep it
  * as private as the wallet key.
@@ -26,6 +31,8 @@ import {
 import { link, open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
+import { parseAmount } from '../amount.js'
+import { type DecisionInputs, rerunDecision } from './decision.js'
 import {
   appendSynced,
   LOCK_WAIT_MS,
@@ -34,9 +41,12 @@ import {
   withFileLock,
 } from './ledger.js'
 import type { MandateRef } from './mandates.js'
-import type { SpendPolicy } from './policy.js'
+import { POLICY_DECIMALS, parseSpendPolicy, type SpendPolicy } from './policy.js'
 
-export const RECEIPT_VERSION = 1
+/** The version of the records the kit writes. It still reads version 1, which has no rule sets. */
+export const RECEIPT_VERSION = 2
+
+type RecordVersion = 1 | typeof RECEIPT_VERSION
 
 /**
  * How a payment ended: `refused` by the spend guard; once allowed, `settled`, `failed`, or
@@ -45,7 +55,10 @@ export const RECEIPT_VERSION = 1
 export type ReceiptOutcome = 'settled' | 'refused' | 'failed' | 'unconfirmed'
 
 export interface ReceiptAuthority {
-  /** The SHA-256 of the spend policy the guard applied, from `spendPolicyHash`. */
+  /**
+   * The SHA-256 of the spend policy the guard applied, from `spendPolicyHash`: the version of
+   * the rule set a `rules` record stores.
+   */
   policy_hash: string
   /**
    * The rule that decided. A refusal names the rule that refused it. An
@@ -65,7 +78,7 @@ export interface ReceiptAuthority {
 
 /** What the kit decided about one payment, written before anything is signed. */
 export interface ReceiptRecord {
-  v: typeof RECEIPT_VERSION
+  v: RecordVersion
   type: 'receipt'
   id: string
   /** When it was written, in seconds since the epoch. */
@@ -87,6 +100,11 @@ export interface ReceiptRecord {
   reason: string
   /** The payee screen the x402 client ran before the decision. Absent on receipts written before it screened. */
   screening?: PayeeScreening
+  /**
+   * What the spend guard decided from, beyond the rule set and the fields above, so the decision
+   * can be re-run. Absent on version 1 receipts, on a payee refusal, and under a guard of your own.
+   */
+  inputs?: DecisionInputs
   /** `authorized` until an outcome record follows; `refused` is final. */
   outcome: 'authorized' | 'refused'
   /** The signing key's id, from `receiptKeyId`. */
@@ -99,7 +117,7 @@ export interface ReceiptRecord {
 
 /** How an allowed payment ended, linked to its receipt by `receipt`. */
 export interface OutcomeRecord {
-  v: typeof RECEIPT_VERSION
+  v: RecordVersion
   type: 'outcome'
   id: string
   /** The receipt this outcome closes. */
@@ -126,7 +144,21 @@ export interface OutcomeRecord {
   sig: string
 }
 
-export type ReceiptLedgerRecord = ReceiptRecord | OutcomeRecord
+/** A spend policy receipts were decided under, stored once, before the first receipt that names it. */
+export interface RulesRecord {
+  v: typeof RECEIPT_VERSION
+  type: 'rules'
+  id: string
+  iat: number
+  /** The rule set's version: its SHA-256, from `spendPolicyHash`. */
+  policy_hash: string
+  policy: SpendPolicy
+  kid: string
+  prev_hash: string | null
+  sig: string
+}
+
+export type ReceiptLedgerRecord = ReceiptRecord | OutcomeRecord | RulesRecord
 
 /** A receipt with its outcome record folded in. */
 export interface Receipt extends Omit<ReceiptRecord, 'outcome'> {
@@ -154,6 +186,13 @@ export type LedgerVerification =
       records: number
       /** The hash of its last line, or null when it is empty. Keep it to catch a truncation later. */
       head: string | null
+      /** How many receipts' decisions were re-run under their rule sets, and matched. */
+      rerun: number
+      /**
+       * How many receipts could not be re-run: version 1 receipts, which name no stored rule set,
+       * and receipts a guard of your own decided, which record no inputs.
+       */
+      notRerun: number
     }
   | {
       ok: false
@@ -209,9 +248,30 @@ export class ReceiptLedger {
     })
   }
 
-  /** Writes a receipt and resolves with the signed record once it is synced to disk. */
-  async recordReceipt(fields: ReceiptFields): Promise<ReceiptRecord> {
-    return this.append<ReceiptRecord>('receipt', fields, () => undefined)
+  /**
+   * Writes a receipt and resolves with the signed record once it is synced to disk. `policy` is
+   * the spend policy it was decided under. The first receipt under a policy stores it, in a
+   * `rules` record just before the receipt. Throws if `fields.authority.policy_hash` is not
+   * `policy`'s hash.
+   */
+  async recordReceipt(fields: ReceiptFields, policy: SpendPolicy): Promise<ReceiptRecord> {
+    const hash = fields.authority.policy_hash
+    // Stored as verifyLedger reads it back, so a rule set it writes always verifies.
+    const parsed = parseSpendPolicy(policy)
+    if (spendPolicyHash(parsed) !== hash) {
+      throw new Error(`the receipt names rule set ${hash}, which is not the policy given`)
+    }
+    return this.append<ReceiptRecord>((records) => {
+      const stored = records.some(
+        (record) => record.type === 'rules' && record.policy_hash === hash,
+      )
+      return [
+        ...(stored
+          ? []
+          : [{ type: 'rules' as const, fields: { policy_hash: hash, policy: parsed } }]),
+        { type: 'receipt', fields },
+      ]
+    })
   }
 
   /**
@@ -219,15 +279,15 @@ export class ReceiptLedger {
    * not an allowed receipt in this ledger, or already has an outcome.
    */
   async recordOutcome(fields: OutcomeFields): Promise<OutcomeRecord> {
-    return this.append<OutcomeRecord>('outcome', fields, (records) => {
+    return this.append<OutcomeRecord>((records) => {
       const receipt = records.find((record) => record.id === fields.receipt)
       if (receipt?.type !== 'receipt' || receipt.outcome !== 'authorized') {
-        return `${fields.receipt} is not an allowed receipt in ${this.path}`
+        throw new Error(`${fields.receipt} is not an allowed receipt in ${this.path}`)
       }
       if (records.some((record) => record.type === 'outcome' && record.receipt === receipt.id)) {
-        return `${fields.receipt} already has an outcome`
+        throw new Error(`${fields.receipt} already has an outcome`)
       }
-      return undefined
+      return [{ type: 'outcome', fields }]
     })
   }
 
@@ -277,10 +337,14 @@ export class ReceiptLedger {
     return this.key
   }
 
+  /**
+   * Signs the records `build` returns for the ledger as it stands, each chained to the one before,
+   * appends them in one write, and resolves with the last. `build` throws to refuse.
+   */
   private async append<T extends ReceiptLedgerRecord>(
-    type: T['type'],
-    fields: Unsigned<T>,
-    refuse: (records: ReceiptLedgerRecord[]) => string | undefined,
+    build: (
+      records: ReceiptLedgerRecord[],
+    ) => { type: ReceiptLedgerRecord['type']; fields: object }[],
   ): Promise<T> {
     const key = await this.privateKey()
     const kid = receiptKeyId(key)
@@ -288,21 +352,24 @@ export class ReceiptLedger {
       // Parsing every line refuses to extend a ledger whose last line is torn or corrupt.
       const lines = parseLines(await readLedger(this.path), this.path)
       assertOneKey(lines, kid, this.keyPath)
-      const refusal = refuse(lines.map(({ record }) => record))
-      if (refusal !== undefined) throw new Error(refusal)
-      const last = lines.at(-1)
-      const body = {
-        v: RECEIPT_VERSION,
-        type,
-        id: randomUUID(),
-        iat: Math.floor(this.now().getTime() / 1000),
-        ...fields,
-        kid,
-        prev_hash: last ? lineHash(last.text) : null,
-      }
-      const record = { ...body, sig: signBody(body, key) } as unknown as T
-      await appendSynced(this.path, `${JSON.stringify(record)}\n`)
-      return record
+      let prev = lines.at(-1)?.text
+      const iat = Math.floor(this.now().getTime() / 1000)
+      const written = build(lines.map(({ record }) => record)).map(({ type, fields }) => {
+        const body = {
+          v: RECEIPT_VERSION,
+          type,
+          id: randomUUID(),
+          iat,
+          ...fields,
+          kid,
+          prev_hash: prev === undefined ? null : lineHash(prev),
+        }
+        const text = JSON.stringify({ ...body, sig: signBody(body, key) })
+        prev = text
+        return text
+      })
+      await appendSynced(this.path, written.map((text) => `${text}\n`).join(''))
+      return JSON.parse(written.at(-1) as string) as T
     })
   }
 }
@@ -310,7 +377,11 @@ export class ReceiptLedger {
 /**
  * Checks every line of the receipt ledger at `path` against `publicKey`: its
  * signature, its link to the line before, and that each outcome closes one
- * earlier allowed receipt. A missing file verifies as empty.
+ * earlier allowed receipt. It checks that each stored rule set hashes to its
+ * version, then re-runs each receipt's decision on its recorded inputs under
+ * the rule set it names, and names the first receipt whose recorded decision
+ * differs. It reads only the file and the key. A missing file verifies as
+ * empty.
  */
 export async function verifyLedger(
   path: string,
@@ -321,8 +392,12 @@ export async function verifyLedger(
   const text = await readLedger(path)
   const seen = new Map<string, ReceiptLedgerRecord>()
   const closed = new Set<string>()
+  const ruleSets = new Map<string, SpendPolicy>()
   let prev: string | null = null
   let count = 0
+  let rerun = 0
+  let notRerun = 0
+  let rulesSeen = false
   for (const [index, lineText] of text.split('\n').entries()) {
     if (lineText.trim() === '') continue
     const line = index + 1
@@ -347,6 +422,71 @@ export async function verifyLedger(
     const { sig, ...body } = record
     if (!verifySignature(body, sig, key)) return fail('its signature does not match its contents')
     if (seen.has(record.id)) return fail(`its id ${record.id} appears twice`)
+    if (record.type === 'rules') {
+      if (ruleSets.has(record.policy_hash)) {
+        return fail(`its rule set ${record.policy_hash} is stored twice`)
+      }
+      if (spendPolicyHash(record.policy) !== record.policy_hash) {
+        return fail(`its rule set does not hash to its version ${record.policy_hash}`)
+      }
+      let policy: SpendPolicy
+      try {
+        policy = parseSpendPolicy(record.policy)
+      } catch (error) {
+        return fail(`this kit cannot read its rule set: ${(error as Error).message}`)
+      }
+      // The re-run decides by the parsed policy, so it must be the policy the version names.
+      if (spendPolicyHash(policy) !== record.policy_hash) {
+        return fail(`this kit reads its rule set as another policy than ${record.policy_hash}`)
+      }
+      ruleSets.set(record.policy_hash, policy)
+      rulesSeen = true
+    }
+    if (record.type === 'receipt' && record.v === 1) {
+      // The kit writes no version 1 receipt after a rule set, so one there escapes the re-run.
+      if (rulesSeen) return fail('it is a version 1 receipt after a rule set')
+      notRerun += 1
+    }
+    if (record.type === 'receipt' && record.v !== 1) {
+      const hash = record.authority.policy_hash
+      const policy = ruleSets.get(hash)
+      if (!policy) return fail(`its rule set ${hash} is not stored on an earlier line`)
+      const pounds = record.inputs?.amount
+      if (pounds !== undefined && !samePrice(pounds, record.payment_amount?.amount)) {
+        return fail('its inputs.amount is not its payment_amount, or is not above zero')
+      }
+      // The x402 client screens every payee before the guard, so the kit never writes one without.
+      if (record.inputs !== undefined && record.screening === undefined) {
+        return fail("it records the guard's inputs but no payee screen")
+      }
+      let decision: ReturnType<typeof rerunDecision>
+      try {
+        decision = rerunDecision(policy, record)
+      } catch (error) {
+        return fail(`its decision cannot be re-run: ${(error as Error).message}`)
+      }
+      if ('missing' in decision) {
+        if (decision.missing !== 'inputs') {
+          return fail(`its inputs lack ${decision.missing}, so its decision cannot be re-run`)
+        }
+        // A payee refusal needs no inputs, so one the re-run's screen lets through differs.
+        if (PAYEE_RULES.includes(record.authority.rule)) {
+          return fail(
+            `it records refused by rule ${record.authority.rule}, and a re-run under rule set ${hash} screens the payee as allowed`,
+          )
+        }
+        // A guard of your own records no inputs, so there is nothing to re-run.
+        notRerun += 1
+      } else {
+        const recorded = record.outcome === 'refused' ? 'refused' : 'authorized'
+        if (decision.outcome !== recorded || decision.rule !== record.authority.rule) {
+          return fail(
+            `it records ${recorded} by rule ${record.authority.rule}, and a re-run under rule set ${hash} gives ${decision.outcome} by rule ${decision.rule}`,
+          )
+        }
+        rerun += 1
+      }
+    }
     if (record.type === 'outcome') {
       const receipt = seen.get(record.receipt)
       if (receipt?.type !== 'receipt' || receipt.outcome !== 'authorized') {
@@ -359,7 +499,7 @@ export async function verifyLedger(
     prev = lineHash(lineText)
     count += 1
   }
-  return { ok: true, records: count, head: prev }
+  return { ok: true, records: count, head: prev, rerun, notRerun }
 }
 
 /**
@@ -469,13 +609,23 @@ function parseRecord(line: string): ReceiptLedgerRecord {
   }
   const record = (value ?? {}) as Partial<ReceiptLedgerRecord>
   if (
-    record.v !== RECEIPT_VERSION ||
-    (record.type !== 'receipt' && record.type !== 'outcome') ||
+    (record.v !== 1 && record.v !== RECEIPT_VERSION) ||
+    (record.type !== 'receipt' && record.type !== 'outcome' && record.type !== 'rules') ||
     typeof record.id !== 'string' ||
     typeof record.kid !== 'string' ||
     typeof record.sig !== 'string' ||
     (record.prev_hash !== null && typeof record.prev_hash !== 'string') ||
-    (record.type === 'receipt' && !['authorized', 'refused'].includes(String(record.outcome))) ||
+    (record.type === 'receipt' &&
+      (!['authorized', 'refused'].includes(String(record.outcome)) ||
+        typeof record.authority?.policy_hash !== 'string' ||
+        typeof record.authority.rule !== 'string' ||
+        typeof record.payee?.id !== 'string' ||
+        typeof record.url !== 'string' ||
+        (record.inputs !== undefined && !isObject(record.inputs)))) ||
+    (record.type === 'rules' &&
+      (record.v !== RECEIPT_VERSION ||
+        typeof record.policy_hash !== 'string' ||
+        !isObject(record.policy))) ||
     (record.type === 'outcome' &&
       (typeof (record as OutcomeRecord).receipt !== 'string' ||
         !['settled', 'failed', 'unconfirmed'].includes(String(record.outcome))))
@@ -483,6 +633,24 @@ function parseRecord(line: string): ReceiptLedgerRecord {
     throw new Error('is not a receipt record')
   }
   return record as ReceiptLedgerRecord
+}
+
+/** The rules the x402 client refuses a payee by, before the guard runs. */
+const PAYEE_RULES: readonly string[] = ['payeeRiskThreshold', 'allowUnscreenedPayee']
+
+/** Whether `pounds` is more than zero and the same amount as `pence`. */
+function samePrice(pounds: unknown, pence: unknown): boolean {
+  if (typeof pounds !== 'string' || typeof pence !== 'string') return false
+  try {
+    const units = parseAmount(pounds, POLICY_DECIMALS)
+    return units > 0n && units * 100n === parseAmount(pence, POLICY_DECIMALS)
+  } catch {
+    return false
+  }
+}
+
+function isObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function signBody(body: object, key: KeyObject): string {

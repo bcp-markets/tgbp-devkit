@@ -122,7 +122,7 @@ console.log(receipt) // { id, sig, outcomeSig }, or { id, sig, outcomeError }; u
 
 const publicKey = await receipts.publicKey() // share this, never the key file
 const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', publicKey)
-// { ok: true, records: 4, head: '…' } or { ok: false, line: 3, problem: '…' }</code></pre>
+// { ok: true, records: 5, head: '…', rerun: 2, notRerun: 0 } or { ok: false, line: 3, problem: '…' }</code></pre>
     <p>
       Lines removed from the end leave a shorter chain that still verifies. Keep the
       <code>head</code> from an earlier check, or a receipt id and signature the tool returned,
@@ -135,6 +135,33 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
       already holds records. Either way every payment is refused
       with <code>rule: "receipts"</code>. To go on, move the ledger aside, keep it as evidence,
       and let the kit start a new one.
+    </p>
+
+    <h2>Re-run every decision</h2>
+    <p>
+      The ledger stores each spend policy once, in a signed <code>rules</code> record before the
+      first receipt decided under it. The record's <code>policy_hash</code> is the policy's
+      SHA-256, and serves as its version: each receipt names it in
+      <code>authority.policy_hash</code>. Each receipt's <code>inputs</code> record what the
+      guard decided from beyond the policy and the request.
+    </p>
+    <p>
+      <code>verifyLedger</code> checks that each stored policy hashes to its version. Then it
+      re-runs every decision, refused or allowed, on its inputs under the policy it names: the
+      payee screen first, then each of the guard's checks in the guard's order. It names the
+      first receipt whose recorded outcome or rule differs, and counts the decisions it re-ran
+      in <code>rerun</code>; <code>records</code> counts every line, rule sets and outcomes
+      included. It also checks that each receipt's <code>inputs.amount</code> is its
+      <code>payment_amount</code>. It reads only the ledger file and the public key, with no network.
+      The same check runs from a shell, and exits 1 naming the line:
+    </p>
+    <pre><code>openssl pkey -in spend-policy.json.receipt-key.pem -pubout -out receipt-key.pub.pem
+npx -p @bcptechnologies/tgbp-kit tgbp-receipts verify spend-policy.ledger.jsonl.receipts.jsonl receipt-key.pub.pem</code></pre>
+    <p>
+      A re-run takes the recorded inputs as given: it proves each decision follows from its
+      policy and inputs, not that the inputs are true. A receipt written by version 1 of the
+      format names no stored policy, and one decided by a guard of your own records no inputs.
+      Neither can be re-run, so <code>notRerun</code> counts them.
     </p>
 
     <h2>The fields, and Mastercard Verifiable Intent</h2>
@@ -163,6 +190,7 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
         <tr><td><code>payment_amount.currency</code></td><td>Always <code>GBP</code>.</td><td><code>payment_amount.currency</code>.</td></tr>
         <tr><td><code>url</code></td><td>The URL paid for, without credentials, query or fragment.</td><td>None. The closest are <code>payee.website</code> and <code>line_items</code>.</td></tr>
         <tr><td><code>reason</code></td><td>Why the agent said it was paying.</td><td>None. The closest is <code>prompt_summary</code>.</td></tr>
+        <tr><td><code>inputs</code></td><td>What the spend guard decided from, so the decision can be re-run: the <code>chain</code>, the <code>amount</code> in pounds, when it last checked the expiry (<code>checked_at</code>), what the spend ledger held (<code>spent_today</code>, <code>category_spent</code>, <code>payments_last_minute</code>, <code>paid_service_before</code>), the owner's answer (<code>approved</code>), the credential's status (<code>credential</code>), a mandate's refusal (<code>mandate_refusal</code>) and a ledger failure (<code>ledger_error</code>). A field is absent when the guard decided before reading it.</td><td>None.</td></tr>
         <tr><td><code>screening</code></td><td>The tGBP API's screen of the payee before the decision: its <code>verdict</code> (<code>low</code>, <code>medium</code>, <code>high</code> or <code>ofac</code>) with the risk score, direct hit, sanctions designations and screen time; <code>skipped</code> with <code>reason: "testnet"</code>; or <code>unavailable</code> with the error and whether the policy <code>allowed</code> the payment. A payment refused for its payee names <code>payeeRiskThreshold</code> or <code>allowUnscreenedPayee</code> in <code>authority.rule</code>.</td><td>None.</td></tr>
         <tr><td><code>outcome</code></td><td><code>refused</code> or <code>authorized</code> on the receipt, and <code>settled</code>, <code>failed</code> or <code>unconfirmed</code> on its outcome record.</td><td>None.</td></tr>
         <tr><td><code>transaction_id</code></td><td>On a settled outcome, the transaction hash, as the server reported it.</td><td><code>transaction_id</code>.</td></tr>
