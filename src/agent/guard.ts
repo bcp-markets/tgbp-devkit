@@ -531,7 +531,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       if (!approved) {
         throw denied(
           'firstPayment',
-          `approval required: the first payment to "${service.match}" needs the owner's approval, and none was given`,
+          `approval required: the first payment to "${service.match}" needs the owner's approval${inputs.payee_named === false ? ', since no mandate the person signed names its payee' : ''}, and none was given`,
           request,
           { service: service.match, ...(approverError ? { approverError } : {}) },
         )

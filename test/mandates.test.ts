@@ -698,6 +698,7 @@ describe('spend guard under a mandate', () => {
           'firstPayment',
         )
         expect(inputsOf(error), name).toMatchObject({ payee_named: false, approved: false })
+        expect(String(error), name).toMatch(/no mandate the person signed names its payee/)
         expect(no.asked.count, name).toBe(1)
 
         const yes = owner(true)
@@ -761,7 +762,7 @@ describe('spend guard under a mandate', () => {
         rule: 'mandate',
       })
       // A receipt that names no mandate had no mandate approve it.
-      expect(rerunDecision(policy(), receipt(inputs, null))).toEqual({ missing: 'approved' })
+      expect(() => rerunDecision(policy(), receipt(inputs, null))).toThrow(/names no mandate/)
       expect(
         rerunDecision(policy(), receipt({ ...inputs, payee_named: false, approved: false })),
       ).toEqual({ outcome: 'refused', rule: 'firstPayment' })

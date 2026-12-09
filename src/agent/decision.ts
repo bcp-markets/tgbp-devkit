@@ -251,7 +251,10 @@ export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun
   if (inputs.paid_service_before === undefined) return { missing: 'paid_service_before' }
   if (inputs.paid_service_before) return { outcome: 'authorized', rule: 'services' }
   // Only a payment made under a mandate can have a mandate approve it.
-  if (inputs.payee_named && receipt.authority?.mandate) {
+  if (inputs.payee_named && !receipt.authority?.mandate) {
+    throw new Error('its inputs.payee_named is set, but it names no mandate')
+  }
+  if (inputs.payee_named) {
     return { outcome: 'authorized', rule: 'mandate' }
   }
   if (inputs.approved === undefined) return { missing: 'approved' }

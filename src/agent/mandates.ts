@@ -193,8 +193,10 @@ export function namesPayee(mandates: readonly VerifiedMandate[], payee: string):
       if (ref.type === 'payment') return named(claims.payee)
       try {
         return named(jwtPayload(claims.checkout_jwt as string).merchant)
-      } catch {
-        return false
+      } catch (error) {
+        // A checkout the kit cannot read names nobody; anything else is a bug, so it throws.
+        if (error instanceof Refused) return false
+        throw error
       }
     }
     if (named(claims.payee)) return true
