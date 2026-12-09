@@ -177,17 +177,22 @@ export function authorityOf(mandates: readonly VerifiedMandate[]): MandateRef | 
 }
 
 /**
- * Whether a mandate the person signed names `payee`: an open mandate in `payment.allowed_payees`,
- * `checkout.allowed_merchants` or its preset `payee`, a closed one in its `payee` or its checkout's
- * merchant. Only a chain's first hop counts: the person signed it under a key the spend policy
- * trusts, and the agent signed every hop after it, so only the first shows what the person chose.
+ * The mandate the person signed that names `payee`, if any: an open mandate in
+ * `payment.allowed_payees`, `checkout.allowed_merchants` or an open Payment Mandate's preset
+ * `payee`, a closed one in its `payee` or its checkout's merchant. Only a chain's first hop counts:
+ * the person signed it under a key the spend policy trusts, and the agent signed every hop after
+ * it, so only the first shows what the person chose. It must expire, so it cannot stand in for the
+ * owner's approval for ever.
  */
-export function namesPayee(mandates: readonly VerifiedMandate[], payee: string): boolean {
+export function payeeNamedBy(
+  mandates: readonly VerifiedMandate[],
+  payee: string,
+): MandateRef | undefined {
   const named = (merchant: unknown) =>
     isRecord(merchant) && typeof merchant.id === 'string' && sameDestination(merchant.id, payee)
-  return mandates.some((mandate) => {
+  return mandates.find((mandate) => {
     const root = mandate.hops[0]
-    if (root === undefined) return false
+    if (root?.expires === undefined) return false
     const { claims, ref } = root
     if (ref.stage === 'closed') {
       if (ref.type === 'payment') return named(claims.payee)
@@ -199,14 +204,15 @@ export function namesPayee(mandates: readonly VerifiedMandate[], payee: string):
         throw error
       }
     }
-    if (named(claims.payee)) return true
+    // Only an open Payment Mandate's preset payee is checked against the payment.
+    if (ref.type === 'payment' && named(claims.payee)) return true
     return (claims.constraints as Record<string, unknown>[]).some(
       (constraint) =>
         (constraint.type === 'payment.allowed_payees' ||
           constraint.type === 'checkout.allowed_merchants') &&
         (constraint.allowed as unknown[]).some(named),
     )
-  })
+  })?.hops[0]?.ref
 }
 
 /** Every hop of every mandate, for the spend ledger. */

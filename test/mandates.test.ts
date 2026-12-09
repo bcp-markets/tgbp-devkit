@@ -76,6 +76,9 @@ function closedChain(pence = 5, claims: Record<string, unknown> = {}): string {
   return delegate(open, closedPayment(PAY_TO, pence, claims), agent)
 }
 
+/** An `exp` an hour from now, in seconds. */
+const hourFromNow = () => Math.floor(Date.now() / 1000) + 3600
+
 /** An open mandate's claims without the constraints that name its payees or merchants. */
 function unnamed(claims: Record<string, unknown>): Record<string, unknown> {
   const constraints = claims.constraints as Record<string, unknown>[]
@@ -655,10 +658,13 @@ describe('spend guard under a mandate', () => {
           "an open Payment Mandate's preset payee",
           unnamedPair({ payee: { id: PAY_TO, name: 'Quote API' } }),
         ],
-        ['a closed Payment Mandate the person signed', rootMandate(closedPayment(PAY_TO, 5), user)],
+        [
+          'a closed Payment Mandate the person signed',
+          rootMandate(closedPayment(PAY_TO, 5, { exp: hourFromNow() }), user),
+        ],
         [
           'a closed Checkout Mandate the person signed',
-          rootMandate(closedCheckout(PAY_TO, 5), user),
+          rootMandate({ ...closedCheckout(PAY_TO, 5), exp: hourFromNow() }, user),
         ],
       ]
       for (const [name, mandate] of cases) {
@@ -670,6 +676,7 @@ describe('spend guard under a mandate', () => {
           paid_service_before: false,
           payee_named: true,
         })
+        expect(inputsOf(entry)?.payee_named_by, name).toMatchObject({ hash: expect.any(String) })
         expect(inputsOf(entry), name).not.toHaveProperty('approved')
         expect(asked.count, name).toBe(0)
       }
@@ -690,6 +697,8 @@ describe('spend guard under a mandate', () => {
       const cases: [string, () => string[]][] = [
         ['a mandate naming no payee', () => unnamedPair()],
         ["a payee named only in the agent's closed mandates", () => closedPair(5, false)],
+        // A mandate with no exp never expires, so it never stands in for the owner.
+        ['a mandate that never expires', () => [rootMandate(closedPayment(PAY_TO, 5), user)]],
       ]
       for (const [name, mandate] of cases) {
         const no = owner(false)
@@ -750,6 +759,7 @@ describe('spend guard under a mandate', () => {
         payments_last_minute: 0,
         paid_service_before: false,
         payee_named: true,
+        payee_named_by: ref,
       }
       const receipt = (fields: DecisionInputs, mandate: typeof ref | null = ref) => ({
         payee: { id: PAY_TO },

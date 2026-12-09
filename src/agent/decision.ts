@@ -11,7 +11,12 @@
 import { formatAmount } from '../amount.js'
 import { refusePayee } from '../x402/screening.js'
 import type { SpendPolicyRule } from './guard.js'
-import { LEDGER_CREDENTIAL_STATUSES, type LedgerCredential, type PayeeScreening } from './ledger.js'
+import {
+  isMandateRef,
+  LEDGER_CREDENTIAL_STATUSES,
+  type LedgerCredential,
+  type PayeeScreening,
+} from './ledger.js'
 import type { MandateRef } from './mandates.js'
 import {
   matchService,
@@ -53,6 +58,8 @@ export interface DecisionInputs {
    * payee. When one does, the mandate approves the payment and nobody is asked.
    */
   payee_named?: boolean
+  /** The mandate that named the payee: the first SD-JWT of its chain, which the person signed. */
+  payee_named_by?: MandateRef
   /** The owner's answer on the first payment to a service. */
   approved?: boolean
 }
@@ -251,7 +258,7 @@ export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun
   if (inputs.paid_service_before === undefined) return { missing: 'paid_service_before' }
   if (inputs.paid_service_before) return { outcome: 'authorized', rule: 'services' }
   // Only a payment made under a mandate can have a mandate approve it.
-  if (inputs.payee_named && !receipt.authority?.mandate) {
+  if (inputs.payee_named && (!receipt.authority?.mandate || !inputs.payee_named_by)) {
     throw new Error('its inputs.payee_named is set, but it names no mandate')
   }
   if (inputs.payee_named) {
@@ -278,6 +285,7 @@ function malformedInput(inputs: DecisionInputs): keyof DecisionInputs | undefine
     ],
     ['paid_service_before', optional(inputs.paid_service_before, 'boolean')],
     ['payee_named', optional(inputs.payee_named, 'boolean')],
+    ['payee_named_by', inputs.payee_named_by === undefined || isMandateRef(inputs.payee_named_by)],
     ['approved', optional(inputs.approved, 'boolean')],
     ['ledger_error', inputs.ledger_error === undefined || inputs.ledger_error === true],
     [

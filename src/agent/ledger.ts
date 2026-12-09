@@ -305,7 +305,7 @@ export function sumDay(entries: LedgerEntry[], day: string): bigint {
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
 
-function isMandateRef(value: unknown): value is MandateRef {
+export function isMandateRef(value: unknown): value is MandateRef {
   const ref = value as Partial<MandateRef> | null
   return (
     typeof ref === 'object' &&

@@ -45,7 +45,7 @@ import {
   MAX_MANDATES,
   type MandateRef,
   mandateRefusal,
-  namesPayee,
+  payeeNamedBy,
   type VerifiedMandate,
   verifyMandate,
 } from './mandates.js'
@@ -501,8 +501,12 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       )
       // The person who signed the mandate, under a key the policy trusts, approved this payee.
       if (!inputs.paid_service_before && mandates.length > 0) {
-        inputs.payee_named = namesPayee(mandates, destination)
-        if (inputs.payee_named) firstPayment = 'mandate'
+        const namedBy = payeeNamedBy(mandates, destination)
+        inputs.payee_named = namedBy !== undefined
+        if (namedBy) {
+          inputs.payee_named_by = namedBy
+          firstPayment = 'mandate'
+        }
       }
     }
     if (

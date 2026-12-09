@@ -689,7 +689,10 @@ describe('createTgbpPaymentFetch', () => {
         receipts,
       })
       const mandate = rootMandate(
-        closedPayment(PAY_TO, 5, { transaction_id: 'quote-checkout' }),
+        closedPayment(PAY_TO, 5, {
+          transaction_id: 'quote-checkout',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
         user,
       )
       await fetchPaid(`${server.url}/quote`, undefined, { ...REASON, mandate })
