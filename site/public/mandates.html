@@ -135,7 +135,10 @@ console.log(paid.receipt)</code></pre>
     <p>
       To let an agent finish a task without asking the person at every payment, the person signs
       one open Payment Mandate for the task. AP2 v0.1 called this an Intent Mandate. v0.2 has no
-      such type: its open mandates do the same job. Give the mandate these constraints:
+      such type: it
+      <a href="https://ap2-protocol.org/ap2/specification/">defines two mandates</a>, and their
+      open forms do the same job. Give the mandate these
+      <a href="https://ap2-protocol.org/ap2/payment_mandate/">constraints</a>:
     </p>
     <ul>
       <li><code>payment.allowed_payees</code>: whom the agent may pay.</li>
@@ -156,8 +159,9 @@ console.log(paid.receipt)</code></pre>
   "exp": 1765300000
 }</code></pre>
     <p>
-      The guard counts the task's spend from the spend ledger, so a restarted agent cannot spend
-      the budget again. A payment past the budget, to another payee or after <code>exp</code> is
+      The guard counts every payment it allowed under the mandate from the spend ledger, so an
+      agent restarted on the same ledger cannot spend the budget again. A payment it allowed still counts if it then
+      fails to settle. A payment past the budget, to another payee or after <code>exp</code> is
       refused before it is signed, and <code>details.constraint</code> names the limit:
       <code>payment.budget</code>, <code>payment.allowed_payees</code> or <code>exp</code>. The
       spend policy still applies inside the mandate: the guard asks the owner once before the

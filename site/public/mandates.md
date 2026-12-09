@@ -74,7 +74,7 @@ Without a mandate, a payment works as before: the spend policy alone decides.
 
 ## One approval for a whole task
 
-To let an agent finish a task without asking the person at every payment, the person signs one open Payment Mandate for the task. AP2 v0.1 called this an Intent Mandate. v0.2 has no such type: its open mandates do the same job. Give the mandate these constraints:
+To let an agent finish a task without asking the person at every payment, the person signs one open Payment Mandate for the task. AP2 v0.1 called this an Intent Mandate. v0.2 has no such type: it [defines two mandates](https://ap2-protocol.org/ap2/specification/), and their open forms do the same job. Give the mandate these [constraints](https://ap2-protocol.org/ap2/payment_mandate/):
 
 - `payment.allowed_payees`: whom the agent may pay.
 - `payment.budget`: the most the task may spend, in pounds, across all its payments.
@@ -96,7 +96,7 @@ To let an agent finish a task without asking the person at every payment, the pe
 }
 ```
 
-The guard counts the task's spend from the spend ledger, so a restarted agent cannot spend the budget again. A payment past the budget, to another payee or after `exp` is refused before it is signed, and `details.constraint` names the limit: `payment.budget`, `payment.allowed_payees` or `exp`. The spend policy still applies inside the mandate: the guard asks the owner once before the first payment to a new service, as it does without a mandate. [`examples/intent-mandate`](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/intent-mandate) runs a 15p task on Base Sepolia: three 5p payments pass, and the fourth is refused.
+The guard counts every payment it allowed under the mandate from the spend ledger, so an agent restarted on the same ledger cannot spend the budget again. A payment it allowed still counts if it then fails to settle. A payment past the budget, to another payee or after `exp` is refused before it is signed, and `details.constraint` names the limit: `payment.budget`, `payment.allowed_payees` or `exp`. The spend policy still applies inside the mandate: the guard asks the owner once before the first payment to a new service, as it does without a mandate. [`examples/intent-mandate`](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/intent-mandate) runs a 15p task on Base Sepolia: three 5p payments pass, and the fourth is refused.
 
 ## What the kit checks
 

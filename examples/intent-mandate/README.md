@@ -6,12 +6,15 @@ needs, for 15 minutes.
 
 `run.ts` does this:
 
-1. It makes a fresh payer key in memory, and funds it with 20p of test tGBP.
+1. It makes a fresh payer key in memory, and the test tGBP faucet or your keystore funds it.
+   It waits for 20p.
 2. The person signs the open Payment Mandate and the open Checkout Mandate it references, with a
-   throwaway P-256 key. The spend policy trusts that key in `mandates.keys`.
+   throwaway P-256 key made by the kit's test helpers. The spend policy trusts that key in
+   `mandates.keys`. A real person signs in their own wallet, and the kit only verifies.
 3. It starts the [example seller](../x402-seller), which prices `GET /quote` at 5p.
 4. The agent pays for three quotes under the mandate. The guard asks the owner once, before the
-   first payment to the service, as its spend policy requires. The x402.org facilitator settles
+   first payment to the service, as its spend policy requires. The script says yes in the
+   owner's place. The x402.org facilitator settles
    each payment and pays the gas. The script checks each transfer on chain.
 5. The agent restarts with a new spend guard on the same ledger. It asks for a fourth quote, and
    the guard refuses it with `details.constraint` set to `payment.budget`. Nothing is signed.
@@ -30,6 +33,7 @@ With `--fund-from`, the keystore needs 20p of test tGBP and a little Base Sepoli
 one transfer. `npx -p @bcptechnologies/tgbp-kit tgbp-faucet <address>` sends test tGBP.
 
 The log goes to stdout and to `base-sepolia-run.log` in this folder, or to the path `--log` names.
+It shows the payee address and every transaction, so pay a test address you are happy to publish.
 Set `BASE_SEPOLIA_RPC_URL` to use your own RPC endpoint instead of `https://sepolia.base.org`.
 
 [Pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates) explains what the kit checks.

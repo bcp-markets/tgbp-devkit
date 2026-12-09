@@ -336,8 +336,9 @@ function checkConstraint(
     }
     case 'payment.budget': {
       // "the requested amount plus the total sum of amounts from previously closed Payment
-      // Mandates MUST be less than or equal to `max`" (payment_mandate page, "Budget"). The earlier
-      // amounts come from the spend ledger, so a new guard on the same ledger counts them too.
+      // Mandates MUST be less than or equal to `max`" (payment_mandate page, "Budget"). Each payment
+      // the guard allowed under this mandate counts as one of those, from the spend ledger, so a
+      // new guard on the same ledger counts them too.
       requireGbp(type, constraint.currency)
       const max = majorUnits(type, constraint.max as number)
       const spent = uses.reduce((total, use) => total + toPolicyUnits(use.amount), 0n)

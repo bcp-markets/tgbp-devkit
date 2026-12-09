@@ -78,8 +78,9 @@ const tgbpBalance = (owner: `0x${string}`) =>
     args: [owner],
   })
 
+/** Logs to stdout and the log file. An RPC URL can carry an API key, and the log is published. */
 function log(line: string): void {
-  const stamped = `${new Date().toISOString()} ${line}`
+  const stamped = `${new Date().toISOString()} ${line.replaceAll(rpcUrl, '<rpc url>')}`
   console.log(stamped)
   appendFileSync(logPath, `${stamped}\n`)
 }
@@ -92,9 +93,14 @@ function check(ok: boolean, message: string): void {
 async function waitForFunding(): Promise<void> {
   const fundFrom = values['fund-from']
   if (fundFrom === undefined) {
-    const drip = await requestTestTgbp({ address: account.address })
+    const drip = await requestTestTgbp({ address: account.address }).catch((cause: unknown) => {
+      const reason = cause instanceof Error ? cause.message : String(cause)
+      throw new Error(`${reason} Or rerun with --fund-from <foundry keystore account>.`, { cause })
+    })
     log(`Faucet sent ${drip.amount} test tGBP: ${drip.explorerUrl}`)
   } else {
+    // A value starting with "-" would reach cast as an option.
+    if (fundFrom.startsWith('-')) throw new Error('--fund-from takes a keystore account name')
     // stdin and stderr stay on the terminal, so cast can ask for the keystore password. The RPC
     // URL goes in the environment, so a URL with an API key stays out of `ps`.
     const sent = execFileSync(
@@ -105,13 +111,22 @@ async function waitForFunding(): Promise<void> {
         'transfer(address,uint256)',
         account.address,
         String(price * BigInt(PAYMENTS + 1)),
+        '--chain',
+        String(baseSepolia.id),
         '--account',
         fundFrom,
         '--json',
       ],
       { stdio: ['inherit', 'pipe', 'inherit'], env: { ...process.env, ETH_RPC_URL: rpcUrl } },
     )
-    const receipt = JSON.parse(sent.toString()) as { status?: unknown; transactionHash?: unknown }
+    let receipt: { status?: unknown; transactionHash?: unknown }
+    try {
+      receipt = JSON.parse(sent.toString())
+    } catch (cause) {
+      throw new Error(`cast send printed no JSON receipt; check the payer before re-running`, {
+        cause,
+      })
+    }
     log(`Funding transaction: ${token.explorerUrl}/tx/${String(receipt.transactionHash)}`)
     if (receipt.status !== '0x1') throw new Error('the funding transaction failed')
   }
@@ -128,10 +143,13 @@ async function waitForFunding(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  writeFileSync(logPath, '')
   const payToArg = values['pay-to']
   if (payToArg === undefined || !isAddress(payToArg)) throw new Error('pass --pay-to <address>')
   const payTo = getAddress(payToArg)
-  writeFileSync(logPath, '')
+  if ((await publicClient.getChainId()) !== baseSepolia.id) {
+    throw new Error('the RPC is not on Base Sepolia: check BASE_SEPOLIA_RPC_URL')
+  }
   log(`Payer (fresh key, this run only): ${account.address}; payee ${payTo}; Base Sepolia`)
   await waitForFunding()
   const payerBefore = await tgbpBalance(account.address)
@@ -217,8 +235,7 @@ async function main(): Promise<void> {
       await response.text()
       check(response.status === 200, `payment ${n} got the API response`)
       if (hash === undefined || !isHash(hash)) {
-        check(false, `payment ${n}: the facilitator reported a transaction hash`)
-        return
+        throw new Error(`payment ${n}: the facilitator reported no transaction hash`)
       }
       const receipt = await publicClient.waitForTransactionReceipt({ hash })
       const transfers = parseEventLogs({ abi: tgbpAbi, eventName: 'Transfer', logs: receipt.logs })
@@ -251,7 +268,7 @@ async function main(): Promise<void> {
     }
     check(
       payerBefore - (await tgbpBalance(account.address)) === price * BigInt(PAYMENTS),
-      `the payer paid ${PAYMENTS * PENCE}p in all: the fourth payment was never signed`,
+      `the payer paid ${PAYMENTS * PENCE}p in all: the fourth payment never settled`,
     )
     log(process.exitCode ? 'FAILED' : 'ALL PASS')
   } finally {
@@ -264,6 +281,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  log(`ERROR ${error instanceof Error ? error.message : String(error)}`)
   process.exitCode = 1
+  const code = isTgbpKitError(error) ? `${error.code} ${JSON.stringify(error.details)} ` : ''
+  const message = `ERROR ${code}${error instanceof Error ? error.message : String(error)}`
+  try {
+    log(message)
+  } catch {
+    // The log file itself failed, so stdout is all that is left.
+    console.error(message)
+  }
 })
