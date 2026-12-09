@@ -94,6 +94,7 @@
     "x402:usdc-swap": "tsx examples/x402-usdc-swap/run.ts",
     "agent:showcase": "tsx examples/agent-showcase/showcase.ts",
     "agent:revocation": "tsx examples/agent-revocation/run.ts",
+    "agent:intent-mandate": "tsx examples/intent-mandate/run.ts",
     "x402:solana-demo": "tsx examples/x402-demo/solana.ts",
     "check:python-parity": "tsx scripts/check-python-parity.ts",
     "generate:site-md": "tsx scripts/generate-site-md.ts"

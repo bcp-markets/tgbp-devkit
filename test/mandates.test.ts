@@ -352,6 +352,59 @@ describe('spend guard under a mandate', () => {
     })
   })
 
+  it('lets one open mandate cover a task: its payees, its budget across a restart, its expiry', async () => {
+    // What AP2 v0.1 called an Intent Mandate: the person's one approval for a whole task.
+    const exp = Math.floor(Date.now() / 1000) + 600
+    const task = openPair(
+      [
+        { type: 'payment.agent_recurrence', frequency: 'ON_DEMAND' },
+        { type: 'payment.budget', currency: 'GBP', max: 0.15 },
+      ],
+      { exp },
+    )
+    const ledgerPath = join(dir, 'task.jsonl')
+    const restart = (now?: () => Date) =>
+      createSpendGuard({
+        policy: policy(),
+        ledgerPath,
+        approver: async () => true,
+        ...(now ? { now } : {}),
+      })
+
+    let current = restart()
+    await pay(task, '0.05', PAY_TO, current)
+    await pay(task, '0.05', PAY_TO, current)
+    expect(await refusal(pay(task, '0.05', OTHER, current))).toEqual({
+      rule: 'mandate',
+      constraint: 'payment.allowed_payees',
+    })
+    // A new guard on the same ledger: the 10p already spent still counts.
+    current = restart()
+    await pay(task, '0.05', PAY_TO, current)
+    const over = pay(task, '0.01', PAY_TO, current)
+    await expect(over).rejects.toThrow(/over its budget of £0\.15 \(£0\.15 already spent\)/)
+    expect(await refusal(over)).toEqual({ rule: 'mandate', constraint: 'payment.budget' })
+    current = restart()
+    expect(await refusal(pay(task, '0.01', PAY_TO, current))).toEqual({
+      rule: 'mandate',
+      constraint: 'payment.budget',
+    })
+
+    // Past its `exp`, the mandate pays nothing, whatever budget it has left.
+    const roomy = openPair(
+      [
+        { type: 'payment.agent_recurrence', frequency: 'ON_DEMAND' },
+        { type: 'payment.budget', currency: 'GBP', max: 1 },
+      ],
+      { exp },
+    )
+    const late = restart(() => new Date((exp + 1) * 1000))
+    expect(await refusal(pay(roomy, '0.05', PAY_TO, late))).toEqual({
+      rule: 'mandate',
+      constraint: 'exp',
+    })
+  })
+
   it('pays a closed mandate only for its exact payee and amount, and only once', async () => {
     expect(await refusal(pay(closedPair(), '0.05', OTHER))).toEqual({
       rule: 'mandate',

@@ -329,8 +329,13 @@ so it proves each decision follows from its rules and inputs, not that the input
 person signed, and a payment must fit the mandate as well as the policy. The policy's
 `mandates.keys` lists the public keys whose mandates it accepts; without it, a payment with a
 mandate is refused. A refusal names `rule: 'mandate'` and the constraint in `details.constraint`,
-and the receipt names the mandate. See
-[pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates).
+and the receipt names the mandate. One open Payment Mandate with a `payment.budget` and a
+`payment.agent_recurrence` covers a whole task, as v0.1's Intent Mandate did (v0.2 defines only
+[Checkout and Payment Mandates](https://ap2-protocol.org/ap2/specification/)): the guard counts
+the payments it allowed under the mandate from its ledger, so a restart on the same ledger
+cannot reset it. See
+[pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates) and
+[`examples/intent-mandate`](examples/intent-mandate).
 
 **Human approval.** A redemption above `redemptionApprovalAbove` asks the human through the MCP
 client ([elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation)).
