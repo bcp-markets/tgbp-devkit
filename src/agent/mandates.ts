@@ -9,6 +9,17 @@
  *
  * The spend guard checks a payment against every mandate passed with it, as
  * well as against its own rules. Either can refuse.
+ *
+ * One approval for a whole task, which AP2 v0.1 called an Intent Mandate, is
+ * an open Payment Mandate in v0.2: "AP2 defines two Mandate types: Checkout
+ * Mandate and Payment Mandate" (https://ap2-protocol.org/ap2/specification/,
+ * "Mandates"). In the "Autonomous (Human Not Present)" flow of that page, the
+ * person signs open mandates whose `exp` should be "the smallest value that
+ * will allow the Shopping Agent to complete the assigned task". Its
+ * constraints set the task's limits (https://ap2-protocol.org/ap2/payment_mandate/,
+ * "Mandate Schema"): `payment.allowed_payees` whom it pays,
+ * `payment.budget` its total across the task, `payment.agent_recurrence` how
+ * often the agent may use it, and `payment.execution_date` its time window.
  */
 import type { KeyObject } from 'node:crypto'
 
@@ -324,6 +335,9 @@ function checkConstraint(
       return
     }
     case 'payment.budget': {
+      // "the requested amount plus the total sum of amounts from previously closed Payment
+      // Mandates MUST be less than or equal to `max`" (payment_mandate page, "Budget"). The earlier
+      // amounts come from the spend ledger, so a new guard on the same ledger counts them too.
       requireGbp(type, constraint.currency)
       const max = majorUnits(type, constraint.max as number)
       const spent = uses.reduce((total, use) => total + toPolicyUnits(use.amount), 0n)

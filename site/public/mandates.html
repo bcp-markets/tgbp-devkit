@@ -131,6 +131,41 @@ console.log(paid.receipt)</code></pre>
 }</code></pre>
     <p>Without a mandate, a payment works as before: the spend policy alone decides.</p>
 
+    <h2>One approval for a whole task</h2>
+    <p>
+      To let an agent finish a task without asking the person at every payment, the person signs
+      one open Payment Mandate for the task. AP2 v0.1 called this an Intent Mandate. v0.2 has no
+      such type: its open mandates do the same job. Give the mandate these constraints:
+    </p>
+    <ul>
+      <li><code>payment.allowed_payees</code>: whom the agent may pay.</li>
+      <li><code>payment.budget</code>: the most the task may spend, in pounds, across all its payments.</li>
+      <li><code>payment.agent_recurrence</code>: lets the agent use the mandate more than once. <code>ON_DEMAND</code> sets no interval.</li>
+      <li><code>exp</code>, and <code>payment.execution_date</code> if you need one: when the task must be done.</li>
+    </ul>
+    <pre><code>{
+  "vct": "mandate.payment.open.1",
+  "constraints": [
+    { "type": "payment.amount_range", "currency": "GBP", "max": 5 },
+    { "type": "payment.allowed_payees", "allowed": [{ "id": "0x1111111111111111111111111111111111111111", "name": "Quote API" }] },
+    { "type": "payment.reference", "conditional_transaction_id": "&lt;hash of the open Checkout Mandate&gt;" },
+    { "type": "payment.agent_recurrence", "frequency": "ON_DEMAND" },
+    { "type": "payment.budget", "currency": "GBP", "max": 0.15 }
+  ],
+  "cnf": { "jwk": "&lt;the agent's public key&gt;" },
+  "exp": 1765300000
+}</code></pre>
+    <p>
+      The guard counts the task's spend from the spend ledger, so a restarted agent cannot spend
+      the budget again. A payment past the budget, to another payee or after <code>exp</code> is
+      refused before it is signed, and <code>details.constraint</code> names the limit:
+      <code>payment.budget</code>, <code>payment.allowed_payees</code> or <code>exp</code>. The
+      spend policy still applies inside the mandate: the guard asks the owner once before the
+      first payment to a new service, as it does without a mandate.
+      <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/intent-mandate"><code>examples/intent-mandate</code></a>
+      runs a 15p task on Base Sepolia: three 5p payments pass, and the fourth is refused.
+    </p>
+
     <h2>What the kit checks</h2>
     <p>
       First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one

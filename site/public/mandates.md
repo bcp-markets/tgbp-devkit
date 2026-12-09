@@ -72,6 +72,32 @@ Through the MCP server, give `tgbp_x402_pay` the same mandate as its `mandate` a
 
 Without a mandate, a payment works as before: the spend policy alone decides.
 
+## One approval for a whole task
+
+To let an agent finish a task without asking the person at every payment, the person signs one open Payment Mandate for the task. AP2 v0.1 called this an Intent Mandate. v0.2 has no such type: its open mandates do the same job. Give the mandate these constraints:
+
+- `payment.allowed_payees`: whom the agent may pay.
+- `payment.budget`: the most the task may spend, in pounds, across all its payments.
+- `payment.agent_recurrence`: lets the agent use the mandate more than once. `ON_DEMAND` sets no interval.
+- `exp`, and `payment.execution_date` if you need one: when the task must be done.
+
+```
+{
+  "vct": "mandate.payment.open.1",
+  "constraints": [
+    { "type": "payment.amount_range", "currency": "GBP", "max": 5 },
+    { "type": "payment.allowed_payees", "allowed": [{ "id": "0x1111111111111111111111111111111111111111", "name": "Quote API" }] },
+    { "type": "payment.reference", "conditional_transaction_id": "<hash of the open Checkout Mandate>" },
+    { "type": "payment.agent_recurrence", "frequency": "ON_DEMAND" },
+    { "type": "payment.budget", "currency": "GBP", "max": 0.15 }
+  ],
+  "cnf": { "jwk": "<the agent's public key>" },
+  "exp": 1765300000
+}
+```
+
+The guard counts the task's spend from the spend ledger, so a restarted agent cannot spend the budget again. A payment past the budget, to another payee or after `exp` is refused before it is signed, and `details.constraint` names the limit: `payment.budget`, `payment.allowed_payees` or `exp`. The spend policy still applies inside the mandate: the guard asks the owner once before the first payment to a new service, as it does without a mandate. [`examples/intent-mandate`](https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/intent-mandate) runs a 15p task on Base Sepolia: three 5p payments pass, and the fourth is refused.
+
 ## What the kit checks
 
 First the mandate itself: the ES256 signature of every SD-JWT in its chain, each later one under the key the one before it names, the AP2 v0.2 schema, `iat` and `exp`. The agent may withhold no disclosure, so a mandate's SD-JWTs carry no decoy digests: a constraint or an `exp` it hid would be one it escaped. Then the payment. A merchant's `id` must be the payee address, and amounts are in GBP: in pence, except `payment.budget`'s `max`, which AP2 gives in pounds.
