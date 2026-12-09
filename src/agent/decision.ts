@@ -256,7 +256,11 @@ export function attachInputs<T>(value: T, inputs: DecisionInputs): T {
   return value
 }
 
-/** The inputs the kit's spend guard attached to a ledger entry or a refusal, if it did. */
+/**
+ * The inputs the kit's spend guard attached to a ledger entry or a refusal, if it did. They attach
+ * to the object itself, so a guard that wraps the kit's guard keeps them only by returning the
+ * same entry and throwing the same error.
+ */
 export function inputsOf(value: unknown): DecisionInputs | undefined {
   return typeof value === 'object' && value !== null ? recorded.get(value) : undefined
 }

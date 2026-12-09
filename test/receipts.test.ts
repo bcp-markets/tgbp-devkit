@@ -574,6 +574,46 @@ describe('verifyLedger re-running decisions', () => {
       code: 1,
       stderr: expect.stringContaining(`${ledger.path}:3 fails: it records authorized`),
     })
+    // A mistyped path must not verify as an empty ledger.
+    expect(await cli(join(dir, 'typo.jsonl'))).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining('Cannot read the receipt ledger'),
+    })
+  })
+
+  it('fails a receipt whose recorded amount is not its signed price', async () => {
+    const records = parse(await decideTwo())
+    // The 10p refusal re-recorded as 1p would pass the daily cap; its signed price says 10p.
+    ;(records[2] as Line).inputs.amount = '0.01'
+    await resign(records)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toEqual({
+      ok: false,
+      line: 3,
+      problem: 'its inputs.amount is not its payment_amount, or is not above zero',
+    })
+  })
+
+  it('fails a version 1 receipt written after a rule set', async () => {
+    const records = parse(await decideTwo())
+    records.push({ ...(records[2] as Line), id: 'b5c5a8f2-0000-4000-8000-000000000000', v: 1 })
+    await resign(records)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: false,
+      line: 4,
+      problem: 'it is a version 1 receipt after a rule set',
+    })
+  })
+
+  it('freezes the policy a guard decides by, so its rule set cannot change under its receipts', () => {
+    const guard = createSpendGuard({ policy: POLICY, ledgerPath: join(dir, 'spend.jsonl') })
+    expect(() => {
+      ;(guard.policy as { dailyCap: string }).dailyCap = '100'
+    }).toThrow(TypeError)
+    expect(() =>
+      guard.policy.destinations.push('0x9999999999999999999999999999999999999999'),
+    ).toThrow(TypeError)
+    // The policy passed in stays the caller's to change.
+    expect(Object.isFrozen(POLICY)).toBe(false)
   })
 
   it('verifies a version 1 ledger, which it cannot re-run, and extends it', async () => {

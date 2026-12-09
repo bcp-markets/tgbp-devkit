@@ -52,7 +52,7 @@ A missing file verifies as empty, so compare `records` and `head` with values yo
 
 The ledger stores each spend policy once, in a signed `rules` record before the first receipt decided under it. The record's `policy_hash` is the policy's SHA-256, and serves as its version: each receipt names it in `authority.policy_hash`. Each receipt's `inputs` record what the guard decided from beyond the policy and the request.
 
-`verifyLedger` checks that each stored policy hashes to its version. Then it re-runs every decision, refused or allowed, on its inputs under the policy it names: the payee screen first, then each of the guard's checks in the guard's order. It names the first receipt whose recorded outcome or rule differs, and counts the decisions it re-ran in `rerun`. It reads only the ledger file and the public key, with no network. The same check runs from a shell, and exits 1 naming the line:
+`verifyLedger` checks that each stored policy hashes to its version. Then it re-runs every decision, refused or allowed, on its inputs under the policy it names: the payee screen first, then each of the guard's checks in the guard's order. It names the first receipt whose recorded outcome or rule differs, and counts the decisions it re-ran in `rerun`; `records` counts every line, rule sets and outcomes included. It also checks that each receipt's `inputs.amount` is its `payment_amount`. It reads only the ledger file and the public key, with no network. The same check runs from a shell, and exits 1 naming the line:
 
 ```
 openssl pkey -in spend-policy.json.receipt-key.pem -pubout -out receipt-key.pub.pem

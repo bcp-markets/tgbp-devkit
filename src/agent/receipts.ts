@@ -30,6 +30,8 @@ import {
 } from 'node:crypto'
 import { link, open, readFile, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
+
+import { parseAmount } from '../amount.js'
 import { type DecisionInputs, rerunDecision } from './decision.js'
 import {
   appendSynced,
@@ -39,7 +41,7 @@ import {
   withFileLock,
 } from './ledger.js'
 import type { MandateRef } from './mandates.js'
-import { parseSpendPolicy, type SpendPolicy } from './policy.js'
+import { POLICY_DECIMALS, parseSpendPolicy, type SpendPolicy } from './policy.js'
 
 /** The version of the records the kit writes. It still reads version 1, which has no rule sets. */
 export const RECEIPT_VERSION = 2
@@ -391,6 +393,7 @@ export async function verifyLedger(
   let count = 0
   let rerun = 0
   let notRerun = 0
+  let rulesSeen = false
   for (const [index, lineText] of text.split('\n').entries()) {
     if (lineText.trim() === '') continue
     const line = index + 1
@@ -419,22 +422,35 @@ export async function verifyLedger(
       if (ruleSets.has(record.policy_hash)) {
         return fail(`its rule set ${record.policy_hash} is stored twice`)
       }
+      if (spendPolicyHash(record.policy) !== record.policy_hash) {
+        return fail(`its rule set does not hash to its version ${record.policy_hash}`)
+      }
       let policy: SpendPolicy
       try {
         policy = parseSpendPolicy(record.policy)
       } catch (error) {
-        return fail(`its rule set is not a spend policy: ${(error as Error).message}`)
+        return fail(`this kit cannot read its rule set: ${(error as Error).message}`)
       }
-      if (spendPolicyHash(record.policy) !== record.policy_hash) {
-        return fail(`its rule set does not hash to its version ${record.policy_hash}`)
+      // The re-run decides by the parsed policy, so it must be the policy the version names.
+      if (spendPolicyHash(policy) !== record.policy_hash) {
+        return fail(`this kit reads its rule set as another policy than ${record.policy_hash}`)
       }
       ruleSets.set(record.policy_hash, policy)
+      rulesSeen = true
     }
-    if (record.type === 'receipt' && record.v === 1) notRerun += 1
+    if (record.type === 'receipt' && record.v === 1) {
+      // The kit writes no version 1 receipt after a rule set, so one there escapes the re-run.
+      if (rulesSeen) return fail('it is a version 1 receipt after a rule set')
+      notRerun += 1
+    }
     if (record.type === 'receipt' && record.v !== 1) {
       const hash = record.authority.policy_hash
       const policy = ruleSets.get(hash)
       if (!policy) return fail(`its rule set ${hash} is not stored on an earlier line`)
+      const pounds = record.inputs?.amount
+      if (pounds !== undefined && !samePrice(pounds, record.payment_amount?.amount)) {
+        return fail('its inputs.amount is not its payment_amount, or is not above zero')
+      }
       let decision: ReturnType<typeof rerunDecision>
       try {
         decision = rerunDecision(policy, record)
@@ -603,6 +619,17 @@ function parseRecord(line: string): ReceiptLedgerRecord {
     throw new Error('is not a receipt record')
   }
   return record as ReceiptLedgerRecord
+}
+
+/** Whether `pounds` is more than zero and the same amount as `pence`. */
+function samePrice(pounds: unknown, pence: unknown): boolean {
+  if (typeof pounds !== 'string' || typeof pence !== 'string') return false
+  try {
+    const units = parseAmount(pounds, POLICY_DECIMALS)
+    return units > 0n && units * 100n === parseAmount(pence, POLICY_DECIMALS)
+  } catch {
+    return false
+  }
 }
 
 function isObject(value: unknown): boolean {

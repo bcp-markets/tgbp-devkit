@@ -150,7 +150,9 @@ const result = await verifyLedger('spend-policy.ledger.jsonl.receipts.jsonl', pu
       re-runs every decision, refused or allowed, on its inputs under the policy it names: the
       payee screen first, then each of the guard's checks in the guard's order. It names the
       first receipt whose recorded outcome or rule differs, and counts the decisions it re-ran
-      in <code>rerun</code>. It reads only the ledger file and the public key, with no network.
+      in <code>rerun</code>; <code>records</code> counts every line, rule sets and outcomes
+      included. It also checks that each receipt's <code>inputs.amount</code> is its
+      <code>payment_amount</code>. It reads only the ledger file and the public key, with no network.
       The same check runs from a shell, and exits 1 naming the line:
     </p>
     <pre><code>openssl pkey -in spend-policy.json.receipt-key.pem -pubout -out receipt-key.pub.pem

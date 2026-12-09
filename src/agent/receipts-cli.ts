@@ -6,7 +6,7 @@
  *
  * It reads only the two files. Exits 1 when a line fails, naming the line.
  */
-import { readFile } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 
 import { verifyLedger } from './receipts.js'
 
@@ -19,7 +19,14 @@ async function main(): Promise<void> {
     return
   }
   if (command !== 'verify' || !ledgerPath || !keyPath || rest.length > 0) throw new Error(USAGE)
-  const result = await verifyLedger(ledgerPath, await readFile(keyPath, 'utf8'))
+  // verifyLedger reads a missing file as empty; a mistyped path must not pass.
+  await access(ledgerPath).catch((cause) => {
+    throw new Error(`Cannot read the receipt ledger ${ledgerPath}`, { cause })
+  })
+  const key = await readFile(keyPath, 'utf8').catch((cause) => {
+    throw new Error(`Cannot read the public key ${keyPath}`, { cause })
+  })
+  const result = await verifyLedger(ledgerPath, key)
   if (!result.ok) {
     console.error(`${ledgerPath}:${result.line} fails: ${result.problem}`)
     process.exitCode = 1
@@ -32,6 +39,8 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error))
+  const cause =
+    error instanceof Error && error.cause instanceof Error ? ` (${error.cause.message})` : ''
+  console.error(`${error instanceof Error ? error.message : String(error)}${cause}`)
   process.exitCode = 1
 })

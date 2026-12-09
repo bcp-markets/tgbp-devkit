@@ -245,7 +245,8 @@ const DAY_MS = 24 * 60 * MINUTE_MS
 export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
   // Validated here as well as when loaded: a policy built in code skips the file loader, and a
   // malformed expiry or cap must refuse, never pass.
-  const policy = parseSpendPolicy(options.policy)
+  // Frozen, so the caps the guard decides by, and the rule set its receipts name, never change.
+  const policy = deepFreeze(parseSpendPolicy(options.policy))
   const ledger = new SpendLedger(options.ledgerPath, options.ledgerLockWaitMs)
   const now = options.now ?? (() => new Date())
   const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
@@ -745,6 +746,15 @@ function recordDenied(path: string, consequence: string, cause: unknown): TgbpKi
     `The spend ledger ${path} cannot be read or written, so ${consequence}`,
     { cause, details: { rule: 'ledger', ledgerPath: path, ledgerError: errorMessage(cause) } },
   )
+}
+
+/** Freezes `value` and everything in it. */
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    for (const item of Object.values(value)) deepFreeze(item)
+    Object.freeze(value)
+  }
+  return value
 }
 
 function refused(refusal: Refusal, request: SpendRequest): TgbpKitError {
