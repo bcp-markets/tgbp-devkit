@@ -219,7 +219,7 @@ async function main(): Promise<void> {
         // The mandate names the payee, so it approves the first payment and the owner is never asked.
         approver: async () => {
           ownerAsked++
-          log('The guard asked the owner, which the mandate should have made unnecessary')
+          log('The guard asked the owner: the mandate did not count as the approval')
           return false
         },
       }),

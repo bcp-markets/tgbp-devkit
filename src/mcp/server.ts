@@ -1,7 +1,7 @@
 /**
  * An MCP server that gives an agent tGBP tools, every one that moves value
  * behind the spend policy. A redemption above the approval threshold, and the
- * first x402 payment to a service, ask the human through the MCP client
+ * first x402 payment to a service that no mandate approves, ask the human through the MCP client
  * (elicitation). A 2025-era connection asks in the middle of the call; on a
  * 2026-07-28 connection the call returns `input_required` and goes ahead only
  * when the client calls again with the human's answer. A client that cannot
@@ -698,7 +698,7 @@ async function loadX402(): Promise<X402Client> {
 function pastTimeLimit(error: unknown, limit: AbortSignal): unknown {
   if (!limit.aborted || error !== limit.reason) return error
   return new Error(
-    `The payment ran past the tool's ${X402_TIMEOUT_MS / 1000}-second limit and was cancelled before it was sent, so nothing was paid. A first payment to a service waits for the owner's approval, which can take that long. Call the tool again to retry.`,
+    `The payment ran past the tool's ${X402_TIMEOUT_MS / 1000}-second limit and was cancelled before it was sent, so nothing was paid. A first payment to a service that no mandate approves waits for the owner's approval, which can take that long. Call the tool again to retry.`,
     { cause: error },
   )
 }

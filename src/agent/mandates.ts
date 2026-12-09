@@ -179,8 +179,8 @@ export function authorityOf(mandates: readonly VerifiedMandate[]): MandateRef | 
 /**
  * Whether a mandate the person signed names `payee`: an open mandate in `payment.allowed_payees`,
  * `checkout.allowed_merchants` or its preset `payee`, a closed one in its `payee` or its checkout's
- * merchant. Only a chain's first hop counts. The person signed it under a key the spend policy
- * trusts, and the agent signed every hop after it, so a payee named there is the agent's choice.
+ * merchant. Only a chain's first hop counts: the person signed it under a key the spend policy
+ * trusts, and the agent signed every hop after it, so only the first shows what the person chose.
  */
 export function namesPayee(mandates: readonly VerifiedMandate[], payee: string): boolean {
   const named = (merchant: unknown) =>

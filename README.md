@@ -560,7 +560,7 @@ import { createTgbpPaymentFetch } from '@bcptechnologies/tgbp-kit/x402/client'
 const guard = createSpendGuard({
   policy: await loadSpendPolicy('spend-policy.json'), // allows "x402" on "base-sepolia"
   ledgerPath: 'spend-policy.ledger.jsonl',
-  approver: async (request, signal) => askYourHuman(request, signal), // the first payment to a service
+  approver: async (request, signal) => askYourHuman(request, signal), // a first payment no mandate approves
 })
 const pay = createTgbpPaymentFetch({ publicClient, walletClient, maxPencePerRequest: 10, guard })
 const { response, settlement } = await pay('https://api.example.com/quote', undefined, {
@@ -574,7 +574,8 @@ Every payment runs through the [spend policy](#agents-mcp-server-skills-and-spen
 it is signed. The policy must allow the `x402` action, the chain and the payee, and must list the
 URL's service in `x402.services`. The price counts against `perTransferCap`, the same `dailyCap`
 as the agent's transfers, mints, redemptions and swaps, and the service's category budget. The
-first payment to a service waits for the guard's `approver`. Each call needs a `reason` of at
+first payment to a service waits for the guard's `approver`, unless an AP2 mandate the person
+signed names its payee. Each call needs a `reason` of at
 most 500 characters, which goes into the spend ledger with the URL, the price in pence and the
 payee. Without one, the call throws
 `RangeError` before it sends any request. A refusal throws `SPEND_POLICY_DENIED` and signs nothing,

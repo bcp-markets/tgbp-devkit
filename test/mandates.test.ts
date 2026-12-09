@@ -656,6 +656,10 @@ describe('spend guard under a mandate', () => {
           unnamedPair({ payee: { id: PAY_TO, name: 'Quote API' } }),
         ],
         ['a closed Payment Mandate the person signed', rootMandate(closedPayment(PAY_TO, 5), user)],
+        [
+          'a closed Checkout Mandate the person signed',
+          rootMandate(closedCheckout(PAY_TO, 5), user),
+        ],
       ]
       for (const [name, mandate] of cases) {
         const { spendGuard, asked } = owner(false)
@@ -669,6 +673,17 @@ describe('spend guard under a mandate', () => {
         expect(inputsOf(entry), name).not.toHaveProperty('approved')
         expect(asked.count, name).toBe(0)
       }
+    })
+
+    it('leaves a service paid before to its budgets, under a mandate or not', async () => {
+      const { spendGuard, asked } = owner(false)
+      await pay(openPair(), '0.05', PAY_TO, spendGuard)
+      const entry = await pay(openPair(), '0.05', PAY_TO, spendGuard)
+      expect(entry).not.toHaveProperty('mandateApproved')
+      expect(entry).not.toHaveProperty('firstPayment')
+      expect(inputsOf(entry)).toMatchObject({ paid_service_before: true })
+      expect(inputsOf(entry)).not.toHaveProperty('payee_named')
+      expect(asked.count).toBe(0)
     })
 
     it("asks the owner when only the agent's mandate, or none, names the payee", async () => {

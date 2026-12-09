@@ -1569,7 +1569,7 @@ function paymentFetch<Payee extends string>(
         receipt = await receipts.recordReceipt(
           {
             ...decision,
-            // A custom guard that returns no entry cannot say whether the owner approved it.
+            // A custom guard that returns no entry cannot say who approved it.
             authority: authority(
               policyHash,
               entry === undefined
