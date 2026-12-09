@@ -45,6 +45,7 @@ import {
   MAX_MANDATES,
   type MandateRef,
   mandateRefusal,
+  namesPayee,
   type VerifiedMandate,
   verifyMandate,
 } from './mandates.js'
@@ -173,7 +174,8 @@ export interface SpendGuardOptions {
   ledgerPath: string
   /**
    * Without one, every redemption above the approval threshold, and every
-   * first x402 payment to a service, is refused.
+   * first x402 payment to a service, is refused. A first payment under a
+   * mandate whose signer named its payee needs no approver: the mandate approves it.
    */
   approver?: Approver
   /** How long to wait for a human before refusing. Default 5 minutes. */
@@ -491,14 +493,24 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     }
 
     // A service the ledger has paid before was approved then; the budgets decide from here.
-    let firstPayment = false
+    let firstPayment: 'owner' | 'mandate' | undefined
     if (request.action === 'x402' && service !== undefined) {
       inputs.paid_service_before = entries.some(
         (entry) =>
           entry.action === 'x402' && entry.record === undefined && entry.service === service.match,
       )
+      // The person who signed the mandate, under a key the policy trusts, approved this payee.
+      if (!inputs.paid_service_before && mandates.length > 0) {
+        inputs.payee_named = namesPayee(mandates, destination)
+        if (inputs.payee_named) firstPayment = 'mandate'
+      }
     }
-    if (request.action === 'x402' && service !== undefined && !inputs.paid_service_before) {
+    if (
+      request.action === 'x402' &&
+      service !== undefined &&
+      !inputs.paid_service_before &&
+      !inputs.payee_named
+    ) {
       const { approved, approverError } = await waitForApproval(
         {
           action: 'x402',
@@ -526,7 +538,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       }
       checkExpiry(request, inputs)
       credential = await checkCredential(request, amount, signal, inputs)
-      firstPayment = true
+      firstPayment = 'owner'
     }
 
     const at = now()
@@ -543,7 +555,8 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
             pence: formatAmount(amount, POLICY_DECIMALS - 2),
             reason: request.reason,
             ...(service ? { service: service.match, category: service.category } : {}),
-            ...(firstPayment ? { firstPayment: true as const } : {}),
+            ...(firstPayment === 'owner' ? { firstPayment: true as const } : {}),
+            ...(firstPayment === 'mandate' ? { mandateApproved: true as const } : {}),
             ...(authority ? { mandate: authority, mandates: hopsOf(mandates) } : {}),
             ...(request.screening ? { screening: request.screening } : {}),
           }

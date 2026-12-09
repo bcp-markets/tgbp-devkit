@@ -1572,7 +1572,13 @@ function paymentFetch<Payee extends string>(
             // A custom guard that returns no entry cannot say whether the owner approved it.
             authority: authority(
               policyHash,
-              entry === undefined ? 'unknown' : entry.firstPayment ? 'firstPayment' : 'services',
+              entry === undefined
+                ? 'unknown'
+                : entry.firstPayment
+                  ? 'firstPayment'
+                  : entry.mandateApproved
+                    ? 'mandate'
+                    : 'services',
               mandateOf(entry?.mandate),
             ),
             ...(inputs ? { inputs } : {}),

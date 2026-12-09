@@ -12,9 +12,9 @@ needs, for 15 minutes.
    throwaway P-256 key made by the kit's test helpers. The spend policy trusts that key in
    `mandates.keys`. A real person signs in their own wallet, and the kit only verifies.
 3. It starts the [example seller](../x402-seller), which prices `GET /quote` at 5p.
-4. The agent pays for three quotes under the mandate. The guard asks the owner once, before the
-   first payment to the service, as its spend policy requires. The script says yes in the
-   owner's place. The x402.org facilitator settles
+4. The agent pays for three quotes under the mandate. The person named the payee in the
+   mandate, so the mandate approves the first payment to the service and the guard asks nobody.
+   The script checks that the owner was never asked. The x402.org facilitator settles
    each payment and pays the gas. The script checks each transfer on chain.
 5. The agent restarts with a new spend guard on the same ledger. It asks for a fourth quote, and
    the guard refuses it with `details.constraint` set to `payment.budget`. Nothing is signed.

@@ -71,7 +71,7 @@ Field names follow [Mastercard Verifiable Intent](https://verifiableintent.dev/)
 | `iat` | When the record was written, in seconds since the epoch. | `iat`, on every layer. |
 | `agent` | The paying wallet as a CAIP-10 account, such as `eip155:84532:0x…`. | None. The closest is the agent key in the intent layer's `cnf.jwk`. |
 | `authority.policy_hash` | The SHA-256 of the spend policy, its keys sorted. | None. The closest is the intent layer's `constraints`. |
-| `authority.rule` | The rule that refused the payment, or `firstPayment` or `services` for an allowed one. `unknown` when a custom guard does not say. | None. The closest are the constraint types, such as `mandate.payment.budget`. |
+| `authority.rule` | The rule that refused the payment, or, for an allowed one: `firstPayment` when the owner approved the first payment to its service, `mandate` when a mandate that names the payee approved it, or `services` for a service paid before. `unknown` when a custom guard does not say. | None. The closest are the constraint types, such as `mandate.payment.budget`. |
 | `authority.mandate` | The [AP2 mandate](https://dev.tokenisedgbp.com/mandates.md) the payment was made under: its `id`, `type`, `stage` and `hash`. Null without one. | The intent layer's mandate objects. |
 | `payee.id` | The payee address. | `payee.id`. |
 | `asset` | The tGBP contract address. | None. `payment_amount.currency` names the currency only. |

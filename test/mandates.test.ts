@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-
+import { type DecisionInputs, inputsOf, rerunDecision } from '../src/agent/decision.js'
 import {
   createSpendGuard,
   parseSpendPolicy,
@@ -76,17 +76,38 @@ function closedChain(pence = 5, claims: Record<string, unknown> = {}): string {
   return delegate(open, closedPayment(PAY_TO, pence, claims), agent)
 }
 
-/**
- * A closed Payment Mandate and the closed Checkout Mandate it pays, each
- * delegated from its open mandate, for `pence`.
- */
-function closedPair(pence = 5): [string, string] {
-  const openCheckoutMandate = rootMandate(openCheckout(PAY_TO, agent), user)
-  const checkout = closedCheckout(PAY_TO, pence)
-  const open = rootMandate(
-    openPayment(PAY_TO, agent, [], {}, mandateHash(openCheckoutMandate)),
+/** An open mandate's claims without the constraints that name its payees or merchants. */
+function unnamed(claims: Record<string, unknown>): Record<string, unknown> {
+  const constraints = claims.constraints as Record<string, unknown>[]
+  return {
+    ...claims,
+    constraints: constraints.filter(
+      (c) => c.type !== 'payment.allowed_payees' && c.type !== 'checkout.allowed_merchants',
+    ),
+  }
+}
+
+/** An open Payment Mandate and the open Checkout Mandate it references, neither naming a payee. */
+function unnamedPair(claims: Record<string, unknown> = {}): [string, string] {
+  const checkout = rootMandate(unnamed(openCheckout(PAY_TO, agent)), user)
+  const payment = rootMandate(
+    unnamed(openPayment(PAY_TO, agent, [], claims, mandateHash(checkout))),
     user,
   )
+  return [payment, checkout]
+}
+
+/**
+ * A closed Payment Mandate and the closed Checkout Mandate it pays, each
+ * delegated from its open mandate, for `pence`. With `named` false, only the
+ * agent's closed mandates name the payee: the person's open ones do not.
+ */
+function closedPair(pence = 5, named = true): [string, string] {
+  const person = (claims: Record<string, unknown>) =>
+    rootMandate(named ? claims : unnamed(claims), user)
+  const openCheckoutMandate = person(openCheckout(PAY_TO, agent))
+  const checkout = closedCheckout(PAY_TO, pence)
+  const open = person(openPayment(PAY_TO, agent, [], {}, mandateHash(openCheckoutMandate)))
   const payment = closedPayment(PAY_TO, pence, { transaction_id: checkout.checkout_hash })
   return [delegate(open, payment, agent), delegate(openCheckoutMandate, checkout, agent)]
 }
@@ -570,7 +591,8 @@ describe('spend guard under a mandate', () => {
         return true
       },
     })
-    expect(await refusal(pay(closedPair(), '0.05', PAY_TO, slow))).toEqual({
+    // The person named no payee, so the guard waits for the owner.
+    expect(await refusal(pay(closedPair(5, false), '0.05', PAY_TO, slow))).toEqual({
       rule: 'mandate',
       constraint: 'exp',
     })
@@ -597,6 +619,140 @@ describe('spend guard under a mandate', () => {
     expect(await refusal(pay(closedChain(), '0.05', PAY_TO, open))).toEqual({
       rule: 'mandate',
       constraint: 'mandate',
+    })
+  })
+
+  describe('the first payment to a service', () => {
+    /** A guard on a fresh ledger whose owner answers `answer`, and how often it was asked. */
+    function owner(answer: boolean) {
+      const asked = { count: 0 }
+      const spendGuard = createSpendGuard({
+        policy: policy(),
+        ledgerPath: join(dir, `${crypto.randomUUID()}.jsonl`),
+        approver: async () => {
+          asked.count++
+          return answer
+        },
+      })
+      return { spendGuard, asked }
+    }
+
+    it('counts a mandate whose signer named the payee as the approval, and asks nobody', async () => {
+      const namedCheckout = rootMandate(openCheckout(PAY_TO, agent), user)
+      const cases: [string, string | string[]][] = [
+        ["an open Payment Mandate's allowed payees", openPair()],
+        [
+          "an open Checkout Mandate's allowed merchants",
+          [
+            rootMandate(
+              unnamed(openPayment(PAY_TO, agent, [], {}, mandateHash(namedCheckout))),
+              user,
+            ),
+            namedCheckout,
+          ],
+        ],
+        [
+          "an open Payment Mandate's preset payee",
+          unnamedPair({ payee: { id: PAY_TO, name: 'Quote API' } }),
+        ],
+        ['a closed Payment Mandate the person signed', rootMandate(closedPayment(PAY_TO, 5), user)],
+      ]
+      for (const [name, mandate] of cases) {
+        const { spendGuard, asked } = owner(false)
+        const entry = await pay(mandate, '0.05', PAY_TO, spendGuard)
+        expect(entry, name).toMatchObject({ mandateApproved: true })
+        expect(entry, name).not.toHaveProperty('firstPayment')
+        expect(inputsOf(entry), name).toMatchObject({
+          paid_service_before: false,
+          payee_named: true,
+        })
+        expect(inputsOf(entry), name).not.toHaveProperty('approved')
+        expect(asked.count, name).toBe(0)
+      }
+    })
+
+    it("asks the owner when only the agent's mandate, or none, names the payee", async () => {
+      const cases: [string, () => string[]][] = [
+        ['a mandate naming no payee', () => unnamedPair()],
+        ["a payee named only in the agent's closed mandates", () => closedPair(5, false)],
+      ]
+      for (const [name, mandate] of cases) {
+        const no = owner(false)
+        const error = await pay(mandate(), '0.05', PAY_TO, no.spendGuard).catch((e: unknown) => e)
+        expect(isTgbpKitError(error, 'SPEND_POLICY_DENIED') && error.details.rule, name).toBe(
+          'firstPayment',
+        )
+        expect(inputsOf(error), name).toMatchObject({ payee_named: false, approved: false })
+        expect(no.asked.count, name).toBe(1)
+
+        const yes = owner(true)
+        const entry = await pay(mandate(), '0.05', PAY_TO, yes.spendGuard)
+        expect(entry, name).toMatchObject({ firstPayment: true })
+        expect(entry, name).not.toHaveProperty('mandateApproved')
+        expect(yes.asked.count, name).toBe(1)
+      }
+    })
+
+    it('never counts a refused mandate as the approval', async () => {
+      const stranger = testKey('stranger')
+      const cases: [string, string | string[], string, string][] = [
+        ['over its amount range', openPair(), '0.25', 'payment.amount_range'],
+        [
+          'signed by a key the policy does not trust',
+          rootMandate(closedPayment(PAY_TO, 5), stranger),
+          '0.05',
+          'signature',
+        ],
+      ]
+      for (const [name, mandate, amount, constraint] of cases) {
+        const { spendGuard, asked } = owner(true)
+        const error = await pay(mandate, amount, PAY_TO, spendGuard).catch((e: unknown) => e)
+        expect(isTgbpKitError(error, 'SPEND_POLICY_DENIED') && error.details, name).toMatchObject({
+          rule: 'mandate',
+          constraint,
+        })
+        expect(inputsOf(error), name).not.toHaveProperty('payee_named')
+        expect(asked.count, name).toBe(0)
+      }
+      // A payee the mandate does not name is refused, not sent to the owner.
+      const { spendGuard, asked } = owner(true)
+      expect(await refusal(pay(openPair(), '0.05', OTHER, spendGuard))).toEqual({
+        rule: 'mandate',
+        constraint: 'payment.allowed_payees',
+      })
+      expect(asked.count).toBe(0)
+    })
+
+    it('re-runs a first payment a mandate approved to the same outcome', () => {
+      const ref = { id: 'quote', type: 'payment', stage: 'closed', hash: 'hash' } as const
+      const inputs: DecisionInputs = {
+        chain: 'base-sepolia',
+        checked_at: new Date().toISOString(),
+        amount: '0.05',
+        spent_today: '0',
+        category_spent: '0',
+        payments_last_minute: 0,
+        paid_service_before: false,
+        payee_named: true,
+      }
+      const receipt = (fields: DecisionInputs, mandate: typeof ref | null = ref) => ({
+        payee: { id: PAY_TO },
+        url: URL_PAID,
+        inputs: fields,
+        authority: { mandate },
+      })
+      expect(rerunDecision(policy(), receipt(inputs))).toEqual({
+        outcome: 'authorized',
+        rule: 'mandate',
+      })
+      // A receipt that names no mandate had no mandate approve it.
+      expect(rerunDecision(policy(), receipt(inputs, null))).toEqual({ missing: 'approved' })
+      expect(
+        rerunDecision(policy(), receipt({ ...inputs, payee_named: false, approved: false })),
+      ).toEqual({ outcome: 'refused', rule: 'firstPayment' })
+      expect(() =>
+        rerunDecision(policy(), receipt({ ...inputs, payee_named: 'yes' as unknown as boolean })),
+      ).toThrow(/payee_named/)
     })
   })
 

@@ -12,6 +12,7 @@ import { formatAmount } from '../amount.js'
 import { refusePayee } from '../x402/screening.js'
 import type { SpendPolicyRule } from './guard.js'
 import { LEDGER_CREDENTIAL_STATUSES, type LedgerCredential, type PayeeScreening } from './ledger.js'
+import type { MandateRef } from './mandates.js'
 import {
   matchService,
   POLICY_DECIMALS,
@@ -47,6 +48,11 @@ export interface DecisionInputs {
   payments_last_minute?: number
   /** Whether the spend ledger held an earlier payment to the service. */
   paid_service_before?: boolean
+  /**
+   * A first payment to a service under mandates: whether a mandate the person signed names its
+   * payee. When one does, the mandate approves the payment and nobody is asked.
+   */
+  payee_named?: boolean
   /** The owner's answer on the first payment to a service. */
   approved?: boolean
 }
@@ -179,12 +185,15 @@ export interface RerunReceipt {
   url: string
   screening?: PayeeScreening
   inputs?: DecisionInputs
+  /** The mandate the payment was made under, if any. */
+  authority?: { mandate: MandateRef | null }
 }
 
 /**
  * Re-runs an x402 decision under `policy`: the payee screen the x402 client ran before the guard,
  * then each of the guard's checks on the receipt's recorded inputs. An allowed payment's rule is
- * `firstPayment` when its owner approved it as the first payment to its service, else `services`.
+ * `firstPayment` when its owner approved it as the first payment to its service, `mandate` when a
+ * mandate that names its payee approved it, else `services`.
  */
 export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun {
   const refused = (rule: string): Rerun => ({ outcome: 'refused', rule })
@@ -241,6 +250,10 @@ export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun
 
   if (inputs.paid_service_before === undefined) return { missing: 'paid_service_before' }
   if (inputs.paid_service_before) return { outcome: 'authorized', rule: 'services' }
+  // Only a payment made under a mandate can have a mandate approve it.
+  if (inputs.payee_named && receipt.authority?.mandate) {
+    return { outcome: 'authorized', rule: 'mandate' }
+  }
   if (inputs.approved === undefined) return { missing: 'approved' }
   return inputs.approved ? { outcome: 'authorized', rule: 'firstPayment' } : refused('firstPayment')
 }
@@ -261,6 +274,7 @@ function malformedInput(inputs: DecisionInputs): keyof DecisionInputs | undefine
         (Number.isSafeInteger(inputs.payments_last_minute) && inputs.payments_last_minute >= 0),
     ],
     ['paid_service_before', optional(inputs.paid_service_before, 'boolean')],
+    ['payee_named', optional(inputs.payee_named, 'boolean')],
     ['approved', optional(inputs.approved, 'boolean')],
     ['ledger_error', inputs.ledger_error === undefined || inputs.ledger_error === true],
     [

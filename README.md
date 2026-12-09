@@ -283,7 +283,7 @@ is worth £1 on every chain. A USDC swap amount counts as the same number of pou
 | `x402.categoryBudgets` | An x402 payment that would take its service's category over its budget in any rolling 24 hours. Every service's category needs a budget. |
 | `x402.paymentsPerMinute` | An x402 payment after this many in any rolling minute, whatever the service. |
 | `x402.swapToUsdc` | Optional, off when absent. `true` lets the x402 client [pay a seller priced in USDC](#paying-usdc-priced-sellers) by swapping tGBP. A policy that sets it without `swap` in `actions` does not load. |
-| (`firstPayment`) | The first x402 payment to a service, unless a human approves it. |
+| (`firstPayment`) | The first x402 payment to a service, unless a human approves it or a mandate the person signed names its payee. |
 | `x402.payeeRiskThreshold` | Optional. An x402 payment to a mainnet payee the tGBP API screens at this risk or above: `high` (the default) refuses `high` and `ofac`, and `medium` refuses `medium` too. Throws `PAYEE_HIGH_RISK`. |
 | `x402.allowUnscreenedPayee` | Optional, default `false`. An x402 payment to a mainnet payee the tGBP API could not screen is refused with `PAYEE_UNSCREENED`, unless this is `true`. |
 
@@ -329,7 +329,8 @@ so it proves each decision follows from its rules and inputs, not that the input
 person signed, and a payment must fit the mandate as well as the policy. The policy's
 `mandates.keys` lists the public keys whose mandates it accepts; without it, a payment with a
 mandate is refused. A refusal names `rule: 'mandate'` and the constraint in `details.constraint`,
-and the receipt names the mandate. One open Payment Mandate with a `payment.budget` and a
+and the receipt names the mandate. A mandate whose signer named the payee approves the first
+payment to its service, so the owner is not asked. One open Payment Mandate with a `payment.budget` and a
 `payment.agent_recurrence` covers a whole task, as v0.1's Intent Mandate did (v0.2 defines only
 [Checkout and Payment Mandates](https://ap2-protocol.org/ap2/specification/)): the guard counts
 the payments it allowed under the mandate from its ledger, so a restart on the same ledger
@@ -358,7 +359,9 @@ The first x402 payment to each service waits for a human too: through the MCP cl
 the ledger records a payment to a service, its category budget and the per-minute limit decide
 alone. Without an approver, the first payment to every service is refused with
 `rule: 'firstPayment'` and a message that says `approval required`. The ledger marks the
-approved payment `"firstPayment": true`. A `tgbp_x402_pay` call stops after 45 seconds, so a
+approved payment `"firstPayment": true`. A payment under an AP2 mandate whose signer named its
+payee needs no human: the mandate is the approval, the ledger marks it `"mandateApproved": true`,
+and its receipt names `rule: 'mandate'`. A `tgbp_x402_pay` call stops after 45 seconds, so a
 client that asks the human during the call gives them that long. A cancel before the human
 answers pays and records nothing, and the next call asks again.
 

@@ -176,6 +176,37 @@ export function authorityOf(mandates: readonly VerifiedMandate[]): MandateRef | 
   return last(mandates.find((m) => last(m)?.type === 'payment') ?? mandates[0])
 }
 
+/**
+ * Whether a mandate the person signed names `payee`: an open mandate in `payment.allowed_payees`,
+ * `checkout.allowed_merchants` or its preset `payee`, a closed one in its `payee` or its checkout's
+ * merchant. Only a chain's first hop counts. The person signed it under a key the spend policy
+ * trusts, and the agent signed every hop after it, so a payee named there is the agent's choice.
+ */
+export function namesPayee(mandates: readonly VerifiedMandate[], payee: string): boolean {
+  const named = (merchant: unknown) =>
+    isRecord(merchant) && typeof merchant.id === 'string' && sameDestination(merchant.id, payee)
+  return mandates.some((mandate) => {
+    const root = mandate.hops[0]
+    if (root === undefined) return false
+    const { claims, ref } = root
+    if (ref.stage === 'closed') {
+      if (ref.type === 'payment') return named(claims.payee)
+      try {
+        return named(jwtPayload(claims.checkout_jwt as string).merchant)
+      } catch {
+        return false
+      }
+    }
+    if (named(claims.payee)) return true
+    return (claims.constraints as Record<string, unknown>[]).some(
+      (constraint) =>
+        (constraint.type === 'payment.allowed_payees' ||
+          constraint.type === 'checkout.allowed_merchants') &&
+        (constraint.allowed as unknown[]).some(named),
+    )
+  })
+}
+
 /** Every hop of every mandate, for the spend ledger. */
 export function hopsOf(mandates: readonly VerifiedMandate[]): MandateRef[] {
   return mandates.flatMap((mandate) => mandate.hops.map((hop) => hop.ref))
