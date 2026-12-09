@@ -33,6 +33,7 @@ import type { MandateRef } from '../agent/mandates.js'
 import {
   matchService,
   POLICY_DECIMALS,
+  parseSpendPolicy,
   sameDestination,
   type X402Service,
 } from '../agent/policy.js'
@@ -1355,8 +1356,10 @@ function paymentFetch<Payee extends string>(
   fetchFn: typeof fetch,
 ): TgbpPaymentFetch<Payee> {
   const { token, network, payer, limit, http } = rail
-  // The policy cannot change under a guard, so its hash is taken once.
-  const policyHash = receipts ? spendPolicyHash(guard.policy) : ''
+  // The rule set receipts name, read once in the form verifyLedger reads it back. The kit's guard
+  // holds it frozen; a guard of your own whose policy does not parse fails here, before any payment.
+  const ruleSet = receipts ? parseSpendPolicy(guard.policy) : guard.policy
+  const policyHash = receipts ? spendPolicyHash(ruleSet) : ''
 
   async function pay(
     input: string | URL | Request,
@@ -1485,7 +1488,7 @@ function paymentFetch<Payee extends string>(
             authority: authority(policyHash, rule, null),
             outcome: 'refused',
           },
-          guard.policy,
+          ruleSet,
         )
         .then(
           (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
@@ -1550,7 +1553,7 @@ function paymentFetch<Payee extends string>(
               ...(inputs ? { inputs } : {}),
               outcome: 'refused',
             },
-            guard.policy,
+            ruleSet,
           )
           .then(
             (receipt) => annotate(error, { receipt: { id: receipt.id, sig: receipt.sig } }),
@@ -1575,7 +1578,7 @@ function paymentFetch<Payee extends string>(
             ...(inputs ? { inputs } : {}),
             outcome: 'authorized',
           },
-          guard.policy,
+          ruleSet,
         )
       } catch (cause) {
         // Nothing is signed without a receipt. The guard's entry stays: the ledger may overstate.

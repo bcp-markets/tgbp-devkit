@@ -6,6 +6,7 @@
  *
  * It reads only the two files. Exits 1 when a line fails, naming the line.
  */
+import { createPublicKey } from 'node:crypto'
 import { access, readFile } from 'node:fs/promises'
 
 import { verifyLedger } from './receipts.js'
@@ -26,7 +27,13 @@ async function main(): Promise<void> {
   const key = await readFile(keyPath, 'utf8').catch((cause) => {
     throw new Error(`Cannot read the public key ${keyPath}`, { cause })
   })
-  const result = await verifyLedger(ledgerPath, key)
+  let publicKey: ReturnType<typeof createPublicKey>
+  try {
+    publicKey = createPublicKey(key)
+  } catch (cause) {
+    throw new Error(`Cannot read ${keyPath} as a public key`, { cause })
+  }
+  const result = await verifyLedger(ledgerPath, publicKey)
   if (!result.ok) {
     console.error(`${ledgerPath}:${result.line} fails: ${result.problem}`)
     process.exitCode = 1

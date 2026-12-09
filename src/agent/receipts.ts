@@ -256,7 +256,9 @@ export class ReceiptLedger {
    */
   async recordReceipt(fields: ReceiptFields, policy: SpendPolicy): Promise<ReceiptRecord> {
     const hash = fields.authority.policy_hash
-    if (spendPolicyHash(policy) !== hash) {
+    // Stored as verifyLedger reads it back, so a rule set it writes always verifies.
+    const parsed = parseSpendPolicy(policy)
+    if (spendPolicyHash(parsed) !== hash) {
       throw new Error(`the receipt names rule set ${hash}, which is not the policy given`)
     }
     return this.append<ReceiptRecord>((records) => {
@@ -264,7 +266,9 @@ export class ReceiptLedger {
         (record) => record.type === 'rules' && record.policy_hash === hash,
       )
       return [
-        ...(stored ? [] : [{ type: 'rules' as const, fields: { policy_hash: hash, policy } }]),
+        ...(stored
+          ? []
+          : [{ type: 'rules' as const, fields: { policy_hash: hash, policy: parsed } }]),
         { type: 'receipt', fields },
       ]
     })
@@ -451,17 +455,27 @@ export async function verifyLedger(
       if (pounds !== undefined && !samePrice(pounds, record.payment_amount?.amount)) {
         return fail('its inputs.amount is not its payment_amount, or is not above zero')
       }
+      // The x402 client screens every payee before the guard, so the kit never writes one without.
+      if (record.inputs !== undefined && record.screening === undefined) {
+        return fail("it records the guard's inputs but no payee screen")
+      }
       let decision: ReturnType<typeof rerunDecision>
       try {
         decision = rerunDecision(policy, record)
       } catch (error) {
-        return fail(`its inputs cannot be read: ${(error as Error).message}`)
+        return fail(`its decision cannot be re-run: ${(error as Error).message}`)
       }
       if ('missing' in decision) {
-        // A guard of your own records no inputs, so there is nothing to re-run.
         if (decision.missing !== 'inputs') {
           return fail(`its inputs lack ${decision.missing}, so its decision cannot be re-run`)
         }
+        // A payee refusal needs no inputs, so one the re-run's screen lets through differs.
+        if (PAYEE_RULES.includes(record.authority.rule)) {
+          return fail(
+            `it records refused by rule ${record.authority.rule}, and a re-run under rule set ${hash} screens the payee as allowed`,
+          )
+        }
+        // A guard of your own records no inputs, so there is nothing to re-run.
         notRerun += 1
       } else {
         const recorded = record.outcome === 'refused' ? 'refused' : 'authorized'
@@ -620,6 +634,9 @@ function parseRecord(line: string): ReceiptLedgerRecord {
   }
   return record as ReceiptLedgerRecord
 }
+
+/** The rules the x402 client refuses a payee by, before the guard runs. */
+const PAYEE_RULES: readonly string[] = ['payeeRiskThreshold', 'allowUnscreenedPayee']
 
 /** Whether `pounds` is more than zero and the same amount as `pence`. */
 function samePrice(pounds: unknown, pence: unknown): boolean {

@@ -542,7 +542,7 @@ describe('verifyLedger re-running decisions', () => {
     expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
       ok: false,
       line: 2,
-      problem: expect.stringContaining('its inputs cannot be read'),
+      problem: expect.stringContaining('its decision cannot be re-run'),
     })
   })
 
@@ -591,6 +591,57 @@ describe('verifyLedger re-running decisions', () => {
       line: 3,
       problem: 'its inputs.amount is not its payment_amount, or is not above zero',
     })
+  })
+
+  it('fails a payee refusal the re-run screen lets through, and a coerced input', async () => {
+    const records = parse(await decideTwo())
+    const screened = {
+      verdict: 'high',
+      chain: 'base',
+      riskScore: 80,
+      directHit: false,
+      sanctionsDesignations: [],
+      screenedAt: NOW.toISOString(),
+      fromCache: false,
+    }
+    await ledger.recordReceipt(
+      {
+        ...FIELDS,
+        screening: screened as ReceiptFields['screening'],
+        authority: { ...FIELDS.authority, rule: 'payeeRiskThreshold' },
+        outcome: 'refused',
+      },
+      POLICY,
+    )
+    // Refused before the guard, so the screen alone re-runs it.
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: true,
+      rerun: 3,
+    })
+    const withPayee = parse((await readFile(ledger.path, 'utf8')).trimEnd().split('\n'))
+    ;(withPayee[3] as Line).screening = { ...screened, verdict: 'low', riskScore: 5 }
+    await resign(withPayee)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: false,
+      line: 4,
+      problem: expect.stringContaining('screens the payee as allowed'),
+    })
+    // A string "false" must not read as an approval.
+    ;(records[1] as Line).inputs.approved = 'false'
+    await resign(records)
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
+      ok: false,
+      line: 2,
+      problem: 'its decision cannot be re-run: its inputs.approved is malformed',
+    })
+  })
+
+  it('stores a policy in the form it reads back, so a policy spelling out defaults verifies', async () => {
+    const spelled = { ...POLICY, allowUnreachableCredentialStatus: false }
+    await ledger.recordReceipt(FIELDS, spelled)
+    const [rules] = await ledger.records()
+    expect(rules).toMatchObject({ policy_hash: spendPolicyHash(POLICY), policy: POLICY })
+    expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({ ok: true })
   })
 
   it('fails a version 1 receipt written after a rule set', async () => {

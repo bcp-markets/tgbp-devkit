@@ -11,7 +11,7 @@
 import { formatAmount } from '../amount.js'
 import { refusePayee } from '../x402/screening.js'
 import type { SpendPolicyRule } from './guard.js'
-import type { LedgerCredential, PayeeScreening } from './ledger.js'
+import { LEDGER_CREDENTIAL_STATUSES, type LedgerCredential, type PayeeScreening } from './ledger.js'
 import {
   matchService,
   POLICY_DECIMALS,
@@ -199,6 +199,8 @@ export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun
   }
   const { inputs } = receipt
   if (!inputs) return { missing: 'inputs' }
+  const malformed = malformedInput(inputs)
+  if (malformed) throw new Error(`its inputs.${malformed} is malformed`)
 
   const checkedAt = new Date(inputs.checked_at)
   if (Number.isNaN(checkedAt.getTime())) return { missing: 'checked_at' }
@@ -241,6 +243,44 @@ export function rerunDecision(policy: SpendPolicy, receipt: RerunReceipt): Rerun
   if (inputs.paid_service_before) return { outcome: 'authorized', rule: 'services' }
   if (inputs.approved === undefined) return { missing: 'approved' }
   return inputs.approved ? { outcome: 'authorized', rule: 'firstPayment' } : refused('firstPayment')
+}
+
+/** The first recorded input of the wrong type, so a coerced value never decides a re-run. */
+function malformedInput(inputs: DecisionInputs): keyof DecisionInputs | undefined {
+  const { credential, mandate_refusal: mandate } = inputs
+  const optional = (value: unknown, type: string) => value === undefined || typeof value === type
+  const checks: [keyof DecisionInputs, boolean][] = [
+    ['chain', typeof inputs.chain === 'string'],
+    ['checked_at', typeof inputs.checked_at === 'string'],
+    ['amount', optional(inputs.amount, 'string')],
+    ['spent_today', optional(inputs.spent_today, 'string')],
+    ['category_spent', optional(inputs.category_spent, 'string')],
+    [
+      'payments_last_minute',
+      inputs.payments_last_minute === undefined ||
+        (Number.isSafeInteger(inputs.payments_last_minute) && inputs.payments_last_minute >= 0),
+    ],
+    ['paid_service_before', optional(inputs.paid_service_before, 'boolean')],
+    ['approved', optional(inputs.approved, 'boolean')],
+    ['ledger_error', inputs.ledger_error === undefined || inputs.ledger_error === true],
+    [
+      'credential',
+      credential === undefined ||
+        (typeof credential === 'object' &&
+          credential !== null &&
+          (LEDGER_CREDENTIAL_STATUSES as readonly unknown[]).includes(credential.status) &&
+          (credential.unreadable === undefined || credential.unreadable === true)),
+    ],
+    [
+      'mandate_refusal',
+      mandate === undefined ||
+        (typeof mandate === 'object' &&
+          mandate !== null &&
+          (mandate.stage === 'verify' || mandate.stage === 'limits') &&
+          typeof mandate.constraint === 'string'),
+    ],
+  ]
+  return checks.find(([, ok]) => !ok)?.[0]
 }
 
 /** A mandate's refusal, as the re-run sees it: the guard recorded it as an input. */
