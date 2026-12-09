@@ -674,10 +674,11 @@ describe('createTgbpPaymentFetch', () => {
 
     it("records the mandate a payment was made under in the receipt's mandate field", async () => {
       const user = testKey()
+      // The person named the payee, so the mandate approves the first payment: the owner is never asked.
       const mandated = createSpendGuard({
         policy: { ...policy(), mandates: { keys: [user.jwk] } },
         ledgerPath,
-        approver: async () => true,
+        approver: async () => false,
       })
       const fetchPaid = createTgbpPaymentFetch({
         publicClient,
@@ -688,7 +689,10 @@ describe('createTgbpPaymentFetch', () => {
         receipts,
       })
       const mandate = rootMandate(
-        closedPayment(PAY_TO, 5, { transaction_id: 'quote-checkout' }),
+        closedPayment(PAY_TO, 5, {
+          transaction_id: 'quote-checkout',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
         user,
       )
       await fetchPaid(`${server.url}/quote`, undefined, { ...REASON, mandate })
@@ -696,7 +700,7 @@ describe('createTgbpPaymentFetch', () => {
       expect(receipt).toMatchObject({ outcome: 'settled' })
       expect(receipt?.authority).toEqual({
         policy_hash: spendPolicyHash(mandated.policy),
-        rule: 'firstPayment',
+        rule: 'mandate',
         mandate: {
           id: 'quote-checkout',
           type: 'payment',
@@ -704,7 +708,8 @@ describe('createTgbpPaymentFetch', () => {
           hash: mandateHash(mandate),
         },
       })
-      // The receipt is signed over the mandate it names.
+      expect(receipt?.inputs).toMatchObject({ paid_service_before: false, payee_named: true })
+      // The receipt is signed over the mandate it names, and its re-run gives the same rule.
       expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
         ok: true,
       })

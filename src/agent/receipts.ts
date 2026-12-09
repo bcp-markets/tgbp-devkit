@@ -63,8 +63,9 @@ export interface ReceiptAuthority {
   /**
    * The rule that decided. A refusal names the rule that refused it. An
    * allowed payment names `firstPayment` when its owner approved it as the
-   * first payment to a service, and `services` otherwise: a service paid
-   * before, inside its budgets.
+   * first payment to a service, `mandate` when a mandate whose signer named
+   * its payee approved that first payment instead, and `services` otherwise:
+   * a service paid before, inside its budgets.
    */
   rule: string
   /**

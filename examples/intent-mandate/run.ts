@@ -206,6 +206,7 @@ async function main(): Promise<void> {
     mandates: { keys: [person.jwk] },
   }
   // A new guard is a restart: it knows only what the spend ledger holds.
+  let ownerAsked = 0
   const startAgent = () =>
     createTgbpPaymentFetch({
       publicClient,
@@ -215,10 +216,10 @@ async function main(): Promise<void> {
       guard: createSpendGuard({
         policy,
         ledgerPath,
-        // The guard's own check of a service it has never paid: once per service, not per payment.
+        // The mandate names the payee, so it approves the first payment and the owner is never asked.
         approver: async () => {
-          log('The owner approves the first payment to the quote service')
-          return true
+          ownerAsked++
+          throw new Error('the guard asked the owner: the mandate did not count as the approval')
         },
       }),
     })
@@ -251,6 +252,8 @@ async function main(): Promise<void> {
         `payment ${n} moved exactly ${PENCE}p of test tGBP to ${payTo} in block ${receipt.blockNumber}`,
       )
     }
+
+    check(ownerAsked === 0, 'the mandate approved the first payment: the owner was never asked')
 
     log('The agent restarts: a new spend guard on the same ledger')
     pay = startAgent()

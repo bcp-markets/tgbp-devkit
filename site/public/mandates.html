@@ -164,8 +164,15 @@ console.log(paid.receipt)</code></pre>
       fails to settle. A payment past the budget, to another payee or after <code>exp</code> is
       refused before it is signed, and <code>details.constraint</code> names the limit:
       <code>payment.budget</code>, <code>payment.allowed_payees</code> or <code>exp</code>. The
-      spend policy still applies inside the mandate: the guard asks the owner once before the
-      first payment to a new service, as it does without a mandate.
+      spend policy still applies inside the mandate, with one change. A mandate that names the
+      payee and carries an <code>exp</code> approves the first payment to a new service, so the
+      guard asks nobody. It names the payee in <code>payment.allowed_payees</code>,
+      <code>checkout.allowed_merchants</code> or an open Payment Mandate's <code>payee</code>, or
+      as a closed mandate's payee or merchant. Only the first SD-JWT in a chain counts, the one the
+      person signed under a key the policy trusts. The agent signs every later one, so a payee
+      named only there still needs the owner's approval, as does a mandate that names no payee or
+      never expires. The receipt names <code>rule: 'mandate'</code> for a first payment the mandate
+      approved, and <code>firstPayment</code> for one the owner approved.
       <a href="https://github.com/bcp-markets/tgbp-devkit/tree/main/examples/intent-mandate"><code>examples/intent-mandate</code></a>
       runs a 15p task on Base Sepolia: three 5p payments pass, and the fourth is refused.
     </p>

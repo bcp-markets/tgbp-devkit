@@ -35,6 +35,11 @@ export interface LedgerEntry {
   category?: string
   /** x402 payments only: set on the first payment to a service, which its owner approved. */
   firstPayment?: true
+  /**
+   * x402 payments under AP2 mandates only: set on the first payment to a service when a mandate
+   * the person signed names its payee, so the mandate approved it and nobody was asked.
+   */
+  mandateApproved?: true
   /** x402 payments under AP2 mandates only: the mandate the payment was made under. */
   mandate?: MandateRef
   /** x402 payments under AP2 mandates only: every hop of every mandate it came with. */
@@ -300,7 +305,7 @@ export function sumDay(entries: LedgerEntry[], day: string): bigint {
     .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
 }
 
-function isMandateRef(value: unknown): value is MandateRef {
+export function isMandateRef(value: unknown): value is MandateRef {
   const ref = value as Partial<MandateRef> | null
   return (
     typeof ref === 'object' &&
