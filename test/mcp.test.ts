@@ -1045,9 +1045,11 @@ describe('tgbp_x402_pay', () => {
       outcome: 'settled',
       transaction_id: SETTLE_HASH,
     })
+    // The rule set, the receipt and its outcome; the decision re-runs and matches.
     expect(await verifyLedger(ledger.path, await ledger.publicKey())).toMatchObject({
       ok: true,
-      records: 2,
+      records: 3,
+      rerun: 1,
     })
   })
 

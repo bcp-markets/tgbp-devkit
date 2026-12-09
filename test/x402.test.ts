@@ -650,7 +650,7 @@ describe('createTgbpPaymentFetch', () => {
 
     /** Every field a receipt for a 5p quote carries, whatever its outcome. */
     const quoteReceipt = (spendGuard: SpendGuard, rule: string) => ({
-      v: 1,
+      v: 2,
       type: 'receipt',
       id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       iat: expect.any(Number),
@@ -664,7 +664,11 @@ describe('createTgbpPaymentFetch', () => {
       reason: REASON.reason,
       // The anvil token is a copy of Base Sepolia's, a testnet, so its payee is not screened.
       screening: { verdict: 'skipped', reason: 'testnet' },
+      // What the guard decided from, so verifyLedger can re-run the decision.
+      inputs: expect.objectContaining({ chain: 'anvil', checked_at: expect.any(String) }),
       kid: expect.stringMatching(/^[\w-]{43}$/),
+      // The line before is the rule set, stored with the first receipt under it.
+      prev_hash: expect.stringMatching(/^[\w-]{43}$/),
       sig: expect.stringMatching(/^[\w-]{86}$/),
     })
 
@@ -714,7 +718,6 @@ describe('createTgbpPaymentFetch', () => {
         ...quoteReceipt(guard, 'firstPayment'),
         outcome: 'settled',
         transaction_id: SETTLE_HASH,
-        prev_hash: null,
         outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
       })
       expect(first.receipt).toEqual({
@@ -727,13 +730,41 @@ describe('createTgbpPaymentFetch', () => {
         ...quoteReceipt(guard, 'services'),
         outcome: 'settled',
         transaction_id: SETTLE_HASH,
-        prev_hash: expect.stringMatching(/^[\w-]{43}$/),
         outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
       })
       expect(second.receipt?.id).toBe(secondReceipt?.id)
+      // The rule set, two receipts and their outcomes; both decisions re-run and match.
       expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
         ok: true,
-        records: 4,
+        records: 5,
+        rerun: 2,
+        notRerun: 0,
+      })
+    })
+
+    it('receipts a refused and an allowed payment, and verifyLedger re-runs both', async () => {
+      const elsewhere = createSpendGuard({
+        policy: { ...policy(), destinations: ['0x9999999999999999999999999999999999999999'] },
+        ledgerPath,
+      })
+      await payWithReceipts(elsewhere)(`${server.url}/quote`).catch(() => undefined)
+      await payWithReceipts()(`${server.url}/quote`)
+      const [refused, allowed] = await receipts.receipts()
+      expect(refused).toMatchObject({ outcome: 'refused', authority: { rule: 'destinations' } })
+      expect(allowed).toMatchObject({ outcome: 'settled', authority: { rule: 'firstPayment' } })
+      // Each guard's rule set is stored once, before its first receipt.
+      const records = await receipts.records()
+      expect(records.map((record) => record.type)).toEqual([
+        'rules',
+        'receipt',
+        'rules',
+        'receipt',
+        'outcome',
+      ])
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+        rerun: 2,
+        notRerun: 0,
       })
     })
 
@@ -747,13 +778,13 @@ describe('createTgbpPaymentFetch', () => {
       expect(receipt).toEqual({
         ...quoteReceipt(elsewhere, 'destinations'),
         outcome: 'refused',
-        prev_hash: null,
       })
       expect(error).toMatchObject({
         code: 'SPEND_POLICY_DENIED',
         details: { rule: 'destinations', receipt: { id: receipt?.id, sig: receipt?.sig } },
       })
-      expect(await receipts.records()).toHaveLength(1)
+      // The rule set and the receipt.
+      expect(await receipts.records()).toHaveLength(2)
       expect(fake.calls.verify).toHaveLength(0)
     })
 
@@ -771,7 +802,6 @@ describe('createTgbpPaymentFetch', () => {
       expect(receipt).toEqual({
         ...quoteReceipt(revoked, 'agentCredential'),
         outcome: 'refused',
-        prev_hash: null,
       })
       expect(error).toMatchObject({
         code: 'AGENT_REVOKED',
@@ -790,10 +820,9 @@ describe('createTgbpPaymentFetch', () => {
         error: 'PAYMENT_REFUSED',
         // The signed payment stays valid until then, so it may still settle.
         deadline: expect.any(Number),
-        prev_hash: null,
         outcome_sig: expect.stringMatching(/^[\w-]{86}$/),
       })
-      const [allowed, outcome] = await receipts.records()
+      const [, allowed, outcome] = await receipts.records()
       expect(allowed).toMatchObject({ type: 'receipt', outcome: 'authorized' })
       expect(outcome).toMatchObject({ type: 'outcome', receipt: allowed?.id, outcome: 'failed' })
       expect(error).toMatchObject({
@@ -822,7 +851,7 @@ describe('createTgbpPaymentFetch', () => {
         outcome: 'unconfirmed',
         error: 'PAYMENT_UNCONFIRMED',
       })
-      const [, outcome] = await receipts.records()
+      const [, , outcome] = await receipts.records()
       expect(outcome).toMatchObject({
         deadline: (error as { details: { deadline: number } }).details.deadline,
       })
@@ -968,6 +997,11 @@ describe('createTgbpPaymentFetch', () => {
         screening: (error as { details: { screening: unknown } }).details.screening,
       })
       expect(error).toMatchObject({ details: { receipt: { id: receipt?.id, sig: receipt?.sig } } })
+      // Refused before the guard, so the screen and the rule set alone re-run it.
+      expect(await verifyLedger(receipts.path, await receipts.publicKey())).toMatchObject({
+        ok: true,
+        rerun: 1,
+      })
       return receipt
     }
 

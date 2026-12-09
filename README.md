@@ -313,6 +313,18 @@ edited, deleted or reordered line. A paid call returns `receipt.id` and `receipt
 and how they map to Mastercard Verifiable Intent, are on the
 [receipts page](https://dev.tokenisedgbp.com/receipts).
 
+**Re-running a ledger.** The ledger stores each spend policy once, in a signed `rules` record,
+with the policy's SHA-256 as its version. Each receipt names that version in
+`authority.policy_hash`. Its `inputs` record what the guard decided from beyond the policy: the
+amount, when it checked the expiry, what the spend ledger held, the credential's status, the
+owner's answer and any mandate's verdict.
+
+`verifyLedger` re-runs each decision, refused or allowed, on those inputs under the rule set it
+names. It names the first receipt whose recorded decision differs. It reads only the ledger and
+the public key, with no network; from a shell, run
+`tgbp-receipts verify <receipt ledger> <public key PEM>`. The re-run takes the inputs as given,
+so it proves each decision follows from its rules and inputs, not that the inputs are true.
+
 **AP2 mandates.** Give `tgbp_x402_pay` a `mandate`, an AP2 v0.2 Checkout or Payment Mandate the
 person signed, and a payment must fit the mandate as well as the policy. The policy's
 `mandates.keys` lists the public keys whose mandates it accepts; without it, a payment with a

@@ -75,6 +75,13 @@
         resolves with the ledger entry it recorded; a custom guard should return it too.
       </li>
       <li>
+        Receipts record the spend policy they were decided under, stored once in the ledger, and
+        the inputs the guard decided from. <code>verifyLedger</code> and the new
+        <code>tgbp-receipts verify</code> command re-run every decision and name the first that
+        differs: see <a href="/receipts">re-run every decision</a>. Receipts are now version 2,
+        and <code>ReceiptLedger.recordReceipt</code> takes the policy as its second argument.
+      </li>
+      <li>
         x402 payments under an AP2 v0.2 Checkout or Payment Mandate: pass <code>mandate</code>, and
         the spend guard refuses a payment the mandate does not allow. The policy's new
         <code>mandates.keys</code> lists whose mandates it accepts, and the receipt names the

@@ -21,6 +21,7 @@ import {
   zeroAddress,
 } from 'viem'
 
+import { inputsOf } from '../agent/decision.js'
 import {
   MAX_REASON_LENGTH,
   type SpendGuard,
@@ -1477,12 +1478,15 @@ function paymentFetch<Payee extends string>(
     if (receipts) {
       const rule = refusal.details.rule as string
       await receipts
-        .recordReceipt({
-          ...screened,
-          // Refused before the guard, so no mandate verified and none was used.
-          authority: authority(policyHash, rule, null),
-          outcome: 'refused',
-        })
+        .recordReceipt(
+          {
+            ...screened,
+            // Refused before the guard, so no mandate verified and none was used.
+            authority: authority(policyHash, rule, null),
+            outcome: 'refused',
+          },
+          guard.policy,
+        )
         .then(
           (receipt) => annotate(refusal, { receipt: { id: receipt.id, sig: receipt.sig } }),
           (cause) => annotate(refusal, { receiptError: errorMessage(cause) }),
@@ -1532,16 +1536,22 @@ function paymentFetch<Payee extends string>(
         (isTgbpKitError(error, 'SPEND_POLICY_DENIED') || isTgbpKitError(error, 'AGENT_REVOKED'))
       ) {
         const rule = error.details.rule
+        // The kit's guard attaches what it decided from; a guard of your own does not.
+        const inputs = inputsOf(error)
         await receipts
-          .recordReceipt({
-            ...decision,
-            authority: authority(
-              policyHash,
-              typeof rule === 'string' ? rule : 'unknown',
-              mandateOf(error.details.mandate),
-            ),
-            outcome: 'refused',
-          })
+          .recordReceipt(
+            {
+              ...decision,
+              authority: authority(
+                policyHash,
+                typeof rule === 'string' ? rule : 'unknown',
+                mandateOf(error.details.mandate),
+              ),
+              ...(inputs ? { inputs } : {}),
+              outcome: 'refused',
+            },
+            guard.policy,
+          )
           .then(
             (receipt) => annotate(error, { receipt: { id: receipt.id, sig: receipt.sig } }),
             (cause) => annotate(error, { receiptError: errorMessage(cause) }),
@@ -1552,16 +1562,21 @@ function paymentFetch<Payee extends string>(
     let receipt: ReceiptRecord | undefined
     if (receipts) {
       try {
-        receipt = await receipts.recordReceipt({
-          ...decision,
-          // A custom guard that returns no entry cannot say whether the owner approved it.
-          authority: authority(
-            policyHash,
-            entry === undefined ? 'unknown' : entry.firstPayment ? 'firstPayment' : 'services',
-            mandateOf(entry?.mandate),
-          ),
-          outcome: 'authorized',
-        })
+        const inputs = inputsOf(entry)
+        receipt = await receipts.recordReceipt(
+          {
+            ...decision,
+            // A custom guard that returns no entry cannot say whether the owner approved it.
+            authority: authority(
+              policyHash,
+              entry === undefined ? 'unknown' : entry.firstPayment ? 'firstPayment' : 'services',
+              mandateOf(entry?.mandate),
+            ),
+            ...(inputs ? { inputs } : {}),
+            outcome: 'authorized',
+          },
+          guard.policy,
+        )
       } catch (cause) {
         // Nothing is signed without a receipt. The guard's entry stays: the ledger may overstate.
         throw receiptsDenied(receipts, decision.url, 'the payment was not signed', cause)

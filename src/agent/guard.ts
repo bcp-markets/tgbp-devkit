@@ -14,6 +14,19 @@ import {
   MalformedCredential,
 } from './credential.js'
 import {
+  attachInputs,
+  credentialAllows,
+  type DecisionInputs,
+  destinationRefusal,
+  expiryRefusal,
+  limitRefusal,
+  perTransferRefusal,
+  type Refusal,
+  type SpendState,
+  scopeRefusal,
+  serviceOf,
+} from './decision.js'
+import {
   type LedgerCredential,
   type LedgerEntry,
   type LedgerRecord,
@@ -36,12 +49,10 @@ import {
   verifyMandate,
 } from './mandates.js'
 import {
-  matchService,
   POLICY_DECIMALS,
   parseSpendPolicy,
   type SpendAction,
   type SpendPolicy,
-  sameDestination,
   toPolicyUnits,
   type X402Service,
 } from './policy.js'
@@ -239,64 +250,87 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
   const now = options.now ?? (() => new Date())
   const approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
   const expiresAt = Date.parse(policy.expiresAt)
-  const perTransferCap = toPolicyUnits(policy.perTransferCap)
   const dailyCap = toPolicyUnits(policy.dailyCap)
   const approvalAbove = toPolicyUnits(policy.redemptionApprovalAbove)
-  const { x402 } = policy
-  const categoryBudgets = new Map(
-    Object.entries(x402?.categoryBudgets ?? {}).map(([category, pounds]) => [
-      category,
-      toPolicyUnits(pounds),
-    ]),
-  )
-  const categoryOf = new Map(x402?.services.map(({ match, category }) => [match, category]))
+  const categoryOf = new Map(policy.x402?.services.map(({ match, category }) => [match, category]))
   const mandateKeys = policy.mandates?.keys.map((key) => publicKeyOf(key)) ?? []
   const credentialStatus = statusChecker(options, now)
 
-  function checkExpiry(request: SpendRequest): void {
-    if (now().getTime() >= expiresAt) {
-      throw denied('expiresAt', `the spend policy expired at ${policy.expiresAt}`, request)
-    }
+  function checkExpiry(request: SpendRequest, inputs: DecisionInputs): void {
+    const at = now()
+    inputs.checked_at = at.toISOString()
+    const refusal = expiryRefusal(policy, at)
+    if (refusal) throw refused(refusal, request)
   }
 
-  async function readLedger(request: SpendRequest): Promise<LedgerEntry[]> {
+  async function readLedger(request: SpendRequest, inputs: DecisionInputs): Promise<LedgerEntry[]> {
     try {
       return await ledger.entries()
     } catch (error) {
+      inputs.ledger_error = true
       throw ledgerDenied(ledger.path, request, error)
     }
   }
 
-  /** The cap or budget `amount` would break at time `at`, given what `entries` already spent. */
+  /**
+   * The cap or budget `amount` would break at time `at`, given what `entries` already spent. It
+   * records what it checked against in `inputs`.
+   */
   function overLimit(
-    request: SpendRequest,
+    request: Exclude<SpendRequest, { action: 'balance' }>,
     amount: bigint,
     service: X402Service | undefined,
     entries: LedgerEntry[],
     at: Date,
+    inputs: DecisionInputs,
     mandates: readonly VerifiedMandate[] = [],
   ): TgbpKitError | undefined {
-    const spent = sumDay(entries, utcDay(at))
-    if (spent + amount > dailyCap) return dailyCapDenied(request, spent)
-    if (mandates.length > 0 && request.action === 'x402') {
-      const refusal = checkMandates(
-        mandates,
-        { payee: request.destination, amount, at },
-        entries.filter((entry) => entry.action === 'x402'),
-      )
-      if (refusal) {
-        return denied('mandate', refusal.reason, request, {
-          constraint: refusal.constraint,
-          ...(refusal.mandate ? { refusedBy: refusal.mandate } : {}),
-        })
-      }
+    const state = spendState(entries, at, service)
+    const mandateRefusal =
+      mandates.length > 0 && request.action === 'x402'
+        ? checkMandates(
+            mandates,
+            { payee: request.destination, amount, at },
+            entries.filter((entry) => entry.action === 'x402'),
+          )
+        : undefined
+    inputs.spent_today = formatAmount(state.spentToday, POLICY_DECIMALS)
+    if (state.categorySpent !== undefined) {
+      inputs.category_spent = formatAmount(state.categorySpent, POLICY_DECIMALS)
     }
-    if (service === undefined || x402 === undefined) return undefined
+    if (state.paymentsLastMinute !== undefined) {
+      inputs.payments_last_minute = state.paymentsLastMinute
+    }
+    const refusal = limitRefusal(
+      policy,
+      amount,
+      request.amount,
+      service,
+      state,
+      mandateRefusal && {
+        rule: 'mandate',
+        reason: mandateRefusal.reason,
+        extra: {
+          constraint: mandateRefusal.constraint,
+          ...(mandateRefusal.mandate ? { refusedBy: mandateRefusal.mandate } : {}),
+        },
+      },
+    )
+    if (refusal === undefined) return undefined
+    if (refusal.rule === 'mandate' && mandateRefusal) {
+      inputs.mandate_refusal = { stage: 'limits', constraint: mandateRefusal.constraint }
+    }
+    return refused(refusal, request)
+  }
 
-    const budget = categoryBudgets.get(service.category)
-    if (budget === undefined) {
-      return denied('categoryBudgets', `category "${service.category}" has no budget`, request)
-    }
+  /** What `entries` spent, as the caps count it at time `at`. */
+  function spendState(
+    entries: LedgerEntry[],
+    at: Date,
+    service: X402Service | undefined,
+  ): SpendState {
+    const spentToday = sumDay(entries, utcDay(at))
+    if (service === undefined || policy.x402 === undefined) return { spentToday }
     // Rolling windows. An entry dated in the future still counts, so a skewed clock overstates.
     const x402Since = (ms: number) =>
       entries.filter(
@@ -313,23 +347,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
           (entry.service !== undefined && categoryOf.get(entry.service) === service.category),
       )
       .reduce((total, entry) => total + toPolicyUnits(entry.amount), 0n)
-    if (categorySpent + amount > budget) {
-      const spentText = formatAmount(categorySpent, POLICY_DECIMALS)
-      return denied(
-        'categoryBudgets',
-        `${formatAmount(amount, POLICY_DECIMALS)} would take "${service.category}" over its budget of ${formatAmount(budget, POLICY_DECIMALS)} in 24 hours (${spentText} already spent)`,
-        request,
-        { category: service.category, spentInCategory: spentText },
-      )
-    }
-    if (x402Since(MINUTE_MS).length >= x402.paymentsPerMinute) {
-      return denied(
-        'paymentsPerMinute',
-        `the spend policy allows ${x402.paymentsPerMinute} x402 payments a minute`,
-        request,
-      )
-    }
-    return undefined
+    return { spentToday, categorySpent, paymentsLastMinute: x402Since(MINUTE_MS).length }
   }
 
   async function authorize(
@@ -337,13 +355,23 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     signal?: AbortSignal,
   ): Promise<LedgerEntry | undefined> {
     signal?.throwIfAborted()
-    checkExpiry(request)
-    if (!policy.actions.includes(request.action)) {
-      throw denied('actions', `the spend policy does not allow "${request.action}"`, request)
+    const inputs: DecisionInputs = { chain: request.chain, checked_at: '' }
+    try {
+      const entry = await decideAction(request, signal, inputs)
+      return entry && attachInputs(entry, inputs)
+    } catch (error) {
+      throw attachInputs(error, inputs)
     }
-    if (!policy.chains.includes(request.chain)) {
-      throw denied('chains', `the spend policy does not allow chain "${request.chain}"`, request)
-    }
+  }
+
+  async function decideAction(
+    request: SpendRequest,
+    signal: AbortSignal | undefined,
+    inputs: DecisionInputs,
+  ): Promise<LedgerEntry | undefined> {
+    checkExpiry(request, inputs)
+    const scope = scopeRefusal(policy, request.action, request.chain)
+    if (scope) throw refused(scope, request)
     if (request.action === 'balance') return undefined
 
     const { destination } = request
@@ -356,29 +384,32 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       throw new RangeError(`an x402 payment needs a reason of 1 to ${MAX_REASON_LENGTH} characters`)
     }
     // Verified first, so every refusal after names the mandate the payment came with.
-    const mandates = request.action === 'x402' ? verifyMandates(request) : []
+    const mandates = request.action === 'x402' ? verifyMandates(request, inputs) : []
     const authority = authorityOf(mandates)
     try {
-      return await decide(request, signal, destination, mandates, authority)
+      return await decide(request, signal, destination, mandates, authority, inputs)
     } catch (error) {
       throw authority ? withMandate(error, authority) : error
     }
   }
 
   /** The AP2 mandates a payment came with, verified. Throws `SPEND_POLICY_DENIED` for any that fails. */
-  function verifyMandates(request: Extract<SpendRequest, { action: 'x402' }>): VerifiedMandate[] {
+  function verifyMandates(
+    request: Extract<SpendRequest, { action: 'x402' }>,
+    inputs: DecisionInputs,
+  ): VerifiedMandate[] {
     if (request.mandate === undefined) return []
+    const refuse = (reason: string, constraint: string): TgbpKitError => {
+      inputs.mandate_refusal = { stage: 'verify', constraint }
+      return denied('mandate', reason, request, { constraint })
+    }
     const given: unknown = request.mandate
     const texts = typeof given === 'string' ? [given] : Array.isArray(given) ? [...given] : []
     if (texts.length === 0 || texts.length > MAX_MANDATES) {
-      throw denied('mandate', `pass 1 to ${MAX_MANDATES} mandates`, request, {
-        constraint: 'mandate',
-      })
+      throw refuse(`pass 1 to ${MAX_MANDATES} mandates`, 'mandate')
     }
     if (mandateKeys.length === 0) {
-      throw denied('mandate', 'the spend policy trusts no mandate key ("mandates.keys")', request, {
-        constraint: 'mandate',
-      })
+      throw refuse('the spend policy trusts no mandate key ("mandates.keys")', 'mandate')
     }
     return texts.map((text) => {
       try {
@@ -386,7 +417,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       } catch (error) {
         const refusal = mandateRefusal(error)
         if (!refusal) throw error
-        throw denied('mandate', refusal.reason, request, { constraint: refusal.constraint })
+        throw refuse(refusal.reason, refusal.constraint)
       }
     })
   }
@@ -397,6 +428,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     destination: string,
     mandates: readonly VerifiedMandate[],
     authority: MandateRef | undefined,
+    inputs: DecisionInputs,
   ): Promise<LedgerEntry> {
     const swapFields = {
       // Read off any request: a USDC asset on an action other than x402 is refused below.
@@ -410,32 +442,26 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     // Checked as the ledger reads them, so an entry written here always reads back.
     const malformed = malformedSwapField({ action: request.action, ...swapFields })
     if (malformed !== undefined) throw new RangeError(`malformed ${malformed}`)
-    if (!policy.destinations.some((allowed) => sameDestination(allowed, destination))) {
-      throw denied('destinations', `"${destination}" is not an allowed destination`, request)
-    }
+    const unlisted = destinationRefusal(policy, destination)
+    if (unlisted) throw refused(unlisted, request)
     let service: X402Service | undefined
     if (request.action === 'x402') {
-      service = x402 && matchService(x402.services, request.url)
-      if (service === undefined) {
-        throw denied('services', `${request.url} is not an approved x402 service`, request)
-      }
+      const matched = serviceOf(policy, request.url)
+      if ('refusal' in matched) throw refused(matched.refusal, request)
+      service = matched.service
     }
     const amount = toPolicyUnits(request.amount)
     if (amount <= 0n) throw new RangeError('amount must be greater than zero')
-    if (amount > perTransferCap) {
-      throw denied(
-        'perTransferCap',
-        `${request.amount} is over the per-transfer cap of ${policy.perTransferCap}`,
-        request,
-      )
-    }
+    inputs.amount = formatAmount(amount, POLICY_DECIMALS)
+    const overCap = perTransferRefusal(policy, amount, request.amount)
+    if (overCap) throw refused(overCap, request)
     // Before a human is asked, so nobody approves an action a revoked agent asked for.
-    let credential = await checkCredential(request, amount, signal)
+    let credential = await checkCredential(request, amount, signal, inputs)
 
     // Check the caps before asking a human, so nobody approves an action that would fail.
-    const entries = await readLedger(request)
+    const entries = await readLedger(request, inputs)
     signal?.throwIfAborted()
-    const limited = overLimit(request, amount, service, entries, now(), mandates)
+    const limited = overLimit(request, amount, service, entries, now(), inputs, mandates)
     if (limited) throw limited
 
     if (request.action === 'redeem' && amount > approvalAbove) {
@@ -459,20 +485,19 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         )
       }
       // The policy may have expired, or the agent been revoked, while the human was deciding.
-      checkExpiry(request)
-      credential = await checkCredential(request, amount, signal)
+      checkExpiry(request, inputs)
+      credential = await checkCredential(request, amount, signal, inputs)
     }
 
     // A service the ledger has paid before was approved then; the budgets decide from here.
     let firstPayment = false
-    if (
-      request.action === 'x402' &&
-      service !== undefined &&
-      !entries.some(
+    if (request.action === 'x402' && service !== undefined) {
+      inputs.paid_service_before = entries.some(
         (entry) =>
           entry.action === 'x402' && entry.record === undefined && entry.service === service.match,
       )
-    ) {
+    }
+    if (request.action === 'x402' && service !== undefined && !inputs.paid_service_before) {
       const { approved, approverError } = await waitForApproval(
         {
           action: 'x402',
@@ -489,6 +514,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       // A caller that gave up while the owner decided paid nothing, so it records nothing, and
       // the service's first payment still needs the owner's approval.
       signal?.throwIfAborted()
+      inputs.approved = approved
       if (!approved) {
         throw denied(
           'firstPayment',
@@ -497,8 +523,8 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
           { service: service.match, ...(approverError ? { approverError } : {}) },
         )
       }
-      checkExpiry(request)
-      credential = await checkCredential(request, amount, signal)
+      checkExpiry(request, inputs)
+      credential = await checkCredential(request, amount, signal, inputs)
       firstPayment = true
     }
 
@@ -533,9 +559,10 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         const checkedAt = now()
         entry.at = checkedAt.toISOString()
         entry.day = utcDay(checkedAt)
-        return overLimit(request, amount, service, recorded, checkedAt, mandates)
+        return overLimit(request, amount, service, recorded, checkedAt, inputs, mandates)
       })
     } catch (error) {
+      inputs.ledger_error = true
       throw ledgerDenied(ledger.path, request, error)
     }
     if (!result.ok) throw result.refusal
@@ -552,14 +579,17 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     request: Exclude<SpendRequest, { action: 'balance' }>,
     amount: bigint,
     signal: AbortSignal | undefined,
+    inputs: DecisionInputs,
   ): Promise<LedgerCredential | undefined> {
     if (!credentialStatus) return undefined
     const id = credentialStatus.credential.id
     const status = await credentialStatus.check(signal)
     signal?.throwIfAborted()
+    const unreadable = status.state === 'unreachable' && status.unreadable === true
+    inputs.credential = { status: status.state, ...(unreadable ? { unreadable: true } : {}) }
     if (status.state === 'active') return { id, status: 'active' }
     if (status.state === 'unreachable') {
-      if (policy.allowUnreachableCredentialStatus === true && status.unreadable !== true) {
+      if (credentialAllows(policy, status.state, unreadable)) {
         return { id, status: 'unreachable', error: status.error }
       }
       throw denied(
@@ -634,16 +664,6 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
       clearTimeout(timer)
       signal?.removeEventListener('abort', cancel)
     }
-  }
-
-  function dailyCapDenied(request: SpendRequest, spent: bigint): TgbpKitError {
-    const amount = 'amount' in request ? request.amount : '0'
-    return denied(
-      'dailyCap',
-      `${amount} would take today's spend over the daily cap of ${policy.dailyCap} (${formatAmount(spent, POLICY_DECIMALS)} already spent)`,
-      request,
-      { spentToday: formatAmount(spent, POLICY_DECIMALS) },
-    )
   }
 
   async function budget(): Promise<SpendBudget> {
@@ -725,6 +745,10 @@ function recordDenied(path: string, consequence: string, cause: unknown): TgbpKi
     `The spend ledger ${path} cannot be read or written, so ${consequence}`,
     { cause, details: { rule: 'ledger', ledgerPath: path, ledgerError: errorMessage(cause) } },
   )
+}
+
+function refused(refusal: Refusal, request: SpendRequest): TgbpKitError {
+  return denied(refusal.rule, refusal.reason, request, refusal.extra)
 }
 
 function denied(
