@@ -8,6 +8,11 @@
  *   pnpm x402:seller --chain solana-devnet --pay-to <Solana wallet with a tGBP token account>
  *
  * The seller holds no key: the facilitator settles each payment to `--pay-to`.
+ *
+ * On Solana it can also stream: `GET /stream` sells one unit per request in an
+ * MPP `session`, paid by vouchers against a deposit the buyer escrows once
+ * (see `mpp-session.ts`). Sessions need a seller key, so the command line does
+ * not start them; `examples/x402-demo/solana-session.ts` runs one in-process.
  */
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +30,7 @@ import {
 } from '../../src/x402/server.js'
 import { settleOnce } from '../../src/x402/settlement.js'
 import { mppAlongsideX402 } from './mpp.js'
+import { type MppSessionOnSolanaOptions, mppSessionOnSolana } from './mpp-session.js'
 
 /** The price of one quote, in whole pence of tGBP. */
 export const QUOTE_PENCE = 5
@@ -40,6 +46,11 @@ export interface SellerOptions {
   pence?: number
   /** Binds each MPP challenge to its contents. Defaults to a random key per process. */
   mppSecretKey?: string
+  /**
+   * Sells `GET /stream` in MPP sessions on Solana, one unit per request. Solana only: the
+   * seller key pays the open and close transactions' fees and receives each payment.
+   */
+  session?: Omit<MppSessionOnSolanaOptions, 'token' | 'secretKey'>
 }
 
 /**
@@ -55,6 +66,9 @@ export interface SellerOptions {
  * `Payment-Receipt`. While the facilitator reports a settlement pending, the
  * buyer gets 503 with `Retry-After` and retries with the same payment; a
  * payment that has already bought a quote gets 402.
+ *
+ * With `session` on Solana, `GET /stream` sells one unit per request in an MPP
+ * `session`, next to the quote's x402 offer; see `mppSessionOnSolana`.
  */
 export function sellerApp({
   payTo,
@@ -62,9 +76,13 @@ export function sellerApp({
   facilitator,
   pence = QUOTE_PENCE,
   mppSecretKey,
+  session,
 }: SellerOptions): express.Express {
   if (facilitator === undefined && token.network !== 'testnet') {
     throw new TypeError(`tGBP on ${token.chain} is a mainnet token; pass a mainnet facilitator`)
+  }
+  if (session !== undefined && token.family !== 'solana') {
+    throw new TypeError('MPP sessions run on Solana only; pass a Solana token')
   }
   const tgbp = token.network === 'mainnet' ? 'tGBP' : 'test tGBP'
   const description = 'A sterling quote'
@@ -83,6 +101,16 @@ export function sellerApp({
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
   })
+  if (session !== undefined && token.family === 'solana') {
+    app.get(
+      '/stream',
+      mppSessionOnSolana({
+        ...session,
+        token,
+        ...(mppSecretKey === undefined ? {} : { secretKey: mppSecretKey }),
+      }),
+    )
+  }
   // MPP's tgbp method signs a Permit2 payment, so it runs on Base only.
   app.use(
     token.family === 'solana'

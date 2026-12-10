@@ -1,0 +1,57 @@
+diff --git a/dist/server/session/on-chain.js b/dist/server/session/on-chain.js
+index 96cc84a0b0ad4c9367cd626ba3764c49ca0271c7..7eb4de43712cd23bad0d5e60c33888c963017938 100644
+--- a/dist/server/session/on-chain.js
++++ b/dist/server/session/on-chain.js
+@@ -15,7 +15,7 @@
+ // RPC + signer through.
+ import { AccountRole, address, getAddressEncoder, getBase58Decoder, getBase58Encoder, getBase64Codec, getCompiledTransactionMessageDecoder, getI64Encoder, getProgramDerivedAddress, getTransactionDecoder, getU64Encoder, getUtf8Encoder, } from '@solana/kit';
+ import { findAssociatedTokenPda } from '@solana-program/token';
+-import { ASSOCIATED_TOKEN_PROGRAM, defaultTokenProgramForCurrency, resolveStablecoinMint } from '../../constants.js';
++import { ASSOCIATED_TOKEN_PROGRAM, defaultTokenProgramForCurrency, normalizeNetwork, resolveStablecoinMint } from '../../constants.js';
+ import { getDistributeInstruction } from '../../generated/payment-channels/instructions/distribute.js';
+ import { getReclaimInstruction } from '../../generated/payment-channels/instructions/reclaim.js';
+ import { getSettleAndSealInstruction } from '../../generated/payment-channels/instructions/settleAndSeal.js';
+@@ -46,6 +46,15 @@ const TREASURY_OWNER_BYTES = new Uint8Array([
+     0xb0, 0x41, 0xd9, 0xd3, 0x37, 0xb7, 0x21, 0xbe, 0x57, 0x89, 0x4e, 0xb6, 0x9c, 0x3b, 0x68, 0x09, 0xa5, 0x3a, 0x0e,
+     0x2b, 0x6a, 0x23, 0x99, 0xfc, 0x7d, 0x5b, 0x7e, 0xda, 0x8c, 0xac, 0x89, 0xaa,
+ ]);
++/**
++ * Treasury owner baked into the devnet build of the payment-channels program
++ * (4zTeC5mVqWLruDexgU2mV66p9t5vCA9JyiZqdGDUspap). The mainnet owner above does
++ * not appear in the devnet program, so a devnet distribute must use this one.
++ */
++const DEVNET_TREASURY_OWNER_BYTES = new Uint8Array([
++    59, 75, 74, 76, 62, 205, 126, 89, 214, 52, 174, 103, 229, 222, 187, 236, 10, 208, 111, 32, 77, 240, 19, 166, 149,
++    163, 55, 106, 87, 185, 141, 5,
++]);
+ /** Payment-channel open instruction discriminator. */
+ const OPEN_DISCRIMINATOR = 1;
+ const U16_LE = (n) => new Uint8Array([n & 0xff, (n >> 8) & 0xff]);
+@@ -190,7 +199,7 @@ export async function buildDistributeInstruction(args) {
+     const [payerTokenAccount] = await findAssociatedTokenPda({ mint, owner: payer, tokenProgram });
+     const [payeeTokenAccount] = await findAssociatedTokenPda({ mint, owner: payee, tokenProgram });
+     const [eventAuthority] = await findEventAuthorityPda({ programAddress: programId });
+-    const treasury = deriveTreasuryAddress();
++    const treasury = deriveTreasuryAddress(args.network);
+     const [treasuryTokenAccount] = await findAssociatedTokenPda({ mint, owner: treasury, tokenProgram });
+     const recipientTokenAccounts = [];
+     const distributions = [];
+@@ -495,6 +504,7 @@ export async function submitSettleAndDistribute(args) {
+         mint: args.mint,
+         payerAddr: args.payer,
+         programId: args.programId,
++        network: args.network,
+         rentPayer: args.rentPayer,
+         splits: args.splits,
+         tokenProgram,
+@@ -645,8 +655,8 @@ function isPlaceholderSignature(sig) {
+     // The pending placeholder produced by `createServerOpenedPaymentChannelSessionOpener`.
+     return sig.length === 0 || /^1{40,}$/.test(sig);
+ }
+-function deriveTreasuryAddress() {
+-    return getBase58FromBytes(TREASURY_OWNER_BYTES);
++function deriveTreasuryAddress(network) {
++    return getBase58FromBytes(normalizeNetwork(network ?? 'mainnet') === 'devnet' ? DEVNET_TREASURY_OWNER_BYTES : TREASURY_OWNER_BYTES);
+ }
+ function getBase58FromBytes(bytes) {
+     // base58 of a fixed-pattern 32-byte address; encode via a small library-free path.

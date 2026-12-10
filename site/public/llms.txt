@@ -30,6 +30,7 @@ Each page is Markdown at its path plus `.md`; the links below point to those cop
 - [Pay under an AP2 mandate](https://dev.tokenisedgbp.com/mandates.md): how an agent pays only within an AP2 v0.2 Checkout or Payment Mandate the person signed, what the kit checks, and what the receipt records.
 - [Signing modes](https://dev.tokenisedgbp.com/signing-modes.md): local key, custodial signer or on-chain session key, by who holds the key, who enforces the limits and what a stolen key can do; the ERC-7715/7710 session-key pilot on Base Sepolia.
 - [Revoke an agent](https://dev.tokenisedgbp.com/revoke-an-agent.md): how a client cuts off one agent by revoking its tGBP credential, what the agent sees from the spend guard and the facilitator, and what a revocation does not stop.
+- [Streaming sessions on Solana](https://dev.tokenisedgbp.com/sessions.md): pay a metered resource unit by unit in tGBP on Solana devnet, with one deposit, off-chain vouchers and two on-chain transactions in all.
 
 ## Code
 

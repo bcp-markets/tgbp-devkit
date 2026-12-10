@@ -134,10 +134,28 @@ export type SpendRequest =
       rate?: string
       /** The payee screen the x402 client ran, recorded with the payment. */
       screening?: PayeeScreening
+      /**
+       * The MPP session this payment opens, by its payment channel id. The amount is then the
+       * session's whole deposit, the most it can spend, and the ledger records it on the entry.
+       */
+      session?: string
     }
 
 /** A ledger record: what happened, not a spend, so no rule checks it and no cap counts it. */
 export type SpendRecord = Omit<LedgerEntry, 'at' | 'day' | 'record'> & { record: LedgerRecord }
+
+/** What an MPP session spent by the time it closed. See `SpendGuard.recordSessionClose`. */
+export interface SessionCloseRecord {
+  chain: string
+  /** The payee address, as on the entry that opened the session. */
+  destination: string
+  /** The URL the session paid for. */
+  url: string
+  /** The session's payment channel id. */
+  session: string
+  /** What the session spent, in pounds, as a decimal string. At most its deposit. */
+  spent: string
+}
 
 export type ApprovalRequest =
   | {
@@ -235,6 +253,15 @@ export interface SpendGuard {
    * ledger cannot be read. The x402 client reads it to find a swap still open.
    */
   entries?(): Promise<LedgerEntry[]>
+  /**
+   * Records what an MPP session spent once it has closed, and resolves with the close record.
+   * The entry that opened the session already counts its whole deposit, and keeps counting
+   * it: the record counts nothing, so the ledger may overstate a session's cost, never
+   * understate it. It is never refused by the policy, because it records what already
+   * happened. Throws `RangeError` when `spent` is malformed, negative or above the session's
+   * deposit, or when the ledger holds no entry that opened the session.
+   */
+  recordSessionClose?(record: SessionCloseRecord): Promise<LedgerEntry>
 }
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60_000
@@ -385,6 +412,13 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
         request.reason.length > MAX_REASON_LENGTH)
     ) {
       throw new RangeError(`an x402 payment needs a reason of 1 to ${MAX_REASON_LENGTH} characters`)
+    }
+    if (
+      request.action === 'x402' &&
+      request.session !== undefined &&
+      (typeof request.session !== 'string' || request.session === '')
+    ) {
+      throw new RangeError('an x402 session must be named by its payment channel id')
     }
     // Verified first, so every refusal after names the mandate the payment came with.
     const mandates = request.action === 'x402' ? verifyMandates(request, inputs) : []
@@ -563,6 +597,7 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
             ...(firstPayment === 'mandate' ? { mandateApproved: true as const } : {}),
             ...(authority ? { mandate: authority, mandates: hopsOf(mandates) } : {}),
             ...(request.screening ? { screening: request.screening } : {}),
+            ...(request.session === undefined ? {} : { session: request.session }),
           }
         : {}),
       ...swapFields,
@@ -714,6 +749,10 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     // The guard's clock dates every record: a caller's own `at` or `day` never reaches the ledger.
     const entry: LedgerEntry = { ...fields, at: at.toISOString(), day: utcDay(at) }
     if (entry.record === undefined) throw new RangeError('malformed record')
+    // A close is checked against the session it closes, so it goes through recordSessionClose.
+    if (entry.record === 'session-closed') {
+      throw new RangeError('record a session close with recordSessionClose')
+    }
     // Checked as the ledger reads it, so a record written here always reads back.
     try {
       parseEntry(JSON.stringify(entry), `the ${entry.record} record`)
@@ -736,7 +775,62 @@ export function createSpendGuard(options: SpendGuardOptions): SpendGuard {
     }
   }
 
-  return { policy, authorize, budget, record, entries }
+  async function recordSessionClose(close: SessionCloseRecord): Promise<LedgerEntry> {
+    const { chain, destination, url, session, spent } = close ?? ({} as SessionCloseRecord)
+    if (typeof session !== 'string' || session === '') {
+      throw new RangeError('a session close needs the session id')
+    }
+    // parseAmount refuses a negative or malformed amount with a RangeError.
+    const spentUnits = toPolicyUnits(String(spent))
+    const at = now()
+    const entry: LedgerEntry = {
+      at: at.toISOString(),
+      day: utcDay(at),
+      action: 'x402',
+      chain,
+      destination,
+      // A record counts towards no cap: the open entry already counts the whole deposit.
+      amount: '0',
+      url,
+      session,
+      sessionSpent: formatAmount(spentUnits, POLICY_DECIMALS),
+      record: 'session-closed',
+    }
+    let result: ReserveResult<RangeError>
+    try {
+      result = await ledger.reserve(entry, (recorded) => {
+        const opened = recorded.find(
+          (one) => one.action === 'x402' && one.record === undefined && one.session === session,
+        )
+        if (opened === undefined) {
+          return new RangeError(`the ledger holds no entry that opened session ${session}`)
+        }
+        if (opened.chain !== chain || opened.destination !== destination || opened.url !== url) {
+          return new RangeError(
+            `the close of session ${session} names another chain, payee or URL than its open entry`,
+          )
+        }
+        if (recorded.some((one) => one.record === 'session-closed' && one.session === session)) {
+          return new RangeError(`the ledger already records the close of session ${session}`)
+        }
+        if (spentUnits > toPolicyUnits(opened.amount)) {
+          return new RangeError(
+            `session ${session} cannot have spent ${entry.sessionSpent}, above its deposit of ${opened.amount}`,
+          )
+        }
+        const checkedAt = now()
+        entry.at = checkedAt.toISOString()
+        entry.day = utcDay(checkedAt)
+        return undefined
+      })
+    } catch (error) {
+      throw recordDenied(ledger.path, `the close of session ${session} was not recorded`, error)
+    }
+    if (!result.ok) throw result.refusal
+    return entry
+  }
+
+  return { policy, authorize, budget, record, entries, recordSessionClose }
 }
 
 /** The credential's status checker, or undefined without one. Throws `RangeError` for a malformed credential. */

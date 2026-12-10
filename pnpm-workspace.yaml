@@ -1,0 +1,2 @@
+patchedDependencies:
+  '@solana/mpp@0.7.0': patches/@solana__mpp@0.7.0.patch

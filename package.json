@@ -66,6 +66,10 @@
       "types": "./dist/x402/client.d.ts",
       "import": "./dist/x402/client.js"
     },
+    "./mpp/solana": {
+      "types": "./dist/mpp/solana-session.d.ts",
+      "import": "./dist/mpp/solana-session.js"
+    },
     "./faucet": {
       "types": "./dist/faucet/index.d.ts",
       "import": "./dist/faucet/index.js"
@@ -97,7 +101,8 @@
     "agent:intent-mandate": "tsx examples/intent-mandate/run.ts",
     "x402:solana-demo": "tsx examples/x402-demo/solana.ts",
     "check:python-parity": "tsx scripts/check-python-parity.ts",
-    "generate:site-md": "tsx scripts/generate-site-md.ts"
+    "generate:site-md": "tsx scripts/generate-site-md.ts",
+    "x402:solana-session": "tsx examples/x402-demo/solana-session.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
@@ -105,6 +110,7 @@
     "@modelcontextprotocol/server": "^2.4.0",
     "@solana-program/token": "^0.18.0",
     "@solana/kit": "^8.5.0",
+    "@solana/mpp": "0.7.0",
     "@types/express": "^5.0.6",
     "@types/node": "^22.20.5",
     "@x402/core": "2.33.0",
@@ -126,11 +132,13 @@
     "@modelcontextprotocol/server": "^2.4.0",
     "@solana-program/token": "^0.18.0",
     "@solana/kit": "^8.5.0",
+    "@solana/mpp": "0.7.0",
     "@x402/core": "^2.28.0",
     "@x402/evm": "^2.28.0",
     "@x402/express": "^2.28.0",
     "@x402/extensions": "^2.28.0",
     "express": "^4.21.0 || ^5.0.0",
+    "mppx": ">=0.22.7 <0.23",
     "viem": "^2.57.7",
     "zod": "^4.6.5"
   },
@@ -142,6 +150,9 @@
       "optional": true
     },
     "@solana/kit": {
+      "optional": true
+    },
+    "@solana/mpp": {
       "optional": true
     },
     "@x402/core": {
@@ -157,6 +168,9 @@
       "optional": true
     },
     "express": {
+      "optional": true
+    },
+    "mppx": {
       "optional": true
     },
     "viem": {

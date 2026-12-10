@@ -18,6 +18,7 @@ Start with the [quickstart](https://dev.tokenisedgbp.com/quickstart.md). It take
 | `@bcptechnologies/tgbp-kit/api` | A typed client for the tGBP API's mint, redeem, swap and balance endpoints. It sends idempotency keys and retries only what is safe to repeat. Needs the API key you get at onboarding. |
 | `@bcptechnologies/tgbp-kit/agent`, `tgbp-mcp` | An MCP server and agent skills that let an LLM agent send, mint, redeem and swap tGBP and pay x402 URLs, inside a spend policy you write. |
 | `@bcptechnologies/tgbp-kit/x402/server`, `/client` | Charge per HTTP request in tGBP, or pay such a request, with x402 on Base Sepolia. |
+| `@bcptechnologies/tgbp-kit/mpp/solana` | Pay a metered resource unit by unit in an MPP session on Solana devnet: one deposit, a voucher per unit, two on-chain transactions in all. See [streaming sessions](https://dev.tokenisedgbp.com/sessions.md). |
 
 The [README](https://github.com/bcp-markets/tgbp-devkit#readme) documents every helper and error code.
 
@@ -81,6 +82,10 @@ console.log(response.status, response.headers.get('Payment-Receipt'), await resp
 ```
 
 While the settlement is pending the seller answers 503. `retryPendingMpp` sends the same credential again; calling `fetch` again instead would sign a second payment. The `tgbp` client method has no spend policy. An agent should pay through its own limits, or through the kit's x402 client, which runs behind one.
+
+### Streaming sessions
+
+For a stream of small payments, an MPP session on Solana devnet escrows a deposit once and pays each unit with an off-chain voucher. [Streaming sessions](https://dev.tokenisedgbp.com/sessions.md) shows the client, `@bcptechnologies/tgbp-kit/mpp/solana`, and what each side pays.
 
 ## Community
 
