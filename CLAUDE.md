@@ -20,4 +20,4 @@
 
 ## Publishing
 
-The package publishes to npm from a GitHub release tagged `v<version>` (`python-v<version>` for Python), through `.github/workflows/publish.yml`. `prepublishOnly` runs `pnpm build`. The committed version stays `0.0.0-tagged`; the workflow stamps the real one.
+A GitHub release tagged `v<version>` publishes the package to npm (`.github/workflows/publish.yml`); a `python-v<version>` release publishes the Python package (`publish-python.yml`). `prepublishOnly` runs `pnpm build`. The committed version stays `0.0.0-tagged`; the workflow stamps the real one.
