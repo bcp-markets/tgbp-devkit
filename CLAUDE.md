@@ -5,6 +5,7 @@
 ## Commands (pnpm)
 
 - `pnpm lint` (biome), `pnpm format` (biome, writes), `pnpm typecheck`, `pnpm test` (vitest), `pnpm build` (tsc). CI runs lint, typecheck, test and build.
+- In a worktree lane, prove a change with `lane-gate` (Bash `timeout: 600000`). It runs lint, secrets, whole-project types, the build when a build input changed, and the tests the change touches. For a quick types check mid-edit, `lane-gate --types` runs only the types step. A hand-run `pnpm typecheck`, `pnpm build` or `tsc --noEmit` is denied in a lane. Run a single test file as `build-slot -- pnpm exec vitest run <file>`. The bare commands above are for a main checkout, wrapped as `build-slot -- pnpm <script>`.
 - `pnpm check:disclosure` sweeps published files for provider names (needs the private spec checkout). `pnpm check:python-parity` checks the Python client matches the TypeScript one.
 - `pnpm build:fixtures` rebuilds the test contract fixture (needs forge).
 
