@@ -185,10 +185,11 @@ It defaults to production. For staging, pass the swap host from your onboarding 
 
 ### API keys
 
-Each API key holds a permission level: `read`, `write` or `admin`. Each level includes the ones
-below it. `read` reads records and screens addresses. Minting, redeeming and swapping need
-`write`. A key can also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one
-narrow action on top of its level.
+Each API key holds permissions: `read`, `write` or `admin`. `read` reads records and screens
+addresses. Minting, redeeming and swapping need `write`, which includes `read`. `admin` manages
+the account, and some calls, such as address screening, refuse a key that holds it. A key can
+also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one narrow action on top
+of its permissions. A `write` key can also create, rotate and revoke keys.
 
 The dashboard creates keys with `read` and `write`. To create a read-only key, call the API with
 a key that holds `write`. A new key can hold only permissions the calling key holds.
@@ -203,8 +204,10 @@ curl -X POST https://sandbox.tgbp.io/api/v1/api-keys \
 The response shows the new key once. `PATCH /api/v1/api-keys/<id>` changes a key's permissions,
 and `DELETE /api/v1/api-keys/<id>` revokes it.
 
-Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. GitHub secret scanning reports a
-key with one of these prefixes that is pushed to a public repository, and tGBP revokes it.
+Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. When a key with one of these
+prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP revokes a
+leaked production key at once and emails you to create a new one. If you find a leaked key
+first, revoke it yourself.
 
 ### Idempotency and retries
 
@@ -419,8 +422,10 @@ answers pays and records nothing, and the next call asks again.
 | `TGBP_RPC_URL_<CHAIN>` | An RPC URL for each chain: the chain key in capitals, `-` as `_`, e.g. `TGBP_RPC_URL_ARBITRUM_SEPOLIA`. |
 | `TGBP_APPROVAL_TIMEOUT_SECONDS` | How long a redemption waits for a human. Default 300. |
 
-**Choose the keys for the agent.** Give the server a [read-only API key](#api-keys) by default. Use
-a key with `write` only when the agent must mint, redeem or swap. `TGBP_EVM_PRIVATE_KEY` can move
+**Choose the keys for the agent.** Give the server a [read-only API key](#api-keys) by default.
+With it, `tgbp_mint`, `tgbp_redeem` and `tgbp_swap` fail with 403 before anything moves. Use a key
+with `write` only when the agent must mint, redeem or swap, and remember that it can also create
+more keys. `TGBP_EVM_PRIVATE_KEY` can move
 everything in its wallet, and the spend policy runs in the same process. Create a wallet for the
 agent alone and keep in it only what the agent may spend. Never use a treasury key or a key
 whose wallet holds customer funds.
