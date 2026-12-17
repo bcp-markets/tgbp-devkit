@@ -9,8 +9,24 @@ The request and response models are generated from the tGBP API spec.
 pip install tgbp-kit
 ```
 
-It needs Python 3.10 or later and depends only on pydantic. Run it on your server: API keys carry
-no scopes, so never ship one to a client device.
+It needs Python 3.10 or later and depends only on pydantic. Run it on your server, and never ship
+an API key to a client device.
+
+## API keys
+
+Each API key holds a permission level: `read`, `write` or `admin`. Each level includes the ones
+below it. `read` reads records and screens addresses. Minting, redeeming and swapping need
+`write`. A key can also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one
+narrow action on top of its level. Give each key only the permissions its job needs.
+
+The dashboard creates keys with `read` and `write`. To create a read-only key, call
+`POST /api/v1/api-keys` with a key that holds `write`, and send
+`{"label": "reporting", "permissions": ["read"], "environment": "sandbox"}`. A new key can hold
+only permissions the calling key holds, and the response shows it once. The
+[main README](https://github.com/bcp-markets/tgbp-devkit#api-keys) has the full request.
+
+Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. GitHub secret scanning reports a
+key with one of these prefixes that is pushed to a public repository, and tGBP revokes it.
 
 ## Mint and redeem
 
