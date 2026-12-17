@@ -189,7 +189,7 @@ Each API key holds permissions: `read`, `write` or `admin`. `read` reads records
 addresses. Minting, redeeming and swapping need `write`, which includes `read`. `admin` manages
 the account, and some calls, such as address screening, refuse a key that holds it. A key can
 also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one narrow action on top
-of its permissions. A `write` key can also create, rotate and revoke keys.
+of its permissions. A `write` key can also create, rotate and revoke any of the account's keys.
 
 The dashboard creates keys with `read` and `write`. To create a read-only key, call the API with
 a key that holds `write`. A new key can hold only permissions the calling key holds.
@@ -205,9 +205,9 @@ The response shows the new key once. `PATCH /api/v1/api-keys/<id>` changes a key
 and `DELETE /api/v1/api-keys/<id>` revokes it.
 
 Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. When a key with one of these
-prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP revokes a
-leaked production key at once and emails you to create a new one. If you find a leaked key
-first, revoke it yourself.
+prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP's
+on-call team is paged, revokes a leaked production key and emails you to create a new one. If you
+find a leaked key first, revoke it yourself.
 
 ### Idempotency and retries
 
@@ -424,8 +424,8 @@ answers pays and records nothing, and the next call asks again.
 
 **Choose the keys for the agent.** Give the server a [read-only API key](#api-keys) by default.
 With it, `tgbp_mint`, `tgbp_redeem` and `tgbp_swap` fail with 403 before anything moves. Use a key
-with `write` only when the agent must mint, redeem or swap, and remember that it can also create
-more keys. `TGBP_EVM_PRIVATE_KEY` can move
+with `write` only when the agent must mint, redeem or swap: it can also create, rotate and revoke
+the account's keys. `TGBP_EVM_PRIVATE_KEY` can move
 everything in its wallet, and the spend policy runs in the same process. Create a wallet for the
 agent alone and keep in it only what the agent may spend. Never use a treasury key or a key
 whose wallet holds customer funds.

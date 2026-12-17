@@ -18,8 +18,8 @@ Each API key holds permissions: `read`, `write` or `admin`. `read` reads records
 addresses. Minting, redeeming and swapping need `write`, which includes `read`. `admin` manages
 the account, and some calls, such as address screening, refuse a key that holds it. A key can
 also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one narrow action on top
-of its permissions. A `write` key can also create, rotate and revoke keys. Give each key only the
-permissions its job needs.
+of its permissions. A `write` key can also create, rotate and revoke any of the account's keys.
+Give each key only the permissions its job needs.
 
 The dashboard creates keys with `read` and `write`. To create a read-only key, call
 `POST /api/v1/api-keys` with a key that holds `write`, and send
@@ -28,9 +28,9 @@ only permissions the calling key holds, and the response shows it once. The
 [main README](https://github.com/bcp-markets/tgbp-devkit#api-keys) has the full request.
 
 Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. When a key with one of these
-prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP revokes a
-leaked production key at once and emails you to create a new one. If you find a leaked key
-first, revoke it yourself.
+prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP's
+on-call team is paged, revokes a leaked production key and emails you to create a new one. If you
+find a leaked key first, revoke it yourself.
 
 ## Mint and redeem
 
