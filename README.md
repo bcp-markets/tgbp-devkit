@@ -135,9 +135,9 @@ notifications do not carry the sender.
 ## Mint, redeem and swap API
 
 `@bcptechnologies/tgbp-kit/api` calls the tGBP API with the API key you get at onboarding. It needs only `fetch`
-(Node 20 or later). Run it on your server: API keys carry no scopes, so never send one to a
-browser. Staging keys work against the sandbox, which runs on testnets and simulates bank
-transfers.
+(Node 20 or later). Run it on your server, and never send an API key to a browser. Staging keys
+work against the sandbox, which runs on testnets and simulates bank transfers. Give each key only
+the [permissions](#api-keys) its job needs.
 
 ```ts
 import { createTgbpClient } from '@bcptechnologies/tgbp-kit/api'
@@ -182,6 +182,32 @@ const { data: balance } = await swap.getDepositBalance({ chainId: 'base' })
 ```
 
 It defaults to production. For staging, pass the swap host from your onboarding pack as `baseUrl`.
+
+### API keys
+
+Each API key holds permissions: `read`, `write` or `admin`. `read` reads records and screens
+addresses. Minting, redeeming and swapping need `write`, which includes `read`. `admin` manages
+the account, and some calls, such as address screening, refuse a key that holds it. A key can
+also hold named scopes, such as `kyb:read` and `kyb:write`, which grant one narrow action on top
+of its permissions. A `write` key can also create, rotate and revoke any of the account's keys.
+
+The dashboard creates keys with `read` and `write`. To create a read-only key, call the API with
+a key that holds `write`. A new key can hold only permissions the calling key holds.
+
+```sh
+curl -X POST https://sandbox.tgbp.io/api/v1/api-keys \
+  -H "x-api-key: $TGBP_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"label": "agent-read-only", "permissions": ["read"], "environment": "sandbox"}'
+```
+
+The response shows the new key once. `PATCH /api/v1/api-keys/<id>` changes a key's permissions,
+and `DELETE /api/v1/api-keys/<id>` revokes it.
+
+Keys start with `tgbp_live_`, `tgbp_sandbox_` or `tgbp_test_`. When a key with one of these
+prefixes is pushed to a public repository, GitHub secret scanning reports it to tGBP. tGBP's
+on-call team is paged, revokes a leaked production key and emails you to create a new one. If you
+find a leaked key first, revoke it yourself.
 
 ### Idempotency and retries
 
@@ -239,9 +265,10 @@ Every tool runs behind a **Know Your Agent spend policy**: a JSON file that deni
 does not allow. The [x402 client](#x402-payments) runs behind the same policy.
 
 > **The policy is enforced client-side.** The kit checks it inside the MCP server's process,
-> before it signs or calls the API. tGBP API keys carry no scopes, so anyone who holds the API key
-> or the wallet key can act without the policy. Give the agent the MCP server only, never the
-> keys themselves, and no shell or file access to the server's environment or its MCP config.
+> before it signs or calls the API. Anyone who holds the API key can do whatever its
+> [permissions](#api-keys) allow, and anyone who holds the wallet key can move the wallet's
+> funds, without the policy. Give the agent the MCP server only, never the keys themselves, and
+> no shell or file access to the server's environment or its MCP config.
 
 ```json
 {
@@ -388,12 +415,20 @@ answers pays and records nothing, and the next call asks again.
 |---|---|
 | `TGBP_POLICY_FILE` | The spend policy. Required. |
 | `TGBP_LEDGER_FILE` | The spend ledger. Default `<policy file>.ledger.jsonl`. The submission journal sits beside it. |
-| `TGBP_API_KEY` | Enables mint, redeem and swap. |
+| `TGBP_API_KEY` | Enables mint, redeem and swap, which need `write`, and x402 payee screening, which needs `read`. |
 | `TGBP_ENVIRONMENT` | `sandbox` (default) or `production`. |
 | `TGBP_SWAP_BASE_URL` | The swap host. Production uses its own; the sandbox needs this set to swap. |
-| `TGBP_EVM_PRIVATE_KEY` | The agent's wallet. Enables balance, transfer, redeem and x402 pay. |
+| `TGBP_EVM_PRIVATE_KEY` | The agent's own wallet, holding only what it may spend. Enables balance, transfer, redeem and x402 pay. |
 | `TGBP_RPC_URL_<CHAIN>` | An RPC URL for each chain: the chain key in capitals, `-` as `_`, e.g. `TGBP_RPC_URL_ARBITRUM_SEPOLIA`. |
 | `TGBP_APPROVAL_TIMEOUT_SECONDS` | How long a redemption waits for a human. Default 300. |
+
+**Choose the keys for the agent.** Give the server a [read-only API key](#api-keys) by default.
+With it, `tgbp_mint`, `tgbp_redeem` and `tgbp_swap` fail with 403 before anything moves. Use a key
+with `write` only when the agent must mint, redeem or swap: it can also create, rotate and revoke
+the account's keys. `TGBP_EVM_PRIVATE_KEY` can move
+everything in its wallet, and the spend policy runs in the same process. Create a wallet for the
+agent alone and keep in it only what the agent may spend. Never use a treasury key or a key
+whose wallet holds customer funds.
 
 The tools are `tgbp_policy`, `tgbp_balance`, `tgbp_transfer`, `tgbp_mint`, `tgbp_redeem`,
 `tgbp_swap` and `tgbp_x402_pay`. On-chain actions run on EVM chains. `tgbp_redeem` creates the redemption, then
