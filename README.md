@@ -16,6 +16,15 @@ npm install @bcptechnologies/tgbp-kit viem @modelcontextprotocol/server zod # MC
 `viem`, `@solana/kit`, `@solana-program/token`, `@modelcontextprotocol/server` and `zod` are optional
 peer dependencies: install only what you use.
 
+This README describes `main`, which can be ahead of the latest npm and PyPI releases. The
+[release notes](https://dev.tokenisedgbp.com/releases) list what each release contains.
+
+## Documentation
+
+Guides are at <https://dev.tokenisedgbp.com>: [quickstart](https://dev.tokenisedgbp.com/quickstart),
+[Python](https://dev.tokenisedgbp.com/python) and [release notes](https://dev.tokenisedgbp.com/releases).
+The Python package has its own [README](python/README.md).
+
 ## Token registry
 
 ```ts
@@ -37,7 +46,7 @@ Retired chains, such as Gnosis, have `status: 'retired'` and a `retiredOn` date.
 leaves them out unless you pass `includeRetired: true`.
 
 The registry is generated from the tGBP contracts repo, so it never relies on a hand-maintained
-copy. See [Regenerating the registry](#regenerating-the-registry).
+copy.
 
 ## Trust feed
 
@@ -273,7 +282,7 @@ does not allow. The [x402 client](#x402-payments) runs behind the same policy.
 ```json
 {
   "version": 1,
-  "expiresAt": "2026-12-31T23:59:59Z",
+  "expiresAt": "2027-12-31T23:59:59Z",
   "actions": ["balance", "transfer", "mint", "redeem", "swap", "x402"],
   "chains": ["sepolia"],
   "destinations": ["0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "bank_…"],
@@ -808,7 +817,7 @@ swap whose USDC never arrives, or whose status the swap API cannot read for good
 ended before any deposit was sent closes by itself.
 
 `pnpm x402:usdc-swap --url <endpoint> --pay-to <seller address>` runs one live payment on Base with
-every cap at £1, and writes [`examples/x402-usdc-swap/run-log.md`](examples/x402-usdc-swap/run-log.md),
+every cap at £1, and writes `examples/x402-usdc-swap/run-log.md`,
 on failure too. Its spend ledger, `examples/x402-usdc-swap/ledger.jsonl` unless `--ledger` names
 another, persists between runs: keep it, because a swap one run leaves open is settled by the
 next.
@@ -985,6 +994,11 @@ recipient, because the payer signs the open. The example seller sells `GET /stre
 way; `pnpm x402:solana-session` runs a whole session on devnet and checks it on chain. The
 [sessions page](https://dev.tokenisedgbp.com/sessions) has the details.
 
+## Facilitator
+
+`facilitator/` is a Cloudflare Worker that verifies and settles tGBP x402 payments on Base, in the
+`exact`, `upto` and `batch-settlement` schemes. See its [README](facilitator/README.md).
+
 ## Test tGBP faucet (Base Sepolia)
 
 The faucet sends 10 test tGBP on Base Sepolia, once every 24 hours per address and per network
@@ -1017,6 +1031,9 @@ Failures the kit can explain throw a `TgbpKitError` with a `code`:
 | `WRONG_CHAIN_ADDRESS` | The address is not valid on this chain, or the client is on a different chain. |
 | `INSUFFICIENT_BALANCE` | The sender holds less tGBP than the amount. |
 | `UNKNOWN_CHAIN` | tGBP is not deployed on the requested chain. |
+| `TRANSFER_UNCONFIRMED` | A transfer was broadcast but its confirmation failed or timed out. Check `details.hash` (EVM) or `details.signature` (Solana) on chain before you retry: a retry may pay twice. |
+| `TRANSFER_REVERTED` | The EVM transaction was mined but reverted. `details.hash` names it. |
+| `WATCHER_STOPPED` | A watcher's stream ended or failed. Restart it to keep receiving transfers. |
 | `API_ERROR` | The API answered with an error. `details` has `status`, `apiCode` and `requestId`. |
 | `API_UNREACHABLE` | The API gave no response after every retry. |
 | `SPEND_POLICY_DENIED` | The agent spend policy refused the action. `details.rule` names the rule. |
