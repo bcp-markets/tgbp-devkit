@@ -1,0 +1,32 @@
+# Dependabot version updates: weekly and grouped.
+version: 2
+updates:
+  # package.json and pnpm-lock.yaml.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      npm-dependencies:
+        patterns: ["*"]
+        # patches/ holds a patch for one exact version of this package, so a bump needs the patch
+        # redone. Its own PR keeps that from blocking the rest of the group.
+        exclude-patterns: ["@solana/mpp"]
+
+  # The Python package, python/pyproject.toml.
+  - package-ecosystem: "pip"
+    directory: "/python"
+    schedule:
+      interval: "weekly"
+    groups:
+      python-dependencies:
+        patterns: ["*"]
+
+  # Keeps the SHA-pinned actions in .github/workflows current.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
